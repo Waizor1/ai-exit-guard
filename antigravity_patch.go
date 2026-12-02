@@ -12,17 +12,29 @@ import (
 	"time"
 )
 
+// antigravityTargetReport describes one discovered Antigravity component
+// (manager, ide, cli, extension).
+type antigravityTargetReport struct {
+	ID      string `json:"id"`
+	Name    string `json:"name"`
+	State   string `json:"state"`
+	Path    string `json:"path,omitempty"`
+	Version string `json:"version,omitempty"`
+	Detail  string `json:"detail,omitempty"`
+}
+
 // antigravityReport is the single JSON line the menu app decodes.
 type antigravityReport struct {
-	State    string `json:"state"`
-	Path     string `json:"path,omitempty"`
-	Version  string `json:"version,omitempty"`
-	Detail   string `json:"detail,omitempty"`
-	Rc       int    `json:"rc"`
-	Engine   string `json:"engine,omitempty"`
-	EngineAt string `json:"engineAt,omitempty"`
-	Update   string `json:"update,omitempty"`
-	Commit   string `json:"commit,omitempty"`
+	State    string                    `json:"state"`
+	Path     string                    `json:"path,omitempty"`
+	Version  string                    `json:"version,omitempty"`
+	Detail   string                    `json:"detail,omitempty"`
+	Rc       int                       `json:"rc"`
+	Engine   string                    `json:"engine,omitempty"`
+	EngineAt string                    `json:"engineAt,omitempty"`
+	Update   string                    `json:"update,omitempty"`
+	Commit   string                    `json:"commit,omitempty"`
+	Targets  []antigravityTargetReport `json:"targets,omitempty"`
 }
 
 // antigravityAppCandidates lists the bundles Guard can patch, most likely first.
@@ -113,7 +125,7 @@ func antigravityFailureHint(detail string) string {
 		return "macOS не даёт изменять приложение: включите App Management для AI Exit Guard в Системных настройках → Конфиденциальность и безопасность."
 	case strings.Contains(lower, "library validation"):
 		return "macOS отклонил переподпись. Закройте Antigravity и повторите."
-	case strings.Contains(lower, "running") || strings.Contains(lower, "locked"):
+	case strings.Contains(lower, "running") || strings.Contains(lower, "locked") || strings.Contains(lower, "in use"):
 		return "Закройте Antigravity и повторите."
 	}
 	return ""
@@ -163,17 +175,7 @@ func antigravityInvoke(ctx context.Context, python, bridge, script, action, bina
 }
 
 func antigravityRun(ctx context.Context, action string) antigravityReport {
-	app, err := antigravityApp()
-	if err != nil {
-		return antigravityReport{State: "missing", Rc: 0}
-	}
-	binary := antigravityBinary(app)
-	version := antigravityVersion(app)
-	report := antigravityReport{Path: binary, Version: version, Rc: 1}
-	if info, err := os.Stat(binary); err != nil || info.IsDir() {
-		report.State = "missing"
-		return report
-	}
+	report := antigravityReport{Rc: 1}
 	python := antigravityPython()
 	if python == "" {
 		report.State = "error"
@@ -186,11 +188,18 @@ func antigravityRun(ctx context.Context, action string) antigravityReport {
 		report.Detail = err.Error()
 		return report
 	}
+	targetArg := strings.TrimSpace(os.Getenv("AI_GUARD_ANTIGRAVITY_APP"))
+	if targetArg == "" {
+		targetArg = "auto"
+	}
 	var last antigravityReport
 	for _, engine := range antigravityEngines(bundled) {
-		result := antigravityInvoke(ctx, python, bridge, engine.script, action, binary)
-		result.Path = binary
-		result.Version = version
+		result := antigravityInvoke(ctx, python, bridge, engine.script, action, targetArg)
+		if result.Version == "" && result.Path != "" {
+			if app, ok := antigravityEnclosingApp(result.Path); ok {
+				result.Version = antigravityVersion(app)
+			}
+		}
 		result.Engine = engine.kind
 		result.EngineAt = engine.installedAt
 		if result.State == "unknown" && result.Rc != 0 && engine.kind == "downloaded" {
@@ -211,6 +220,22 @@ func antigravityRun(ctx context.Context, action string) antigravityReport {
 		}
 	}
 	return last
+}
+
+func antigravityEnclosingApp(path string) (string, bool) {
+	cur := filepath.Clean(path)
+	for {
+		if strings.HasSuffix(cur, ".app") {
+			if info, err := os.Stat(filepath.Join(cur, "Contents")); err == nil && info.IsDir() {
+				return cur, true
+			}
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return "", false
+		}
+		cur = parent
+	}
 }
 
 func antigravityCheckUpdate(ctx context.Context) antigravityReport {
