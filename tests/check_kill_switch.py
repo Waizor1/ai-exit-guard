@@ -50,9 +50,12 @@ with tempfile.TemporaryDirectory() as directory:
     installer = installer.replace(marker_path, str(pending))
     replacements = {
         '/bin/launchctl': 'exit 0',
+        '/bin/sleep': 'exit 0',
         '/Library/PrivilegedHelperTools/local.aiexitguard.rules': 'printf "%s" "$REPORT"; exit "$CODE"',
         '/usr/bin/dscacheutil': 'echo "dscacheutil $*" >> "$LOG"; test "$FAIL" != flush',
         '/usr/bin/killall': 'echo "killall $*" >> "$LOG"; test "$FAIL" != hup',
+        '/usr/bin/pkill': 'exit 0',
+        '/usr/bin/open': 'exit 0',
     }
     for command, script in replacements.items():
         stub = folder/pathlib.Path(command).name
