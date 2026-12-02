@@ -102,16 +102,18 @@ sealed class GuardWindow : Form {
             g.SmoothingMode=SmoothingMode.AntiAlias;
             g.Clear(Color.Transparent);
             using(var tile=RoundRect(4,4,56,56,14))
-            using(var bg=new LinearGradientBrush(new Rectangle(4,4,56,56),Color.FromArgb(28,33,46),Color.FromArgb(13,15,23),90f))
-            using(var rim=new Pen(Color.FromArgb(34,255,255,255),1.2f)){
+            using(var bg=new LinearGradientBrush(new Rectangle(4,4,56,56),Color.FromArgb(33,38,45),Color.FromArgb(13,17,23),90f))
+            using(var rim=new Pen(Color.FromArgb(72,79,88),1.25f)){
                 g.FillPath(bg,tile);
                 g.DrawPath(rim,tile);
             }
+            using(var halo=new SolidBrush(Color.FromArgb(46,59,201,219)))
+                g.FillEllipse(halo,21.2f,21.5f,21.6f,21.6f);
             using(var shield=ShieldContourPath(32f,14f,30f,35f))
-            using(var pen=new Pen(Color.FromArgb(238,242,248),4.2f){LineJoin=LineJoin.Round,StartCap=LineCap.Round,EndCap=LineCap.Round}){
+            using(var pen=new Pen(Color.White,4.2f){LineJoin=LineJoin.Round,StartCap=LineCap.Round,EndCap=LineCap.Round}){
                 g.DrawPath(pen,shield);
             }
-            using(var core=new SolidBrush(Color.FromArgb(56,217,158)))
+            using(var core=new SolidBrush(Color.FromArgb(59,201,219)))
                 g.FillEllipse(core,26.2f,26.5f,11.6f,11.6f);
             return IconFromBitmap(bmp);
         }
@@ -122,7 +124,7 @@ sealed class GuardWindow : Form {
             g.SmoothingMode=SmoothingMode.AntiAlias;
             g.Clear(Color.Transparent);
             bool off=mood=="off";
-            Color stroke=off?Color.FromArgb(145,235,238,245):Color.FromArgb(245,247,250);
+            Color stroke=off?Color.FromArgb(150,201,209,217):Color.White;
             using(var shield=ShieldContourPath(16f,3.5f,21f,25f))
             using(var pen=new Pen(stroke,2.9f){LineJoin=LineJoin.Round,StartCap=LineCap.Round,EndCap=LineCap.Round}){
                 g.DrawPath(pen,shield);
@@ -133,10 +135,10 @@ sealed class GuardWindow : Form {
                     g.DrawLine(p,18.8f,12.5f,18.8f,19.5f);
                 }
             }else{
-                Color dot=Color.FromArgb(245,247,250);
-                if(mood=="ok")dot=Color.FromArgb(56,217,158);
-                else if(mood=="warn")dot=Color.FromArgb(250,184,36);
-                else if(mood=="danger")dot=Color.FromArgb(250,86,86);
+                Color dot=Color.FromArgb(59,201,219);
+                if(mood=="ok")dot=Color.FromArgb(18,184,134);
+                else if(mood=="warn")dot=Color.FromArgb(240,140,0);
+                else if(mood=="danger")dot=Color.FromArgb(224,49,49);
                 float r=mood=="warn" || mood=="danger"?4.2f:3.7f;
                 using(var b=new SolidBrush(dot))
                     g.FillEllipse(b,16f-r,15.8f-r,r*2f,r*2f);
@@ -159,9 +161,9 @@ sealed class GuardWindow : Form {
             if(DwmSetWindowAttribute(Handle,20,ref dark,4)!=0)DwmSetWindowAttribute(Handle,19,ref dark,4);
             int corner=2; // DWMWCP_ROUND on Windows 11
             DwmSetWindowAttribute(Handle,33,ref corner,4);
-            int caption=0x00161211; // #111216 seamless Obsidian title bar
+            int caption=0x0017110D; // #0D1117 seamless Vectra deep title bar
             DwmSetWindowAttribute(Handle,35,ref caption,4);
-            int border=0x002B2624; // subtle hairline window rim
+            int border=0x00584F48; // #484F58 Vectra border rim
             DwmSetWindowAttribute(Handle,34,ref border,4);
         }catch{}
     }
@@ -250,21 +252,21 @@ sealed class GuardWindow : Form {
             }
         }catch{}
     }
-    readonly Color ink=Color.FromArgb(242,244,248), muted=Color.FromArgb(148,154,176);
-    readonly Color surface=Color.FromArgb(22,23,27), card=Color.FromArgb(31,33,39), cardBorder=Color.FromArgb(45,48,57);
-    readonly Color inset=Color.FromArgb(19,20,24), btnFill=Color.FromArgb(42,45,53), btnBorder=Color.FromArgb(58,62,73);
-    readonly Color accent=Color.FromArgb(10,132,255);
+    readonly Color ink=Color.FromArgb(255,255,255), muted=Color.FromArgb(139,148,158);
+    readonly Color surface=Color.FromArgb(13,17,23), card=Color.FromArgb(22,27,34), cardBorder=Color.FromArgb(72,79,88);
+    readonly Color inset=Color.FromArgb(33,38,45), btnFill=Color.FromArgb(33,38,45), btnBorder=Color.FromArgb(72,79,88);
+    readonly Color accent=Color.FromArgb(12,133,153);
     Font captionFont, headingFont;
     readonly Label inputFeedback = new Label{AutoSize=true,Visible=false,Dock=DockStyle.Fill};
     readonly Label[] reasons=new Label[3];
     readonly Button checkAddress=new SoftButton();
     readonly Label lastResult=new Label{Text="Адрес ещё не проверен",AutoSize=true,Anchor=AnchorStyles.Left};
     readonly Label modeHint=new Label {AutoSize=true,Dock=DockStyle.Fill};
-    readonly Label patchState=new Label{AutoSize=true,Dock=DockStyle.Fill,ForeColor=Color.FromArgb(148,154,176)};
-    readonly Label patchError=new Label{AutoSize=true,Dock=DockStyle.Fill,ForeColor=Color.FromArgb(255,110,105),Visible=false,Margin=new Padding(2,2,2,2)};
+    readonly Label patchState=new Label{AutoSize=true,Dock=DockStyle.Fill,ForeColor=Color.FromArgb(139,148,158)};
+    readonly Label patchError=new Label{AutoSize=true,Dock=DockStyle.Fill,ForeColor=Color.FromArgb(255,107,107),Visible=false,Margin=new Padding(2,2,2,2)};
     Button patchButton;
     bool patchBusy;
-    readonly Label updateState=new Label{AutoSize=true,Dock=DockStyle.Fill,ForeColor=Color.FromArgb(148,154,176)};
+    readonly Label updateState=new Label{AutoSize=true,Dock=DockStyle.Fill,ForeColor=Color.FromArgb(139,148,158)};
     Button updateButton;
     RoundedCard updateBanner;
     Label updateBannerText;
@@ -297,16 +299,16 @@ sealed class GuardWindow : Form {
         button.Cursor=Cursors.Hand;button.FlatAppearance.BorderSize=0;button.Click+=click;return button;
     }
     sealed class DarkMenuTable : ProfessionalColorTable {
-        public override Color ToolStripDropDownBackground { get { return Color.FromArgb(26,28,34); } }
-        public override Color MenuBorder { get { return Color.FromArgb(48,52,64); } }
-        public override Color MenuItemBorder { get { return Color.FromArgb(10,132,255); } }
-        public override Color MenuItemSelected { get { return Color.FromArgb(10,132,255); } }
-        public override Color ImageMarginGradientBegin { get { return Color.FromArgb(26,28,34); } }
-        public override Color ImageMarginGradientMiddle { get { return Color.FromArgb(26,28,34); } }
-        public override Color ImageMarginGradientEnd { get { return Color.FromArgb(26,28,34); } }
+        public override Color ToolStripDropDownBackground { get { return Color.FromArgb(33,38,45); } }
+        public override Color MenuBorder { get { return Color.FromArgb(72,79,88); } }
+        public override Color MenuItemBorder { get { return Color.FromArgb(12,133,153); } }
+        public override Color MenuItemSelected { get { return Color.FromArgb(12,133,153); } }
+        public override Color ImageMarginGradientBegin { get { return Color.FromArgb(33,38,45); } }
+        public override Color ImageMarginGradientMiddle { get { return Color.FromArgb(33,38,45); } }
+        public override Color ImageMarginGradientEnd { get { return Color.FromArgb(33,38,45); } }
     }
     static ContextMenuStrip DarkMenu() {
-        var m=new ContextMenuStrip{BackColor=Color.FromArgb(26,28,34),ForeColor=Color.FromArgb(242,244,248),ShowImageMargin=false};
+        var m=new ContextMenuStrip{BackColor=Color.FromArgb(33,38,45),ForeColor=Color.White,ShowImageMargin=false};
         m.Renderer=new ToolStripProfessionalRenderer(new DarkMenuTable());
         return m;
     }
@@ -314,13 +316,13 @@ sealed class GuardWindow : Form {
         readonly ContextMenuStrip menu=DarkMenu();
         public string SelectedCountry { get { return Text; } }
         public CountryPicker(string[] items){
-            BackColor=Color.FromArgb(19,20,24);ForeColor=Color.FromArgb(242,244,248);
-            BorderColor=Color.FromArgb(50,54,66);TextAlign=ContentAlignment.MiddleLeft;
+            BackColor=Color.FromArgb(33,38,45);ForeColor=Color.White;
+            BorderColor=Color.FromArgb(72,79,88);TextAlign=ContentAlignment.MiddleLeft;
             FlatStyle=FlatStyle.Flat;FlatAppearance.BorderSize=0;Cursor=Cursors.Hand;
             Padding=new Padding(11,4,28,4);MinimumSize=new Size(0,32);Height=32;
             foreach(string item in items){
                 string label=item;
-                var mi=new ToolStripMenuItem(label){ForeColor=Color.FromArgb(242,244,248)};
+                var mi=new ToolStripMenuItem(label){ForeColor=Color.White};
                 mi.Click+=(s,e)=>{Text=label;Invalidate();};
                 menu.Items.Add(mi);
             }
@@ -332,7 +334,7 @@ sealed class GuardWindow : Form {
             base.OnPaint(e);
             int cx=Width-15,cy=Height/2;
             e.Graphics.SmoothingMode=SmoothingMode.AntiAlias;
-            using(var pen=new Pen(Color.FromArgb(148,154,176),1.6f){StartCap=LineCap.Round,EndCap=LineCap.Round,LineJoin=LineJoin.Round})
+            using(var pen=new Pen(Color.FromArgb(139,148,158),1.6f){StartCap=LineCap.Round,EndCap=LineCap.Round,LineJoin=LineJoin.Round})
                 e.Graphics.DrawLines(pen,new[]{new Point(cx-4,cy-2),new Point(cx,cy+2),new Point(cx+4,cy-2)});
         }
     }
@@ -359,7 +361,7 @@ sealed class GuardWindow : Form {
         }
     }
     sealed class RoundedCard : TableLayoutPanel {
-        public Color BorderColor=Color.FromArgb(45,48,57);
+        public Color BorderColor=Color.FromArgb(72,79,88);
         public int Radius=12;
         public RoundedCard(){DoubleBuffered=true;}
         protected override void OnPaintBackground(PaintEventArgs e){PaintSurface(this,e.Graphics,BackColor,BorderColor,Radius);}
@@ -423,18 +425,18 @@ sealed class GuardWindow : Form {
         public SoftButton(){DoubleBuffered=true;}
         protected override void OnPaint(PaintEventArgs e){
             bool hover=Enabled && ClientRectangle.Contains(PointToClient(MousePosition));
-            Color fill=Enabled?BackColor:Color.FromArgb(30,32,39);
-            Color border=Enabled?BorderColor:Color.FromArgb(42,45,55);
+            Color fill=Enabled?BackColor:Color.FromArgb(22,27,34);
+            Color border=Enabled?BorderColor:Color.FromArgb(48,54,61);
             PaintSurface(this,e.Graphics,hover?ControlPaint.Light(fill,.14f):fill,border,7);
             var alignment=TextAlign==ContentAlignment.MiddleLeft?TextFormatFlags.Left:TextFormatFlags.HorizontalCenter;
             var rect=new Rectangle(Padding.Left,0,Math.Max(0,Width-Padding.Left-Padding.Right),Height);
-            TextRenderer.DrawText(e.Graphics,Text,Font,rect,Enabled?ForeColor:Color.FromArgb(95,101,119),alignment|TextFormatFlags.VerticalCenter|TextFormatFlags.EndEllipsis|TextFormatFlags.NoPadding);
+            TextRenderer.DrawText(e.Graphics,Text,Font,rect,Enabled?ForeColor:Color.FromArgb(139,148,158),alignment|TextFormatFlags.VerticalCenter|TextFormatFlags.EndEllipsis|TextFormatFlags.NoPadding);
             if(Focused && ShowFocusCues)ControlPaint.DrawFocusRectangle(e.Graphics,Rectangle.Inflate(ClientRectangle,-4,-4),ForeColor,BackColor);
         }
     }
     sealed class DarkCheckBox : CheckBox {
         public DarkCheckBox(){
-            AutoSize=true;Cursor=Cursors.Hand;ForeColor=Color.FromArgb(220,224,232);
+            AutoSize=true;Cursor=Cursors.Hand;ForeColor=Color.FromArgb(201,209,217);
             SetStyle(ControlStyles.UserPaint|ControlStyles.OptimizedDoubleBuffer|ControlStyles.AllPaintingInWmPaint|ControlStyles.ResizeRedraw,true);
         }
         public override Size GetPreferredSize(Size proposedSize){
@@ -442,13 +444,13 @@ sealed class GuardWindow : Form {
             return new Size(sz.Width+26,Math.Max(22,sz.Height+4));
         }
         protected override void OnPaint(PaintEventArgs e){
-            Color bg=EffectiveBackColor(Parent,Color.FromArgb(31,33,39));
+            Color bg=EffectiveBackColor(Parent,Color.FromArgb(22,27,34));
             e.Graphics.Clear(bg);
             e.Graphics.SmoothingMode=SmoothingMode.AntiAlias;
             int box=15,y=(Height-box)/2;
-            Color fill=Checked?Color.FromArgb(10,132,255):Color.FromArgb(19,20,24);
-            Color border=Checked?Color.FromArgb(10,132,255):Color.FromArgb(68,73,88);
-            if(!Enabled){fill=Color.FromArgb(37,39,46);border=Color.FromArgb(52,55,65);}
+            Color fill=Checked?Color.FromArgb(12,133,153):Color.FromArgb(33,38,45);
+            Color border=Checked?Color.FromArgb(12,133,153):Color.FromArgb(72,79,88);
+            if(!Enabled){fill=Color.FromArgb(33,38,45);border=Color.FromArgb(48,54,61);}
             using(var path=RoundRect(1,y,box,box,4)){
                 using(var brush=new SolidBrush(fill))e.Graphics.FillPath(brush,path);
                 using(var pen=new Pen(border,1f))e.Graphics.DrawPath(pen,path);
@@ -458,7 +460,7 @@ sealed class GuardWindow : Form {
                     e.Graphics.DrawLines(pen,new[]{new PointF(4.5f,y+7.8f),new PointF(7.2f,y+10.5f),new PointF(12.2f,y+4.8f)});
             }
             var textRect=new Rectangle(23,0,Math.Max(0,Width-23),Height);
-            TextRenderer.DrawText(e.Graphics,Text,Font,textRect,Enabled?ForeColor:Color.FromArgb(108,114,128),TextFormatFlags.Left|TextFormatFlags.VerticalCenter|TextFormatFlags.EndEllipsis);
+            TextRenderer.DrawText(e.Graphics,Text,Font,textRect,Enabled?ForeColor:Color.FromArgb(139,148,158),TextFormatFlags.Left|TextFormatFlags.VerticalCenter|TextFormatFlags.EndEllipsis);
         }
     }
     sealed class ProtocolPicker : TableLayoutPanel {
@@ -475,19 +477,19 @@ sealed class GuardWindow : Form {
                 SetStyle(ControlStyles.UserPaint|ControlStyles.OptimizedDoubleBuffer|ControlStyles.AllPaintingInWmPaint|ControlStyles.ResizeRedraw,true);
             }
             protected override void OnPaint(PaintEventArgs e){
-                e.Graphics.Clear(Color.FromArgb(19,20,24));
+                e.Graphics.Clear(Color.FromArgb(33,38,45));
                 e.Graphics.SmoothingMode=SmoothingMode.AntiAlias;
                 if(Checked){
                     using(var path=RoundRect(0,0,Width-1,Height-1,6)){
-                        using(var brush=new SolidBrush(Color.FromArgb(52,56,68)))e.Graphics.FillPath(brush,path);
-                        using(var pen=new Pen(Color.FromArgb(72,77,92),1f))e.Graphics.DrawPath(pen,path);
+                        using(var brush=new SolidBrush(Color.FromArgb(48,54,61)))e.Graphics.FillPath(brush,path);
+                        using(var pen=new Pen(Color.FromArgb(72,79,88),1f))e.Graphics.DrawPath(pen,path);
                     }
                 }
-                TextRenderer.DrawText(e.Graphics,Text,Font,ClientRectangle,Checked?Color.White:Color.FromArgb(148,154,176),TextFormatFlags.HorizontalCenter|TextFormatFlags.VerticalCenter);
+                TextRenderer.DrawText(e.Graphics,Text,Font,ClientRectangle,Checked?Color.White:Color.FromArgb(139,148,158),TextFormatFlags.HorizontalCenter|TextFormatFlags.VerticalCenter);
             }
         }
         protected override void OnPaintBackground(PaintEventArgs e){
-            PaintSurface(this,e.Graphics,Color.FromArgb(19,20,24),Color.FromArgb(45,48,57),8);
+            PaintSurface(this,e.Graphics,Color.FromArgb(33,38,45),Color.FromArgb(72,79,88),8);
         }
         public ProtocolPicker(){
             DoubleBuffered=true;AutoSize=true;Dock=DockStyle.Fill;ColumnCount=3;Padding=new Padding(2);Margin=new Padding(0,3,0,8);
@@ -528,7 +530,7 @@ sealed class GuardWindow : Form {
         if(pages.TabCount==1){
             var topBtns=new FlowLayoutPanel{AutoSize=true,Margin=Padding.Empty,WrapContents=false,Anchor=AnchorStyles.Right,BackColor=Color.Transparent};
             var shopBtn=ActionButton("Магазин",(sender,e)=>pages.SelectedIndex=4);
-            shopBtn.BackColor=Color.FromArgb(24,42,68);((SoftButton)shopBtn).BorderColor=Color.FromArgb(46,84,136);shopBtn.ForeColor=Color.FromArgb(115,184,255);
+            shopBtn.BackColor=Color.FromArgb(18,45,54);((SoftButton)shopBtn).BorderColor=Color.FromArgb(46,120,136);shopBtn.ForeColor=Color.FromArgb(102,217,232);
             shopBtn.Margin=new Padding(0,0,6,0);
             var gear=ActionButton("Настройки",(sender,e)=>pages.SelectedIndex=3);
             gear.Margin=Padding.Empty;
@@ -543,7 +545,7 @@ sealed class GuardWindow : Form {
             Font=heading?(headingFont??Font):(captionFont??Font),Margin=new Padding(2,heading?6:2,2,2)};
     }
     RoundedCard EntryBox(TextBox input){
-        var box=new RoundedCard{Dock=DockStyle.Fill,AutoSize=true,ColumnCount=1,BackColor=inset,BorderColor=Color.FromArgb(50,54,66),Radius=8,Padding=new Padding(10,7,10,7),Margin=new Padding(0,4,0,6)};
+        var box=new RoundedCard{Dock=DockStyle.Fill,AutoSize=true,ColumnCount=1,BackColor=inset,BorderColor=Color.FromArgb(72,79,88),Radius=8,Padding=new Padding(10,7,10,7),Margin=new Padding(0,4,0,6)};
         box.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,100));
         input.Anchor=AnchorStyles.Left|AnchorStyles.Right;input.BackColor=box.BackColor;input.ForeColor=ink;input.BorderStyle=BorderStyle.None;
         box.Controls.Add(input);return box;
@@ -652,7 +654,7 @@ sealed class GuardWindow : Form {
             e.Graphics.Clear(BackColor);
             int h=Math.Max(16,Font.Height),w=2*h;
             var track=new Rectangle(Width-w-2,(Height-h)/2,w,h);
-            Color trackColor=Checked?Color.FromArgb(55,119,217):Color.FromArgb(95,98,104);
+            Color trackColor=Checked?Color.FromArgb(12,133,153):Color.FromArgb(48,54,61);
             e.Graphics.SmoothingMode=SmoothingMode.AntiAlias;
             using(var path=new GraphicsPath()){
                 path.AddArc(track.Left,track.Top,h,h,90,180);
@@ -714,7 +716,7 @@ sealed class GuardWindow : Form {
         var services=Copy("Сервисы",true);services.Font=captionFont;services.Margin=new Padding(0,0,0,5);services.ForeColor=muted;
         results.Controls.Add(services,0,0);results.SetColumnSpan(services,3);
         var marks=new[]{Mark.Sun,Mark.Chat,Mark.Stars};
-        var colors=new[]{Color.FromArgb(255,159,10),Color.FromArgb(48,209,176),Color.FromArgb(165,148,255)};
+        var colors=new[]{Color.FromArgb(240,140,0),Color.FromArgb(18,184,134),Color.FromArgb(151,117,250)};
         for(int i=0;i<3;i++){
             int row=1+3*i;
             var name=Copy(names[i+1],true);
@@ -773,9 +775,9 @@ sealed class GuardWindow : Form {
         activityCard.Click+=openFlows;actIcon.Click+=openFlows;actTitle.Click+=openFlows;actChev.Click+=openFlows;
         activityCard.Controls.Add(actIcon,0,0);activityCard.Controls.Add(actTitle,1,0);activityCard.Controls.Add(actChev,2,0);
         home.Controls.Add(activityCard);
-        var vectraCard=Card();vectraCard.Padding=new Padding(14,9,14,9);vectraCard.BackColor=Color.FromArgb(20,30,46);vectraCard.BorderColor=Color.FromArgb(38,60,92);vectraCard.ColumnCount=3;vectraCard.ColumnStyles.Clear();
+        var vectraCard=Card();vectraCard.Padding=new Padding(14,9,14,9);vectraCard.BackColor=Color.FromArgb(16,33,42);vectraCard.BorderColor=Color.FromArgb(37,93,108);vectraCard.ColumnCount=3;vectraCard.ColumnStyles.Clear();
         vectraCard.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));vectraCard.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,100));vectraCard.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-        var vectraGlyph=new Glyph(Mark.Bolt,Color.FromArgb(56,152,255));vectraGlyph.Size=new Size(22,22);vectraGlyph.Anchor=AnchorStyles.None;vectraGlyph.Margin=new Padding(0,0,10,0);
+        var vectraGlyph=new Glyph(Mark.Bolt,Color.FromArgb(59,201,219));vectraGlyph.Size=new Size(22,22);vectraGlyph.Anchor=AnchorStyles.None;vectraGlyph.Margin=new Padding(0,0,10,0);
         vectraCard.Controls.Add(vectraGlyph,0,0);
         var vectraTitle=Copy("Vectra Connect",true);vectraTitle.Margin=new Padding(0,0,4,1);
         var vectraSub=Copy("Лучший VPN-сервис для быстрой и стабильной работы",false);vectraSub.Margin=new Padding(0,0,4,0);
@@ -784,10 +786,10 @@ sealed class GuardWindow : Form {
         vectraText.Controls.Add(vectraTitle);vectraText.Controls.Add(vectraSub);
         vectraCard.Controls.Add(vectraText,1,0);
         var vectraOpen=ActionButton("Открыть",(sender,e)=>{try{Process.Start(new ProcessStartInfo("https://pay.vectra-pro.net/store"){UseShellExecute=true});}catch{}});
-        vectraOpen.BackColor=Color.FromArgb(34,52,78);((SoftButton)vectraOpen).BorderColor=Color.FromArgb(58,86,128);vectraOpen.Anchor=AnchorStyles.Right;
+        vectraOpen.BackColor=accent;vectraOpen.ForeColor=Color.White;((SoftButton)vectraOpen).BorderColor=Color.FromArgb(59,201,219);vectraOpen.Anchor=AnchorStyles.Right;
         vectraCard.Controls.Add(vectraOpen,2,0);
         home.Controls.Add(vectraCard);
-        updateBanner=Card();updateBanner.BackColor=Color.FromArgb(23,36,56);updateBanner.BorderColor=Color.FromArgb(40,68,108);updateBanner.ColumnCount=2;updateBanner.ColumnStyles.Clear();
+        updateBanner=Card();updateBanner.BackColor=Color.FromArgb(16,33,42);updateBanner.BorderColor=Color.FromArgb(37,93,108);updateBanner.ColumnCount=2;updateBanner.ColumnStyles.Clear();
         updateBanner.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,100));updateBanner.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
         updateBannerText=Copy("Доступно обновление",true);updateBannerText.Margin=new Padding(2,4,6,4);
         updateBanner.Controls.Add(updateBannerText,0,0);
@@ -807,7 +809,7 @@ sealed class GuardWindow : Form {
             catch(IOException){RelayEnded();}
         };
         actions.Controls.Add(checkAddress,1,0);home.Controls.Add(actions);
-        var heading=Copy("Общий прокси",true);heading.Font=new Font("Segoe UI Semibold",14.5F);heading.Margin=new Padding(2,2,2,4);settings.Controls.Add(heading);inputFeedback.ForeColor=Color.FromArgb(255,159,10);settings.Controls.Add(inputFeedback);ProxyInputs(settings,0);
+        var heading=Copy("Общий прокси",true);heading.Font=new Font("Segoe UI Semibold",14.5F);heading.Margin=new Padding(2,2,2,4);settings.Controls.Add(heading);inputFeedback.ForeColor=Color.FromArgb(255,169,77);settings.Controls.Add(inputFeedback);ProxyInputs(settings,0);
         savedProxiesCard=Card();
         savedProxiesCard.Controls.Add(Copy("Сохранённые прокси",true));
         savedProxiesList=new TableLayoutPanel{AutoSize=true,AutoSizeMode=AutoSizeMode.GrowAndShrink,Dock=DockStyle.Top,ColumnCount=1,Margin=Padding.Empty};
@@ -817,7 +819,7 @@ sealed class GuardWindow : Form {
         settings.Controls.Add(savedProxiesCard);
         var buyLinkCard=Card();buyLinkCard.Padding=new Padding(14,8,14,8);buyLinkCard.ColumnCount=3;buyLinkCard.ColumnStyles.Clear();buyLinkCard.Cursor=Cursors.Hand;
         buyLinkCard.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));buyLinkCard.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,100));buyLinkCard.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
-        var buyIcon=new Glyph(Mark.Globe,Color.FromArgb(77,163,255));buyIcon.Size=new Size(18,18);buyIcon.Margin=new Padding(0,3,8,0);
+        var buyIcon=new Glyph(Mark.Globe,Color.FromArgb(59,201,219));buyIcon.Size=new Size(18,18);buyIcon.Margin=new Padding(0,3,8,0);
         var buyLbl=Copy("Купить чистый прокси",true);buyLbl.Margin=new Padding(0,2,4,2);buyLbl.Cursor=Cursors.Hand;
         var buyChev=Copy("›",false);buyChev.Font=new Font("Segoe UI",11F);buyChev.Anchor=AnchorStyles.Right;buyChev.Margin=new Padding(0,1,0,2);buyChev.Cursor=Cursors.Hand;
         EventHandler openBuy=(s,e)=>OpenStoreDetail("proxy");
@@ -885,15 +887,15 @@ sealed class GuardWindow : Form {
         var storeTitle=Copy("Магазин",true);storeTitle.Font=new Font("Segoe UI Semibold",15F);storeTitle.Margin=new Padding(2,2,2,6);
         storePage.Controls.Add(storeTitle);
         var storeGroup=Card();storeGroup.Padding=new Padding(14,4,14,4);
-        storeGroup.Controls.Add(StoreMenuRow(Mark.Globe,Color.FromArgb(77,163,255),"Чистый прокси","Статический IP без скачков и банов",null,(s,e)=>OpenStoreDetail("proxy")));
+        storeGroup.Controls.Add(StoreMenuRow(Mark.Globe,Color.FromArgb(59,201,219),"Чистый прокси","Статический IP без скачков и банов",null,(s,e)=>OpenStoreDetail("proxy")));
         storeGroup.Controls.Add(new Panel{Height=1,Dock=DockStyle.Top,Margin=new Padding(0,2,0,2),BackColor=cardBorder});
-        storeGroup.Controls.Add(StoreMenuRow(Mark.Bolt,Color.FromArgb(77,163,255),"Карта Vectra Pay","Для оплаты Claude, ChatGPT и Cursor",null,(s,e)=>OpenStoreDetail("card")));
+        storeGroup.Controls.Add(StoreMenuRow(Mark.Bolt,Color.FromArgb(151,117,250),"Карта Vectra Pay","Для оплаты Claude, ChatGPT и Cursor",null,(s,e)=>OpenStoreDetail("card")));
         storeGroup.Controls.Add(new Panel{Height=1,Dock=DockStyle.Top,Margin=new Padding(0,2,0,2),BackColor=cardBorder});
-        storeGroup.Controls.Add(StoreMenuRow(Mark.Stars,Color.FromArgb(255,179,64),"Аккаунт Claude","Верифицированный · можно сразу с IP",null,(s,e)=>OpenStoreDetail("claude")));
+        storeGroup.Controls.Add(StoreMenuRow(Mark.Stars,Color.FromArgb(240,140,0),"Аккаунт Claude","Верифицированный · можно сразу с IP",null,(s,e)=>OpenStoreDetail("claude")));
         storePage.Controls.Add(storeGroup);
         var purchasesGroup=Card();purchasesGroup.Padding=new Padding(14,4,14,4);
         storePurchasesCount=Copy("",false);storePurchasesCount.Anchor=AnchorStyles.Right;storePurchasesCount.Margin=new Padding(0,2,4,2);
-        purchasesGroup.Controls.Add(StoreMenuRow(Mark.CheckCircle,Color.FromArgb(76,224,101),"Мои покупки","Карты, аккаунты и прокси",storePurchasesCount,(s,e)=>OpenStoreDetail("purchases")));
+        purchasesGroup.Controls.Add(StoreMenuRow(Mark.CheckCircle,Color.FromArgb(18,184,134),"Мои покупки","Карты, аккаунты и прокси",storePurchasesCount,(s,e)=>OpenStoreDetail("purchases")));
         storePage.Controls.Add(purchasesGroup);
         var storeDetailPage=Page("Детали");
         storeDetailHost=new TableLayoutPanel{AutoSize=true,AutoSizeMode=AutoSizeMode.GrowAndShrink,Dock=DockStyle.Top,ColumnCount=1,Margin=Padding.Empty,BackColor=Color.Transparent};
@@ -928,9 +930,33 @@ sealed class GuardWindow : Form {
         InitWebUi(dataDirectory);
         ResumeLayout(true);
     }
+    static string BuildVectraFontCss(){
+        var specs=new[]{
+            new[]{"vectra-font-montserrat-400.woff2","Montserrat","400"},
+            new[]{"vectra-font-montserrat-500.woff2","Montserrat","500"},
+            new[]{"vectra-font-montserrat-600.woff2","Montserrat","600"},
+            new[]{"vectra-font-montserrat-700.woff2","Montserrat","700"},
+            new[]{"vectra-font-unbounded-700.woff2","Unbounded","700"}
+        };
+        var asm=Assembly.GetExecutingAssembly();
+        var sb=new StringBuilder();
+        foreach(var spec in specs){
+            using(var st=asm.GetManifestResourceStream(spec[0])){
+                if(st==null)continue;
+                using(var ms=new MemoryStream()){
+                    st.CopyTo(ms);
+                    sb.Append("@font-face{font-family:'").Append(spec[1])
+                      .Append("';font-style:normal;font-weight:").Append(spec[2])
+                      .Append(";font-display:swap;src:url(data:font/woff2;base64,")
+                      .Append(Convert.ToBase64String(ms.ToArray())).Append(") format('woff2');}\n");
+                }
+            }
+        }
+        return sb.ToString();
+    }
     async void InitWebUi(string dataDirectory){
         try{
-            webView=new WebView2{Dock=DockStyle.Fill,Visible=false,DefaultBackgroundColor=Color.FromArgb(17,18,22)};
+            webView=new WebView2{Dock=DockStyle.Fill,Visible=false,DefaultBackgroundColor=Color.FromArgb(13,17,23)};
             Controls.Add(webView);
             webView.BringToFront();
             string udfs=Path.Combine(dataDirectory,"webview2");
@@ -950,6 +976,7 @@ sealed class GuardWindow : Form {
             using(var stream=Assembly.GetExecutingAssembly().GetManifestResourceStream("guard-ui.html"))
             using(var reader=new StreamReader(stream,Encoding.UTF8))
                 html=reader.ReadToEnd();
+            html=html.Replace("/*__VECTRA_FONTS__*/",BuildVectraFontCss());
             webView.NavigateToString(html);
         }catch(Exception ex){
             webInitError=ex.ToString();
@@ -1274,7 +1301,7 @@ sealed class GuardWindow : Form {
         patchError.Visible=showError;
         switch(state){
             case "patched":
-                patchState.Text="Пропатчен"+suffix;patchState.ForeColor=Color.FromArgb(120,200,140);
+                patchState.Text="Пропатчен"+suffix;patchState.ForeColor=Color.FromArgb(32,201,151);
                 patchButton.Text="Восстановить";patchButton.Enabled=true;break;
             case "unpatched":
                 patchState.Text="Не пропатчен"+suffix;patchState.ForeColor=muted;
@@ -1284,10 +1311,10 @@ sealed class GuardWindow : Form {
                 patchButton.Text="Пропатчить";patchButton.Enabled=false;break;
             case "unsupported":
                 patchState.Text=String.IsNullOrEmpty(detail)?"Версия не поддерживается":detail;
-                patchState.ForeColor=Color.FromArgb(255,195,111);patchButton.Text="Пропатчить";patchButton.Enabled=false;break;
+                patchState.ForeColor=Color.FromArgb(255,169,77);patchButton.Text="Пропатчить";patchButton.Enabled=false;break;
             default:
                 patchState.Text=String.IsNullOrEmpty(detail)?"Ошибка патчера":detail;
-                patchState.ForeColor=Color.FromArgb(255,195,111);
+                patchState.ForeColor=Color.FromArgb(255,169,77);
                 patchButton.Text="Повторить";patchButton.Enabled=true;break;
         }
     }
@@ -1517,10 +1544,10 @@ sealed class GuardWindow : Form {
             c.Controls.Add(Copy("Срок",false));
             var termRow=new TableLayoutPanel{AutoSize=true,Dock=DockStyle.Fill,ColumnCount=2,Margin=new Padding(0,4,0,10)};
             termRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,50));termRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,50));
-            var m1=ActionButton("1 месяц",(s,e)=>{});m1.Dock=DockStyle.Fill;m1.BackColor=Color.FromArgb(52,56,68);
+            var m1=ActionButton("1 месяц",(s,e)=>{});m1.Dock=DockStyle.Fill;m1.BackColor=Color.FromArgb(48,54,61);
             var m3=ActionButton("3 месяца",(s,e)=>{});m3.Dock=DockStyle.Fill;m3.Margin=new Padding(6,0,0,0);
-            m1.Click+=(s,e)=>{m1.BackColor=Color.FromArgb(52,56,68);m3.BackColor=btnFill;m1.Invalidate();m3.Invalidate();};
-            m3.Click+=(s,e)=>{m3.BackColor=Color.FromArgb(52,56,68);m1.BackColor=btnFill;m1.Invalidate();m3.Invalidate();};
+            m1.Click+=(s,e)=>{m1.BackColor=Color.FromArgb(48,54,61);m3.BackColor=btnFill;m1.Invalidate();m3.Invalidate();};
+            m3.Click+=(s,e)=>{m3.BackColor=Color.FromArgb(48,54,61);m1.BackColor=btnFill;m1.Invalidate();m3.Invalidate();};
             termRow.Controls.Add(m1,0,0);termRow.Controls.Add(m3,1,0);
             c.Controls.Add(termRow);
             var pay=ActionButton("Оплатить · Скоро",(s,e)=>{});pay.Dock=DockStyle.Fill;pay.Enabled=false;pay.MinimumSize=new Size(0,34);
@@ -1534,10 +1561,10 @@ sealed class GuardWindow : Form {
             c.Controls.Add(Copy("Номинал",false));
             var amtRow=new TableLayoutPanel{AutoSize=true,Dock=DockStyle.Fill,ColumnCount=3,Margin=new Padding(0,4,0,10)};
             amtRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,33.3f));amtRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,33.3f));amtRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,33.4f));
-            var a20=ActionButton("$20",(s,e)=>{});a20.Dock=DockStyle.Fill;a20.BackColor=Color.FromArgb(52,56,68);
+            var a20=ActionButton("$20",(s,e)=>{});a20.Dock=DockStyle.Fill;a20.BackColor=Color.FromArgb(48,54,61);
             var a100=ActionButton("$100",(s,e)=>{});a100.Dock=DockStyle.Fill;a100.Margin=new Padding(6,0,0,0);
             var a200=ActionButton("$200",(s,e)=>{});a200.Dock=DockStyle.Fill;a200.Margin=new Padding(6,0,0,0);
-            Action<Button> pickAmt=sel=>{foreach(var b in new[]{a20,a100,a200}){b.BackColor=b==sel?Color.FromArgb(52,56,68):btnFill;b.Invalidate();}};
+            Action<Button> pickAmt=sel=>{foreach(var b in new[]{a20,a100,a200}){b.BackColor=b==sel?Color.FromArgb(48,54,61):btnFill;b.Invalidate();}};
             a20.Click+=(s,e)=>pickAmt(a20);a100.Click+=(s,e)=>pickAmt(a100);a200.Click+=(s,e)=>pickAmt(a200);
             amtRow.Controls.Add(a20,0,0);amtRow.Controls.Add(a100,1,0);amtRow.Controls.Add(a200,2,0);
             c.Controls.Add(amtRow);
@@ -1698,21 +1725,21 @@ sealed class GuardWindow : Form {
         updateBusy=false;
         if(state=="available" && !String.IsNullOrEmpty(latest)){
             availableVersion=latest;
-            updateState.Text="Доступна версия "+latest;updateState.ForeColor=Color.FromArgb(130,190,255);
+            updateState.Text="Доступна версия "+latest;updateState.ForeColor=Color.FromArgb(102,217,232);
             updateButton.Text="Обновить";updateButton.BackColor=accent;updateButton.Enabled=true;
             updateBannerText.Text="Доступно обновление "+latest;updateBanner.Visible=true;updateBannerButton.Enabled=true;
         }else if(state=="installing"){
             updateState.Text=String.IsNullOrEmpty(detail)?"Устанавливаем обновление…":detail;
-            updateState.ForeColor=Color.FromArgb(120,200,140);
+            updateState.ForeColor=Color.FromArgb(32,201,151);
             quitting=true;Close();
         }else if(state=="current"){
             availableVersion="";
             updateState.Text="Установлена последняя версия ("+Application.ProductVersion+")";updateState.ForeColor=muted;
-            updateButton.Text="Проверить";updateButton.BackColor=card;updateButton.Enabled=true;
+            updateButton.Text="Проверить";updateButton.BackColor=btnFill;updateButton.Enabled=true;
             updateBanner.Visible=false;
         }else{
             updateState.Text=String.IsNullOrEmpty(detail)?"Не удалось проверить обновления":detail;
-            updateState.ForeColor=Color.FromArgb(255,140,130);
+            updateState.ForeColor=Color.FromArgb(255,107,107);
             updateButton.Text="Проверить";updateButton.Enabled=true;updateBannerButton.Enabled=true;
         }
     }
@@ -1735,15 +1762,15 @@ sealed class GuardWindow : Form {
         verdict.Text=open?"Можно работать":relay==null?"Прокси отключён":leases==null?"Проверяем подключение":"Доступ ограничен";
         bool closed=relay!=null && leases!=null && text.StartsWith("Доступно сервисов: 0 из 3",StringComparison.Ordinal);
         if(closed)verdict.Text="Доступ закрыт";
-        verdict.ForeColor=open?Color.FromArgb(50,215,75):closed?Color.FromArgb(255,69,58):Color.FromArgb(255,159,10);
-        summary.BackColor=relay==null?card:open?Color.FromArgb(22,41,32):closed?Color.FromArgb(46,26,29):Color.FromArgb(42,34,22);
-        summary.BorderColor=relay==null?cardBorder:open?Color.FromArgb(35,71,54):closed?Color.FromArgb(84,43,48):Color.FromArgb(74,58,32);
+        verdict.ForeColor=open?Color.FromArgb(32,201,151):closed?Color.FromArgb(255,107,107):Color.FromArgb(255,169,77);
+        summary.BackColor=relay==null?card:open?Color.FromArgb(17,39,34):closed?Color.FromArgb(44,21,25):Color.FromArgb(43,32,18);
+        summary.BorderColor=relay==null?cardBorder:open?Color.FromArgb(25,112,86):closed?Color.FromArgb(130,42,46):Color.FromArgb(136,88,24);
         if(relay==null)verdict.ForeColor=ink;
         bool routing=ProxyOnly && relayReady;
-        if(routing){verdict.Text="Только прокси";verdict.ForeColor=ink;summary.BackColor=leases==null?card:open?Color.FromArgb(22,41,32):Color.FromArgb(42,34,22);summary.BorderColor=leases==null?cardBorder:open?Color.FromArgb(35,71,54):Color.FromArgb(74,58,32);}
+        if(routing){verdict.Text="Только прокси";verdict.ForeColor=ink;summary.BackColor=leases==null?card:open?Color.FromArgb(17,39,34):Color.FromArgb(43,32,18);summary.BorderColor=leases==null?cardBorder:open?Color.FromArgb(25,112,86):Color.FromArgb(136,88,24);}
         bool danger=leases!=null && leases.Values.Any(r=>r.HighRisk && r.Until==0);
-        if(routing && danger){verdict.Text="Высокий риск";verdict.ForeColor=Color.FromArgb(255,69,58);summary.BackColor=Color.FromArgb(46,26,29);summary.BorderColor=Color.FromArgb(84,43,48);}
-        if(retrying && relay==null){verdict.Text="Восстанавливаем соединение";proxyBadge.Text="Переподключение";verdict.ForeColor=Color.FromArgb(255,159,10);}
+        if(routing && danger){verdict.Text="Высокий риск";verdict.ForeColor=Color.FromArgb(255,107,107);summary.BackColor=Color.FromArgb(44,21,25);summary.BorderColor=Color.FromArgb(130,42,46);}
+        if(retrying && relay==null){verdict.Text="Восстанавливаем соединение";proxyBadge.Text="Переподключение";verdict.ForeColor=Color.FromArgb(255,169,77);}
         if(verdictGlyph!=null){
             verdictGlyph.CurrentMark=relay==null?Mark.Shield:(open && !(routing && danger))?Mark.CheckCircle:Mark.Warn;
             verdictGlyph.ForeColor=verdict.ForeColor;
@@ -2088,8 +2115,8 @@ sealed class GuardWindow : Form {
         for(int i=0;i<outcomes.Length;i++){
             Reading r;string caption;Color color;
             if(!leases.TryGetValue(names[i+1],out r)){caption="Проверяем…";color=muted;waiting++;}
-            else if(r.Until>now){caption=ProxyOnly?"✓  Низкий риск":"✓  Можно работать";color=Color.LightGreen;open++;}
-            else{caption=ProxyOnly?(r.HighRisk?"×  Высокий риск":"!  Есть замечание"):"×  Закрыт";color=ProxyOnly && !r.HighRisk?Color.FromArgb(255,195,111):Color.LightSalmon;}
+            else if(r.Until>now){caption=ProxyOnly?"✓  Низкий риск":"✓  Можно работать";color=Color.FromArgb(32,201,151);open++;}
+            else{caption=ProxyOnly?(r.HighRisk?"×  Высокий риск":"!  Есть замечание"):"×  Закрыт";color=ProxyOnly && !r.HighRisk?Color.FromArgb(255,169,77):Color.FromArgb(255,107,107);}
             if(outcomes[i].Text!=caption){outcomes[i].Text=caption;outcomes[i].ForeColor=color;}
             string reason=r==null || r.Until>now?"":FriendlyReason(r);
             if(r!=null && r.Until<=now && String.IsNullOrEmpty(reason))reason="Срок проверки истёк.";
@@ -2109,7 +2136,7 @@ sealed class GuardWindow : Form {
         Directory.CreateDirectory(folder);
         if(webReady && webView!=null && !webView.IsDisposed && webView.CoreWebView2!=null){
             SyncWebUi(true);
-            await Task.Delay(140);
+            await Task.Delay(340);
             using(var fs=File.Create(Path.Combine(folder,file)))
                 await webView.CoreWebView2.CapturePreviewAsync(CoreWebView2CapturePreviewImageFormat.Png,fs);
             return;

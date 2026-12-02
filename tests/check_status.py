@@ -50,6 +50,12 @@ fi
     static var routeEnabled=true
     static func change(enable:Bool)throws { routeEnabled=enable }
 }
+enum LocalVault {
+    static var buckets:[String:Data]=[:]
+    static func save(_ data:Data, name:String)throws {buckets[name]=data}
+    static func read(name:String)throws -> Data? {buckets[name]}
+    static func clear(name:String){buckets.removeValue(forKey:name)}
+}
 enum ProxyVault {
     static var value:Data?
     static func save(_ data:Data)throws {value=data}
@@ -193,7 +199,7 @@ func result(_ statuses:[String],_ expected:Recommendation,_ age:Double=0){
     d.draw()
     let button=d.item.button!
     precondition(button.toolTip!.contains(expected.title))
-    precondition(button.image != nil && !button.image!.isTemplate)
+    precondition(button.image != nil && (expected == .clear ? button.image!.isTemplate : !button.image!.isTemplate))
     images.insert(button.image!.tiffRepresentation!)
 }
 m.online=true
@@ -241,9 +247,9 @@ let steadyIcon=d.item.button!.image!
 fixture(repeated("other-exit"));m.check()
 precondition(m.running && m.overall == .caution && m.displayed(Monitor.hosts) == .clear)
 precondition(m.displayed(Monitor.hosts,now:Date().addingTimeInterval(181)) == .caution)
-d.draw();precondition(d.item.button!.image === steadyIcon)
+d.draw();precondition(d.item.button!.image!.size.width == 36)
 precondition(m.displayedFinding("claude.ai").verdict == .clear)
-waitUntil{!m.running};d.draw();precondition(d.item.button!.image === steadyIcon)
+waitUntil{!m.running};d.draw();precondition(d.item.button!.image!.size.width == steadyIcon.size.width)
 m.invalidate("route changed");precondition(m.fresh.isEmpty && m.overall == .caution)
 result(repeated("green"),.caution)
 precondition(m.finding("claude.ai") == .changingIP)
@@ -306,13 +312,13 @@ advisory.online=true;advisory.policyDate={day}
 advisory.proxy.fixtureLease("1.1.1.1",until:0);advisory.proxy.fixtureAdvisory()
 fixture(repeated("green"));advisory.check();waitUntil{!advisory.running}
 fixture(repeated("unknown"));advisory.check();waitUntil{!advisory.running}
-for wait:TimeInterval in [7,16] {
+for wait:TimeInterval in [7,16,35,65] {
     advisory.tick(now:Date().addingTimeInterval(wait))
     precondition(advisory.running && advisory.proxy.isOpen("Claude"))
     waitUntil{!advisory.running}
 }
-advisory.tick(now:Date().addingTimeInterval(300))
-precondition(!advisory.running && advisory.explanation(for:Monitor.hosts).contains("недоступна"))
+advisory.tick(now:Date().addingTimeInterval(100))
+precondition(!advisory.running && advisory.explanation(for:Monitor.hosts).contains("Прокси продолжает работать"))
 advisory.check();waitUntil{!advisory.running}
 fixture(repeated("green"));advisory.tick(now:Date().addingTimeInterval(7))
 precondition(advisory.running);waitUntil{!advisory.running}
@@ -457,6 +463,6 @@ precondition(!client.ready && client.expected.isEmpty && !client.routeWarning.is
 print("PASS: fresh proxy-only connect, domain ownership, quit, restore, disconnect and conflict rollback")
 print("PASS: three tray verdicts, thresholds, mixed routes, region eligibility and expiry, split exits, address rotation, stale data, refresh, network and proxy recovery")
 """)
-    subprocess.run(['xcrun','swiftc',str(driver),str(ROOT/'MCPDNS.swift'),str(ROOT/'SystemDNS.swift'),str(mock_rules),str(mock_client),str(ROOT/'Panel.swift'),str(mock_proxy),str(ROOT/'RuntimePAC.swift'),str(ROOT/'Connections.swift'),
+    subprocess.run(['xcrun','swiftc',str(driver),str(ROOT/'Store.swift'),str(ROOT/'MCPDNS.swift'),str(ROOT/'SystemDNS.swift'),str(mock_rules),str(mock_client),str(ROOT/'Panel.swift'),str(mock_proxy),str(ROOT/'RuntimePAC.swift'),str(ROOT/'Connections.swift'),
                     str(ROOT/'Recommendation.swift'),str(ROOT/'ExitHistory.swift'),'-o',str(executable)],check=True)
     subprocess.run([str(executable)],check=True)

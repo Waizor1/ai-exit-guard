@@ -5,238 +5,476 @@
 <meta name="viewport" content="width=device-width,initial-scale=1" />
 <title>AI Exit Guard</title>
 <style>
+  /*__VECTRA_FONTS__*/
+
   :root {
     color-scheme: dark;
-    /* Obsidian Glass palette — crisp, high-contrast depth for Windows */
-    --bg: #111216;
-    --card: #191b21;
-    --card-hover: #1e2129;
-    --inset: #111216;
-    --border: rgba(255, 255, 255, 0.075);
-    --border-strong: rgba(255, 255, 255, 0.12);
-    --hairline: rgba(255, 255, 255, 0.06);
-    --ink: #f3f4f6;
-    --muted: #8890a2;
-    --dim: #636b7d;
-    --blue: #3b82f6;
-    --blue-light: #93c5fd;
-    --green: #4ade80;
-    --amber: #fbbf24;
-    --red: #f87171;
-    --radius: 12px;
+    /* Vectra Connect Unified Design Code (Dec 2026 tokens) */
+    --bg-deep: #0D1117;
+    --bg-app: #161B22;
+    --surface: #21262D;
+    --surface-raised: #30363D;
+    --card-bg: linear-gradient(135deg, #21262D 0%, #161B22 100%);
+    --card-featured: linear-gradient(135deg, rgba(21, 170, 191, 0.15) 0%, #161B22 72%);
+    --row-fill: rgba(255, 255, 255, 0.04);
+    --row-hover: rgba(255, 255, 255, 0.075);
+
+    --border: #484F58;
+    --border-muted: rgba(139, 148, 158, 0.20);
+    --border-strong: rgba(59, 201, 219, 0.38);
+
+    --ink-strong: #FFFFFF;
+    --ink: #C9D1D9;
+    --muted: #8B949E;
+    --dim: #6E7681;
+
+    --cyan: #3BC9DB;
+    --cyan-light: #66D9E8;
+    --cyan-dark: #15AABF;
+    --cyan-darker: #0C8599;
+    --cyan-hover: #0E94AB;
+    --cyan-pressed: #0B7285;
+    --violet: #9775FA;
+    --violet-light: #B197FC;
+
+    --teal: #12B886;
+    --teal-light: #20C997;
+    --green: #40C057;
+    --amber: #F08C00;
+    --amber-light: #FFA94D;
+    --red: #E03131;
+    --red-text: #FF6B6B;
+
+    --radius-xs: 4px;
+    --radius-sm: 6px;
+    --radius-md: 8px;
+    --radius-pill: 999px;
+
+    --font-ui: 'Montserrat', 'Segoe UI Variable Text', 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif;
+    --font-brand: 'Unbounded', 'Montserrat', 'Segoe UI', sans-serif;
+    --font-mono: ui-monospace, 'Cascadia Mono', 'JetBrains Mono', 'Consolas', monospace;
+
+    /* Vectra Motion Curves */
+    --ease-press-in: cubic-bezier(0.2, 0, 0, 1);
+    --ease-press-out: cubic-bezier(0.16, 1, 0.3, 1);
+    --ease-control: cubic-bezier(0.2, 0.8, 0.2, 1);
+    --ease-nav: cubic-bezier(0.22, 1, 0.36, 1);
   }
+
   * { box-sizing: border-box; margin: 0; padding: 0; -webkit-user-select: none; user-select: none; }
   input, textarea, .selectable { -webkit-user-select: text; user-select: text; }
+
   html, body {
-    background: var(--bg);
+    background: var(--bg-deep);
     color: var(--ink);
-    font-family: 'Segoe UI Variable Text', 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif;
+    font-family: var(--font-ui);
     font-size: 13px;
     font-weight: 400;
-    line-height: 1.4;
+    line-height: 1.42;
     -webkit-font-smoothing: antialiased;
     text-rendering: optimizeLegibility;
     overflow-x: hidden;
   }
+
   ::-webkit-scrollbar { width: 6px; }
   ::-webkit-scrollbar-track { background: transparent; }
-  ::-webkit-scrollbar-thumb { background: rgba(255,255,255,0.12); border-radius: 3px; }
-  ::-webkit-scrollbar-thumb:hover { background: rgba(255,255,255,0.22); }
+  ::-webkit-scrollbar-thumb { background: rgba(139, 148, 158, 0.24); border-radius: 3px; }
+  ::-webkit-scrollbar-thumb:hover { background: rgba(59, 201, 219, 0.42); }
 
+  /* Vectra App Canvas: 52x52 technical grid + top-left cyan & top-right violet ambient glows */
   .app {
-    padding: 13px 15px 15px;
+    position: relative;
+    padding: 14px 15px 15px;
     display: flex;
     flex-direction: column;
     gap: 10px;
     min-height: 100vh;
-    background: var(--bg);
-    background-image: radial-gradient(ellipse 85% 32% at 50% -6%, rgba(59, 130, 246, 0.11), transparent 72%);
+    background-color: var(--bg-deep);
+    background-image:
+      radial-gradient(ellipse 68% 36% at 8% 0%, rgba(6, 182, 212, 0.12), transparent 68%),
+      radial-gradient(ellipse 64% 34% at 96% 4%, rgba(121, 80, 242, 0.11), transparent 66%),
+      linear-gradient(rgba(139, 148, 158, 0.036) 1px, transparent 1px),
+      linear-gradient(90deg, rgba(139, 148, 158, 0.036) 1px, transparent 1px),
+      linear-gradient(180deg, var(--bg-app) 0%, var(--bg-deep) 100%);
+    background-size: 100% 100%, 100% 100%, 52px 52px, 52px 52px, 100% 100%;
+    background-position: 0 0, 0 0, -1px -1px, -1px -1px, 0 0;
   }
-  .app.glow-ok {
-    background-image: radial-gradient(ellipse 85% 32% at 50% -6%, rgba(52, 211, 153, 0.14), transparent 72%);
+  .app::before {
+    content: '';
+    position: fixed;
+    inset: 0;
+    pointer-events: none;
+    z-index: 0;
+    opacity: 0;
+    transition: opacity 320ms ease;
+    background: radial-gradient(ellipse 80% 34% at 50% -4%, var(--mood-glow, transparent), transparent 72%);
   }
-  .app.glow-warn {
-    background-image: radial-gradient(ellipse 85% 32% at 50% -6%, rgba(245, 158, 11, 0.14), transparent 72%);
+  .app.glow-ok { --mood-glow: rgba(18, 184, 134, 0.16); }
+  .app.glow-ok::before { opacity: 1; }
+  .app.glow-warn { --mood-glow: rgba(240, 140, 0, 0.16); }
+  .app.glow-warn::before { opacity: 1; }
+  .app.glow-bad { --mood-glow: rgba(224, 49, 49, 0.17); }
+  .app.glow-bad::before { opacity: 1; }
+  .app.glow-store { --mood-glow: rgba(59, 201, 219, 0.16); }
+  .app.glow-store::before { opacity: 1; }
+  .app > * { position: relative; z-index: 1; }
+
+  /* Page Motion Container */
+  .page-shell {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    flex: 1;
   }
-  .app.glow-bad {
-    background-image: radial-gradient(ellipse 85% 32% at 50% -6%, rgba(248, 113, 113, 0.15), transparent 72%);
+  .page-shell.enter-forward {
+    animation: vp-slide-forward 220ms var(--ease-nav) both;
   }
-  .app.glow-store {
-    background-image: radial-gradient(ellipse 85% 32% at 50% -6%, rgba(59, 130, 246, 0.15), transparent 72%);
+  .page-shell.enter-back {
+    animation: vp-slide-back 220ms var(--ease-nav) both;
+  }
+  .page-shell.enter-fade {
+    animation: vp-fade-up 200ms var(--ease-nav) both;
+  }
+  .page-shell.enter-forward .stagger-item,
+  .page-shell.enter-back .stagger-item,
+  .page-shell.enter-fade .stagger-item {
+    animation: vp-card-in 180ms var(--ease-nav) both;
+    animation-delay: calc(var(--i, 0) * 18ms);
   }
 
-  /* Header */
+  /* Header (Vectra MainHeader grammar) */
   .topbar {
     display: flex;
     align-items: center;
-    gap: 7px;
-    min-height: 28px;
+    gap: 8px;
+    min-height: 29px;
   }
   .back-btn {
     display: inline-flex;
     align-items: center;
-    gap: 3px;
-    background: none;
-    border: none;
-    color: var(--blue-light);
+    gap: 4px;
+    background: rgba(59, 201, 219, 0.10);
+    border: 1px solid var(--border-strong);
+    color: var(--cyan-light);
     font: inherit;
-    font-size: 12.5px;
-    font-weight: 500;
+    font-size: 12px;
+    font-weight: 600;
     cursor: pointer;
-    padding: 4px 7px 4px 3px;
-    margin-left: -4px;
-    border-radius: 7px;
-    transition: background 0.14s ease, color 0.14s ease;
+    padding: 4px 9px 4px 6px;
+    border-radius: var(--radius-sm);
+    transition: background 160ms var(--ease-control), border-color 160ms var(--ease-control), transform 180ms var(--ease-press-out);
   }
-  .back-btn:hover { background: rgba(59,130,246,0.12); color: #bfdbfe; }
+  .back-btn svg { transition: transform 180ms var(--ease-control); }
+  .back-btn:hover { background: rgba(59, 201, 219, 0.18); border-color: rgba(59, 201, 219, 0.62); color: var(--ink-strong); }
+  .back-btn:hover svg { transform: translateX(-2px); }
+  .back-btn:active { transform: scale(0.96); transition-duration: 70ms; }
+
   .brand-mark {
-    width: 24px; height: 24px;
-    border-radius: 7px;
-    background: linear-gradient(180deg, #212636 0%, #131620 100%);
-    border: 1px solid rgba(255,255,255,0.12);
+    width: 26px; height: 26px;
+    border-radius: var(--radius-sm);
+    background: var(--card-bg);
+    border: 1px solid var(--border-strong);
     display: inline-flex; align-items: center; justify-content: center;
-    box-shadow: 0 2px 6px rgba(0,0,0,0.35), inset 0 1px 0 rgba(255,255,255,0.08);
+    flex-shrink: 0;
+    transition: border-color 180ms var(--ease-control), transform 220ms var(--ease-press-out);
+  }
+  .brand-mark:hover {
+    border-color: rgba(59, 201, 219, 0.72);
+    transform: scale(1.05);
+  }
+  .brand-title {
+    font-family: var(--font-brand);
+    font-size: 12px;
+    font-weight: 700;
+    letter-spacing: -0.01em;
+    color: var(--ink-strong);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .brand-title.sub {
+    font-family: var(--font-ui);
+    font-size: 13.5px;
+    font-weight: 700;
+    letter-spacing: -0.015em;
+  }
+  .brand-ver {
+    font-family: var(--font-mono);
+    font-size: 10px;
+    font-weight: 500;
+    color: var(--muted);
+    background: var(--bg-deep);
+    border: 1px solid var(--border-muted);
+    padding: 2px 6px;
+    border-radius: var(--radius-xs);
+    font-variant-numeric: tabular-nums;
     flex-shrink: 0;
   }
-  .brand-title { font-size: 13.5px; font-weight: 600; letter-spacing: -0.015em; color: #f5f7fa; }
-  .brand-ver {
-    font-size: 10.5px; font-weight: 500; color: var(--muted);
-    background: rgba(255,255,255,0.055);
-    border: 1px solid rgba(255,255,255,0.06);
-    padding: 1px 6px; border-radius: 5px;
-    font-variant-numeric: tabular-nums;
-  }
   .spacer { flex: 1; }
+
   .store-pill {
+    position: relative;
+    overflow: hidden;
     display: inline-flex;
     align-items: center;
     gap: 5px;
-    height: 27px;
+    height: 28px;
     padding: 0 11px;
-    border-radius: 999px;
-    background: linear-gradient(180deg, rgba(59,130,246,0.22) 0%, rgba(37,99,235,0.15) 100%);
-    border: 1px solid rgba(96, 165, 250, 0.32);
-    color: var(--blue-light);
+    border-radius: var(--radius-pill);
+    background: linear-gradient(135deg, rgba(21, 170, 191, 0.16) 0%, rgba(16, 152, 173, 0.10) 100%);
+    border: 1px solid var(--border-strong);
+    color: var(--cyan-light);
     font: inherit;
     font-size: 11.5px;
-    font-weight: 500;
+    font-weight: 600;
     cursor: pointer;
-    box-shadow: inset 0 1px 0 rgba(255,255,255,0.12);
-    transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+    transition: background 160ms var(--ease-control), border-color 160ms var(--ease-control), color 160ms var(--ease-control), transform 180ms var(--ease-press-out);
+  }
+  .store-pill::before {
+    content: '';
+    position: absolute;
+    inset: -2px auto -2px -90px;
+    width: 64px;
+    background: linear-gradient(90deg, transparent, rgba(102, 217, 232, 0.24), transparent);
+    transform: skewX(-18deg) translateX(0);
+    pointer-events: none;
+    opacity: 0;
   }
   .store-pill:hover {
-    background: linear-gradient(180deg, rgba(59,130,246,0.30) 0%, rgba(37,99,235,0.22) 100%);
-    border-color: rgba(96, 165, 250, 0.48);
-    color: #dbeafe;
+    background: rgba(21, 170, 191, 0.26);
+    border-color: rgba(59, 201, 219, 0.65);
+    color: var(--ink-strong);
   }
+  .store-pill:hover::before {
+    opacity: 1;
+    animation: vp-sheen 520ms var(--ease-nav) forwards;
+  }
+  .store-pill:active { transform: scale(0.96); transition-duration: 70ms; }
+
   .icon-btn {
-    width: 27px; height: 27px;
-    border-radius: 8px;
-    border: 1px solid rgba(255,255,255,0.08);
-    background: rgba(255,255,255,0.05);
-    color: #cbd2df;
+    width: 28px; height: 28px;
+    border-radius: var(--radius-md);
+    border: 1px solid var(--border);
+    background: var(--card-bg);
+    color: var(--ink);
     display: inline-flex;
     align-items: center;
     justify-content: center;
     cursor: pointer;
-    box-shadow: inset 0 1px 0 rgba(255,255,255,0.06);
-    transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+    transition: background 160ms var(--ease-control), color 160ms var(--ease-control), border-color 160ms var(--ease-control), transform 180ms var(--ease-press-out);
   }
-  .icon-btn:hover { background: rgba(255,255,255,0.10); border-color: rgba(255,255,255,0.14); color: #fff; }
+  .icon-btn svg { transition: transform 240ms var(--ease-nav); }
+  .icon-btn:hover { background: var(--surface-raised); border-color: var(--border-strong); color: var(--cyan-light); }
+  .icon-btn:hover svg { transform: rotate(28deg); }
+  .icon-btn:active { transform: scale(0.95); transition-duration: 70ms; }
+
+  /* Vectra RwCard + Pointer-Tracked Specular Spotlight */
+  .card, .hero-card {
+    position: relative;
+    overflow: hidden;
+    background: var(--card-bg);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
+    transition: border-color 220ms var(--ease-control);
+  }
+  .card::after, .hero-card::after {
+    content: '';
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    border-radius: inherit;
+    opacity: 0;
+    transition: opacity 220ms ease;
+    background: radial-gradient(210px circle at var(--mx, 50%) var(--my, 0%), rgba(59, 201, 219, 0.085), transparent 66%);
+  }
+  .card:hover::after, .hero-card:hover::after { opacity: 1; }
+  .card > *, .hero-card > * { position: relative; z-index: 1; }
+
+  .card {
+    padding: 12px 13px;
+    display: flex;
+    flex-direction: column;
+    gap: 0;
+  }
+  .card.compact { padding: 6px 8px; }
+
+  /* Featured Vectra Cards (Top shimmer hairline + radial wash + hover sheen) */
+  .card.vectra, .card.update {
+    background: var(--card-featured);
+    border-color: rgba(59, 201, 219, 0.42);
+  }
+  .card.vectra::before, .card.update::before {
+    content: '';
+    position: absolute;
+    top: 0; left: 0; right: 0;
+    height: 2px;
+    background: linear-gradient(90deg, transparent 0%, rgba(59, 201, 219, 0.68) 50%, transparent 100%);
+    pointer-events: none;
+    z-index: 2;
+  }
+  .card.vectra:hover, .card.update:hover {
+    border-color: rgba(59, 201, 219, 0.62);
+  }
+  .card.is-scanning::before {
+    content: '';
+    position: absolute;
+    top: 0; left: 0; right: 0;
+    height: 2px;
+    background: linear-gradient(90deg, transparent 0%, var(--cyan) 45%, rgba(255,255,255,0.75) 50%, var(--cyan) 55%, transparent 100%);
+    background-size: 200% 100%;
+    animation: rw-shimmer-bar 1.3s ease-in-out infinite;
+    z-index: 3;
+    pointer-events: none;
+  }
 
   /* Hero Status Card */
   .hero-card {
-    border-radius: var(--radius);
     padding: 12px 13px;
     display: flex;
     align-items: center;
     gap: 12px;
-    background: linear-gradient(180deg, rgba(255,255,255,0.05) 0%, #191b21 100%);
-    border: 1px solid var(--border-strong);
-    box-shadow: 0 6px 20px rgba(0,0,0,0.28), inset 0 1px 0 rgba(255,255,255,0.08);
+    --hero-accent: var(--cyan);
+    --hero-ink: var(--cyan-light);
+  }
+  .hero-card::before {
+    content: '';
+    position: absolute;
+    top: 0; left: 0; right: 0;
+    height: 2px;
+    background: linear-gradient(90deg, transparent, color-mix(in srgb, var(--hero-accent) 62%, transparent), transparent);
+    pointer-events: none;
+    z-index: 2;
+  }
+  .hero-card.tone-neutral {
+    --hero-accent: var(--cyan);
+    --hero-ink: var(--cyan-light);
+    background: radial-gradient(ellipse 90% 110% at 50% 0%, rgba(59, 201, 219, 0.14), transparent 70%), var(--card-bg);
+    border-color: rgba(59, 201, 219, 0.34);
   }
   .hero-card.tone-ok {
-    background: linear-gradient(180deg, rgba(52, 211, 153, 0.11) 0%, rgba(25, 27, 33, 0.94) 100%);
-    border-color: rgba(52, 211, 153, 0.25);
+    --hero-accent: var(--teal);
+    --hero-ink: var(--teal-light);
+    background: radial-gradient(ellipse 90% 110% at 50% 0%, rgba(18, 184, 134, 0.18), transparent 70%), var(--card-bg);
+    border-color: rgba(18, 184, 134, 0.40);
   }
   .hero-card.tone-warn {
-    background: linear-gradient(180deg, rgba(245, 158, 11, 0.12) 0%, rgba(25, 27, 33, 0.94) 100%);
-    border-color: rgba(245, 158, 11, 0.26);
+    --hero-accent: var(--amber);
+    --hero-ink: var(--amber-light);
+    background: radial-gradient(ellipse 90% 110% at 50% 0%, rgba(240, 140, 0, 0.18), transparent 70%), var(--card-bg);
+    border-color: rgba(240, 140, 0, 0.42);
   }
   .hero-card.tone-bad {
-    background: linear-gradient(180deg, rgba(248, 113, 113, 0.13) 0%, rgba(25, 27, 33, 0.94) 100%);
-    border-color: rgba(248, 113, 113, 0.28);
+    --hero-accent: var(--red);
+    --hero-ink: var(--red-text);
+    background: radial-gradient(ellipse 90% 110% at 50% 0%, rgba(224, 49, 49, 0.19), transparent 70%), var(--card-bg);
+    border-color: rgba(224, 49, 49, 0.44);
   }
+  .hero-card.is-scanning::before {
+    background: linear-gradient(90deg, transparent 0%, var(--hero-accent) 44%, rgba(255,255,255,0.75) 50%, var(--hero-accent) 56%, transparent 100%);
+    background-size: 220% 100%;
+    animation: rw-shimmer-bar 1.3s ease-in-out infinite;
+  }
+
+  /* Living Hero Medallion (Radar Scan + Verdict Burst Halo) */
   .hero-medallion {
-    width: 36px; height: 36px;
-    border-radius: 10px;
+    position: relative;
+    width: 38px; height: 38px;
+    border-radius: var(--radius-sm);
     flex-shrink: 0;
     display: flex; align-items: center; justify-content: center;
-    background: rgba(255,255,255,0.07);
-    border: 1px solid rgba(255,255,255,0.12);
-    color: var(--ink);
+    background: rgba(59, 201, 219, 0.14);
+    border: 1px solid rgba(59, 201, 219, 0.34);
+    color: var(--hero-ink);
+    transition: background 240ms ease, border-color 240ms ease, color 240ms ease;
   }
   .hero-card.tone-ok .hero-medallion {
-    background: linear-gradient(180deg, rgba(52, 211, 153, 0.24) 0%, rgba(16, 185, 129, 0.14) 100%);
-    border-color: rgba(52, 211, 153, 0.36);
-    color: var(--green);
-    box-shadow: 0 0 18px rgba(52, 211, 153, 0.20);
+    background: rgba(18, 184, 134, 0.15);
+    border-color: rgba(18, 184, 134, 0.38);
   }
   .hero-card.tone-warn .hero-medallion {
-    background: linear-gradient(180deg, rgba(245, 158, 11, 0.24) 0%, rgba(217, 119, 6, 0.14) 100%);
-    border-color: rgba(245, 158, 11, 0.36);
-    color: var(--amber);
-    box-shadow: 0 0 18px rgba(245, 158, 11, 0.18);
+    background: rgba(240, 140, 0, 0.15);
+    border-color: rgba(240, 140, 0, 0.40);
   }
   .hero-card.tone-bad .hero-medallion {
-    background: linear-gradient(180deg, rgba(248, 113, 113, 0.24) 0%, rgba(220, 38, 38, 0.14) 100%);
-    border-color: rgba(248, 113, 113, 0.38);
-    color: var(--red);
-    box-shadow: 0 0 18px rgba(248, 113, 113, 0.20);
+    background: rgba(224, 49, 49, 0.16);
+    border-color: rgba(224, 49, 49, 0.42);
   }
-  .hero-body { min-width: 0; flex: 1; }
-  .hero-title { font-size: 16px; font-weight: 600; letter-spacing: -0.02em; line-height: 1.22; color: #f8fafc; }
-  .hero-card.tone-ok .hero-title { color: #ecfdf5; }
-  .hero-card.tone-warn .hero-title { color: #fffbeb; }
-  .hero-card.tone-bad .hero-title { color: #fef2f2; }
-  .hero-sub { font-size: 11.5px; color: #9ca3b5; margin-top: 2px; line-height: 1.38; }
+  .hero-medallion .radar-ring,
+  .hero-medallion .sonar-ring,
+  .hero-medallion .halo-burst {
+    position: absolute;
+    inset: -2px;
+    border-radius: 8px;
+    pointer-events: none;
+  }
+  .hero-medallion .radar-ring {
+    inset: -1px;
+    border-radius: var(--radius-sm);
+    overflow: hidden;
+    padding: 1.75px;
+    -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+    -webkit-mask-composite: xor;
+    mask-composite: exclude;
+  }
+  .hero-medallion .radar-ring::before {
+    content: '';
+    position: absolute;
+    inset: -45%;
+    background: conic-gradient(from 0deg, transparent 0deg, transparent 220deg, var(--hero-accent) 335deg, rgba(255,255,255,0.85) 360deg);
+    animation: radar-spin 1.2s linear infinite;
+  }
+  .hero-medallion .sonar-ring {
+    border: 1.5px solid var(--hero-accent);
+    animation: radar-pulse 1.45s cubic-bezier(0.16, 1, 0.3, 1) infinite;
+  }
+  .hero-medallion.verdict-pop svg {
+    animation: vp-icon-pop 340ms var(--ease-press-out) both;
+  }
+  .hero-medallion.verdict-pop .halo-burst {
+    border: 1.5px solid var(--hero-accent);
+    animation: halo-burst 580ms var(--ease-press-out) forwards;
+  }
 
-  /* Elevated Obsidian Cards */
-  .card {
-    background: var(--card);
-    border: 1px solid var(--border);
-    border-radius: var(--radius);
-    padding: 11px 13px;
-    display: flex;
-    flex-direction: column;
-    gap: 0;
-    box-shadow: 0 4px 14px rgba(0, 0, 0, 0.24), inset 0 1px 0 rgba(255, 255, 255, 0.05);
-  }
-  .card.compact { padding: 6px 13px; }
-  .card.vectra {
-    background: linear-gradient(135deg, rgba(37, 99, 235, 0.18) 0%, #181c26 65%);
-    border-color: rgba(96, 165, 250, 0.22);
-  }
-  .card.update {
-    background: linear-gradient(135deg, rgba(37, 99, 235, 0.20) 0%, #191d27 70%);
-    border-color: rgba(96, 165, 250, 0.28);
-  }
-  .card-label {
-    font-size: 10.5px;
-    font-weight: 600;
+  .hero-body { min-width: 0; flex: 1; }
+  .hero-kicker {
+    font-size: 10px;
+    font-weight: 700;
     text-transform: uppercase;
     letter-spacing: 0.06em;
-    color: #71788a;
+    color: var(--muted);
+    margin-bottom: 2px;
+  }
+  .hero-title {
+    font-size: 15.5px;
+    font-weight: 700;
+    letter-spacing: -0.02em;
+    line-height: 1.24;
+    color: var(--ink-strong);
+  }
+  .hero-sub {
+    font-size: 11.5px;
+    color: var(--ink);
+    opacity: 0.86;
+    margin-top: 2px;
+    line-height: 1.38;
+  }
+
+  .card-label {
+    font-size: 10px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--muted);
     margin-bottom: 8px;
   }
   .divider {
     height: 1px;
-    background: var(--hairline);
-    margin: 8px 0;
+    background: var(--border-muted);
+    margin: 9px 0;
   }
-  .divider.tight { margin: 7px 0; }
+  .divider.tight { margin: 5px 0; }
 
-  /* Rows & Squircle Badges */
+  /* Rows & Vectra Icon Wells */
   .row {
     display: flex;
     align-items: center;
@@ -245,217 +483,336 @@
   }
   .row.clickable {
     cursor: pointer;
-    border-radius: 8px;
-    margin: -3px -6px;
-    padding: 4px 6px;
-    transition: background 0.12s ease;
+    border-radius: var(--radius-sm);
+    margin: -2px -6px;
+    padding: 6px 6px;
+    border: 1px solid transparent;
+    transition: background 160ms var(--ease-control), border-color 160ms var(--ease-control), transform 180ms var(--ease-press-out);
   }
-  .row.clickable:hover { background: rgba(255,255,255,0.045); }
+  .card.compact .row.clickable {
+    margin: 0;
+    padding: 6px 6px;
+  }
+  .row.clickable:hover {
+    background: var(--row-hover);
+    border-color: rgba(59, 201, 219, 0.28);
+  }
+  .row.clickable:active {
+    transform: scale(0.985);
+    transition-duration: 70ms;
+  }
+  .row.clickable:hover .sq {
+    transform: scale(1.07);
+    filter: brightness(1.12);
+  }
+  .row.clickable:hover .chev {
+    color: var(--cyan-light);
+    transform: translateX(3px);
+  }
+
   .sq {
     width: 28px; height: 28px;
-    border-radius: 8px;
+    border-radius: var(--radius-sm);
     flex-shrink: 0;
     display: inline-flex; align-items: center; justify-content: center;
-    border: 1px solid rgba(255,255,255,0.08);
+    border: 1px solid var(--border-muted);
+    transition: transform 200ms var(--ease-control), filter 180ms ease;
   }
-  .sq.amber { background: rgba(245, 158, 11, 0.13); border-color: rgba(245, 158, 11, 0.22); }
-  .sq.teal { background: rgba(45, 212, 191, 0.13); border-color: rgba(45, 212, 191, 0.22); }
-  .sq.violet { background: rgba(167, 139, 250, 0.14); border-color: rgba(167, 139, 250, 0.24); }
-  .sq.blue { background: rgba(59, 130, 246, 0.14); border-color: rgba(59, 130, 246, 0.25); color: #60a5fa; }
-  .sq.slate { background: rgba(255, 255, 255, 0.055); border-color: rgba(255, 255, 255, 0.09); color: #cbd2df; }
-  .sq.green { background: rgba(52, 211, 153, 0.14); border-color: rgba(52, 211, 153, 0.25); color: var(--green); }
-  .row-main { flex: 1; min-width: 0; }
-  .row-title { font-size: 13px; font-weight: 500; color: var(--ink); letter-spacing: -0.005em; }
-  .row-sub { font-size: 11.5px; color: var(--muted); margin-top: 1.5px; line-height: 1.36; }
-  .row-right { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); flex-shrink: 0; }
-  .chev { color: var(--dim); display: inline-flex; align-items: center; }
+  .sq.amber { background: rgba(240, 140, 0, 0.14); border-color: rgba(240, 140, 0, 0.30); color: var(--amber-light); }
+  .sq.teal { background: rgba(18, 184, 134, 0.14); border-color: rgba(18, 184, 134, 0.30); color: var(--teal-light); }
+  .sq.violet { background: rgba(151, 117, 250, 0.15); border-color: rgba(151, 117, 250, 0.32); color: var(--violet-light); }
+  .sq.cyan { background: rgba(59, 201, 219, 0.14); border-color: rgba(59, 201, 219, 0.32); color: var(--cyan-light); }
+  .sq.slate { background: rgba(139, 148, 158, 0.12); border-color: rgba(139, 148, 158, 0.24); color: var(--ink); }
+  .sq.green { background: rgba(18, 184, 134, 0.14); border-color: rgba(18, 184, 134, 0.30); color: var(--teal-light); }
 
-  /* Status Pills */
+  .row-main { flex: 1; min-width: 0; }
+  .row-title { font-size: 12.5px; font-weight: 600; color: var(--ink-strong); letter-spacing: -0.005em; }
+  .row-sub { font-size: 11px; color: var(--muted); margin-top: 2px; line-height: 1.38; }
+  .row-right { display: inline-flex; align-items: center; gap: 6px; font-size: 11.5px; color: var(--muted); flex-shrink: 0; }
+  .chev {
+    color: var(--muted);
+    display: inline-flex;
+    align-items: center;
+    transition: transform 200ms var(--ease-control), color 160ms ease;
+  }
+
+  /* Status Badges (Vectra radius-sm crisp pills) */
   .pill {
     display: inline-flex;
     align-items: center;
     gap: 4px;
-    font-size: 11px;
-    font-weight: 500;
+    font-size: 10.5px;
+    font-weight: 600;
     padding: 3px 8px;
-    border-radius: 999px;
+    border-radius: var(--radius-sm);
     white-space: nowrap;
+    transition: background 200ms ease, border-color 200ms ease, color 200ms ease;
   }
   .pill.ok {
-    background: rgba(52, 211, 153, 0.12);
-    border: 1px solid rgba(52, 211, 153, 0.24);
-    color: var(--green);
+    background: linear-gradient(135deg, rgba(18, 184, 134, 0.18), rgba(18, 184, 134, 0.10));
+    border: 1px solid rgba(18, 184, 134, 0.36);
+    color: var(--teal-light);
   }
   .pill.warn {
-    background: rgba(245, 158, 11, 0.12);
-    border: 1px solid rgba(245, 158, 11, 0.26);
-    color: var(--amber);
+    background: linear-gradient(135deg, rgba(240, 140, 0, 0.18), rgba(240, 140, 0, 0.10));
+    border: 1px solid rgba(240, 140, 0, 0.38);
+    color: var(--amber-light);
   }
   .pill.bad {
-    background: rgba(248, 113, 113, 0.12);
-    border: 1px solid rgba(248, 113, 113, 0.26);
-    color: var(--red);
+    background: linear-gradient(135deg, rgba(224, 49, 49, 0.18), rgba(224, 49, 49, 0.10));
+    border: 1px solid rgba(224, 49, 49, 0.38);
+    color: var(--red-text);
   }
   .pill.muted {
-    background: rgba(255, 255, 255, 0.06);
-    border: 1px solid rgba(255, 255, 255, 0.09);
-    color: #a6adbe;
+    background: rgba(13, 17, 23, 0.75);
+    border: 1px solid var(--border-muted);
+    color: var(--muted);
   }
 
-  /* Toggle Switch — crisp white thumb always */
+  /* Vectra Cyan Toggle Switch with Springy Thumb */
   .switch {
     position: relative;
     width: 38px; height: 22px;
-    border-radius: 999px;
-    background: rgba(255,255,255,0.14);
-    border: 1px solid rgba(255,255,255,0.08);
+    border-radius: var(--radius-pill);
+    background: var(--bg-deep);
+    border: 1px solid var(--border);
     cursor: pointer;
-    transition: background 0.18s ease, border-color 0.18s ease;
+    transition: background 200ms var(--ease-control), border-color 200ms var(--ease-control);
     flex-shrink: 0;
   }
   .switch.on {
-    background: linear-gradient(180deg, #2563eb 0%, #1d4ed8 100%);
-    border-color: rgba(96, 165, 250, 0.40);
+    background: var(--cyan-darker);
+    border-color: rgba(59, 201, 219, 0.58);
   }
-  .switch:disabled { cursor: default; filter: saturate(0.85); }
+  .switch:disabled { cursor: default; opacity: 0.5; }
   .switch::after {
     content: '';
     position: absolute;
     top: 2px; left: 2px;
     width: 16px; height: 16px;
     border-radius: 50%;
-    background: #ffffff;
-    box-shadow: 0 1px 3px rgba(0,0,0,0.40);
-    transition: transform 0.18s cubic-bezier(0.25, 0.8, 0.25, 1);
+    background: #FFFFFF;
+    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.42);
+    transition: transform 240ms cubic-bezier(0.22, 1.15, 0.36, 1), width 140ms ease;
   }
+  .switch:active:not(:disabled)::after { width: 19px; }
   .switch.on::after { transform: translateX(16px); }
+  .switch.on:active:not(:disabled)::after { transform: translateX(13px); }
 
-  /* Buttons */
+  /* Vectra Buttons (Flat Solid #0C8599 CTA + Specular Sweep + Tactile Detent) */
   .btn {
+    position: relative;
+    overflow: hidden;
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    gap: 6px;
-    border: 1px solid rgba(255,255,255,0.10);
-    background: rgba(255, 255, 255, 0.08);
+    gap: 5px;
+    border: 1px solid var(--border);
+    background: var(--card-bg);
     color: var(--ink);
     font: inherit;
     font-size: 12px;
     font-weight: 500;
-    padding: 6px 13px;
-    border-radius: 8px;
+    padding: 6px 12px;
+    border-radius: var(--radius-md);
     cursor: pointer;
-    box-shadow: inset 0 1px 0 rgba(255,255,255,0.08);
-    transition: background 0.13s ease, border-color 0.13s ease;
     white-space: nowrap;
+    transition: background 160ms var(--ease-control), border-color 160ms var(--ease-control), color 160ms var(--ease-control), transform 180ms var(--ease-press-out);
   }
-  .btn:hover:not(:disabled) { background: rgba(255, 255, 255, 0.14); border-color: rgba(255,255,255,0.16); }
-  .btn:active:not(:disabled) { background: rgba(255, 255, 255, 0.18); }
-  .btn:disabled { opacity: 0.45; cursor: default; }
+  .btn:hover:not(:disabled) {
+    background: var(--surface-raised);
+    border-color: var(--border-strong);
+    color: var(--ink-strong);
+  }
+  .btn:active:not(:disabled) {
+    transform: scale(0.97);
+    transition-duration: 70ms;
+  }
+  .btn:disabled { opacity: 0.48; cursor: default; }
+
+  .btn.tonal {
+    background: linear-gradient(135deg, rgba(21, 170, 191, 0.16) 0%, rgba(16, 152, 173, 0.10) 100%);
+    border-color: var(--border-strong);
+    color: var(--cyan-light);
+    font-weight: 600;
+  }
+  .btn.tonal:hover:not(:disabled) {
+    background: rgba(21, 170, 191, 0.24);
+    border-color: rgba(59, 201, 219, 0.62);
+    color: var(--ink-strong);
+  }
+
   .btn.primary {
-    background: linear-gradient(180deg, #2589ff 0%, #0a74f0 100%);
-    border-color: rgba(96, 165, 250, 0.45);
-    color: #ffffff;
-    box-shadow: 0 2px 10px rgba(10, 132, 255, 0.30), inset 0 1px 0 rgba(255,255,255,0.24);
+    background: var(--cyan-darker);
+    border-color: rgba(59, 201, 219, 0.30);
+    color: var(--ink-strong);
+    font-weight: 600;
+  }
+  .btn.primary::before {
+    content: '';
+    position: absolute;
+    inset: -2px auto -2px -110px;
+    width: 78px;
+    background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.20), transparent);
+    transform: skewX(-18deg) translateX(0);
+    pointer-events: none;
+    opacity: 0;
   }
   .btn.primary:hover:not(:disabled) {
-    background: linear-gradient(180deg, #3b96ff 0%, #147ef8 100%);
+    background: var(--cyan-hover);
+    border-color: rgba(59, 201, 219, 0.56);
+    color: var(--ink-strong);
   }
+  .btn.primary:hover:not(:disabled)::before {
+    opacity: 1;
+    animation: vp-sheen 520ms var(--ease-nav) forwards;
+  }
+  .btn.primary:active:not(:disabled) {
+    background: var(--cyan-pressed);
+    transform: scale(0.97);
+  }
+
+  .btn.copied {
+    background: rgba(18, 184, 134, 0.18) !important;
+    border-color: rgba(18, 184, 134, 0.52) !important;
+    color: var(--teal-light) !important;
+    animation: vp-icon-pop 260ms var(--ease-press-out);
+  }
+
   .btn.soon {
     width: 100%;
     padding: 8px 14px;
-    background: rgba(255, 255, 255, 0.055);
-    border: 1px solid rgba(255, 255, 255, 0.09);
-    color: #9ca3b5;
+    background: rgba(13, 17, 23, 0.78);
+    border: 1px solid var(--border-muted);
+    color: var(--muted);
+    font-weight: 600;
     opacity: 1;
     cursor: default;
   }
-  .btn.full { width: 100%; padding: 8px 14px; }
-  .btn.sm { font-size: 12px; padding: 5px 11px; border-radius: 7px; }
+  .btn.full { width: 100%; padding: 8.5px 14px; }
+  .btn.sm { font-size: 11.5px; padding: 5px 10.5px; border-radius: var(--radius-md); }
   .btn.danger-ghost {
-    background: rgba(248, 113, 113, 0.08);
-    border-color: rgba(248, 113, 113, 0.18);
-    color: #fca5a5;
+    background: rgba(224, 49, 49, 0.08);
+    border-color: rgba(224, 49, 49, 0.32);
+    color: var(--red-text);
+    font-weight: 600;
   }
   .btn.danger-ghost:hover:not(:disabled) {
-    background: rgba(248, 113, 113, 0.18);
-    border-color: rgba(248, 113, 113, 0.32);
-    color: #fecaca;
+    background: rgba(224, 49, 49, 0.16);
+    border-color: rgba(224, 49, 49, 0.52);
+    color: #FFA8A8;
   }
 
   /* Footer */
   .footer {
     margin-top: auto;
-    padding-top: 4px;
+    padding-top: 8px;
+    border-top: 1px solid var(--border-muted);
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 10px;
   }
-  .footer-note { font-size: 11.5px; color: #71788a; }
+  .footer-note {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 11px;
+    font-weight: 500;
+    color: var(--muted);
+  }
+  .footer-note.scanning { color: var(--cyan-light); }
+  .pulse-dot {
+    width: 7px; height: 7px;
+    border-radius: 50%;
+    background: var(--cyan);
+    flex-shrink: 0;
+    animation: dot-pulse 1.1s ease-in-out infinite;
+  }
 
   /* Page titles */
-  .page-title { font-size: 19px; font-weight: 600; letter-spacing: -0.025em; margin: 2px 0 2px; color: #f8fafc; }
-  .page-sub { font-size: 12px; color: var(--muted); margin-bottom: 2px; line-height: 1.4; }
+  .page-sub { font-size: 11.5px; color: var(--muted); margin-bottom: 2px; line-height: 1.42; }
 
-  /* Segmented Control */
+  /* Gliding Segmented Control */
   .seg {
+    position: relative;
     display: grid;
-    grid-template-columns: repeat(3, 1fr);
-    background: var(--inset);
+    grid-template-columns: repeat(var(--seg-count, 3), 1fr);
+    background: var(--bg-deep);
     border: 1px solid var(--border);
-    border-radius: 9px;
+    border-radius: var(--radius-md);
     padding: 3px;
     gap: 3px;
     margin: 6px 0 10px;
   }
-  .seg.cols-2 { grid-template-columns: repeat(2, 1fr); }
+  .seg.cols-2 { --seg-count: 2; }
+  .seg-thumb {
+    position: absolute;
+    top: 3px;
+    bottom: 3px;
+    left: 3px;
+    width: calc((100% - 6px - (var(--seg-count, 3) - 1) * 3px) / var(--seg-count, 3));
+    border-radius: var(--radius-sm);
+    background: var(--surface);
+    border: 1px solid var(--border-strong);
+    pointer-events: none;
+    transform: translateX(calc(var(--seg-idx, 0) * (100% + 3px)));
+    transition: transform 240ms var(--ease-nav);
+    z-index: 0;
+  }
   .seg button {
+    position: relative;
+    z-index: 1;
     border: none;
     background: transparent;
     color: var(--muted);
     font: inherit;
-    font-size: 12px;
+    font-size: 11.5px;
     font-weight: 500;
     padding: 5.5px 8px;
-    border-radius: 6px;
+    border-radius: var(--radius-sm);
     cursor: pointer;
-    transition: background 0.14s ease, color 0.14s ease;
+    transition: color 180ms var(--ease-control);
   }
-  .seg button.active {
-    background: #272b35;
-    color: #ffffff;
-    box-shadow: 0 1px 3px rgba(0,0,0,0.35), inset 0 1px 0 rgba(255,255,255,0.10);
-  }
+  .seg button:hover:not(:disabled):not(.active) { color: var(--ink); }
+  .seg button.active { color: var(--ink-strong); font-weight: 600; }
   .seg button:disabled { opacity: 0.45; cursor: default; }
 
   /* Inputs */
-  .field-label { font-size: 11.5px; color: var(--muted); margin-bottom: 5px; display: block; }
-  .input, .select {
+  .field-label {
+    font-size: 10.5px;
+    font-weight: 600;
+    color: var(--muted);
+    margin-bottom: 5px;
+    display: block;
+  }
+  .input, .select, .textarea {
     width: 100%;
-    background: var(--inset);
-    border: 1px solid rgba(255,255,255,0.09);
-    border-radius: 8px;
-    color: var(--ink);
+    background: var(--bg-deep);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
+    color: var(--ink-strong);
     font: inherit;
-    font-size: 12.5px;
+    font-size: 12px;
     padding: 7.5px 10px;
     outline: none;
-    transition: border-color 0.14s ease, box-shadow 0.14s ease;
+    transition: border-color 160ms var(--ease-control), box-shadow 160ms var(--ease-control);
   }
-  .input:focus, .select:focus {
-    border-color: var(--blue);
-    box-shadow: 0 0 0 2.5px rgba(59, 130, 246, 0.25);
+  .input.mono { font-family: var(--font-mono); }
+  .input:focus, .select:focus, .textarea:focus {
+    border-color: var(--cyan);
+    box-shadow: 0 0 0 2.5px rgba(59, 201, 219, 0.22);
   }
-  .input:disabled, .select:disabled { opacity: 0.5; }
-  .select option { background: #191b21; color: #f3f4f6; }
+  .input:disabled, .select:disabled, .textarea:disabled { opacity: 0.5; }
+  .select option { background: var(--surface); color: var(--ink-strong); }
+  .textarea { min-height: 58px; resize: vertical; }
 
-  /* Custom Obsidian Checkbox */
+  /* Custom Vectra Checkbox */
   .check-row {
     display: inline-flex;
     align-items: center;
     gap: 7px;
-    font-size: 12px;
+    font-size: 11.5px;
     color: var(--ink);
     cursor: pointer;
   }
@@ -463,80 +820,62 @@
     -webkit-appearance: none;
     appearance: none;
     width: 15px; height: 15px;
-    border-radius: 4px;
-    background: var(--inset);
-    border: 1px solid rgba(255, 255, 255, 0.22);
+    border-radius: var(--radius-xs);
+    background: var(--bg-deep);
+    border: 1px solid var(--border);
     display: inline-grid;
     place-content: center;
     cursor: pointer;
     flex-shrink: 0;
-    transition: background 0.14s ease, border-color 0.14s ease;
+    transition: background 160ms var(--ease-control), border-color 160ms var(--ease-control), transform 140ms var(--ease-press-out);
   }
   .check-row input[type="checkbox"]:checked {
-    background: var(--blue);
-    border-color: var(--blue);
+    background: var(--cyan-darker);
+    border-color: var(--cyan);
   }
+  .check-row input[type="checkbox"]:active:not(:disabled) { transform: scale(0.90); }
   .check-row input[type="checkbox"]:checked::after {
     content: '';
     width: 8px; height: 5px;
-    border-left: 1.8px solid #fff;
-    border-bottom: 1.8px solid #fff;
+    border-left: 1.9px solid #fff;
+    border-bottom: 1.9px solid #fff;
     transform: rotate(-45deg) translate(0.5px, -1px);
   }
   .check-row input[type="checkbox"]:disabled { opacity: 0.45; cursor: default; }
 
   .btn-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 10px; }
-  .btn-group { display: flex; align-items: center; gap: 7px; }
+  .btn-group { display: flex; align-items: center; gap: 6px; }
 
   .feedback {
-    font-size: 12px;
-    color: var(--amber);
-    background: rgba(245, 158, 11, 0.12);
-    border: 1px solid rgba(245, 158, 11, 0.24);
-    border-radius: 9px;
+    font-size: 11.5px;
+    color: var(--amber-light);
+    background: rgba(240, 140, 0, 0.12);
+    border: 1px solid rgba(240, 140, 0, 0.32);
+    border-radius: var(--radius-md);
     padding: 8px 11px;
   }
   .feedback.ok {
-    color: var(--green);
-    background: rgba(52, 211, 153, 0.11);
-    border-color: rgba(52, 211, 153, 0.28);
+    color: var(--teal-light);
+    background: rgba(18, 184, 134, 0.12);
+    border-color: rgba(18, 184, 134, 0.34);
   }
   .feedback.bad {
-    color: var(--red);
-    background: rgba(248, 113, 113, 0.11);
-    border-color: rgba(248, 113, 113, 0.28);
+    color: var(--red-text);
+    background: rgba(224, 49, 49, 0.12);
+    border-color: rgba(224, 49, 49, 0.34);
   }
-  .textarea {
-    width: 100%;
-    min-height: 58px;
-    resize: vertical;
-    background: var(--inset);
-    border: 1px solid rgba(255,255,255,0.09);
-    border-radius: 8px;
-    color: var(--ink);
-    font: inherit;
-    font-size: 12.5px;
-    padding: 7.5px 10px;
-    outline: none;
-    transition: border-color 0.14s ease, box-shadow 0.14s ease;
-  }
-  .textarea:focus {
-    border-color: var(--blue);
-    box-shadow: 0 0 0 2.5px rgba(59, 130, 246, 0.25);
-  }
-  .textarea:disabled { opacity: 0.5; }
   .diag-code {
-    font-family: ui-monospace, 'Cascadia Mono', 'Consolas', monospace;
-    font-size: 12.5px;
+    font-family: var(--font-mono);
+    font-size: 12px;
     font-weight: 600;
     letter-spacing: 0.03em;
-    color: #ecfdf5;
-    background: rgba(52, 211, 153, 0.16);
-    border: 1px solid rgba(52, 211, 153, 0.34);
-    border-radius: 6px;
+    color: var(--teal-light);
+    background: rgba(18, 184, 134, 0.15);
+    border: 1px solid rgba(18, 184, 134, 0.36);
+    border-radius: var(--radius-xs);
     padding: 2px 7px;
   }
-  .error-text { font-size: 11.5px; color: var(--red); margin-top: 4px; }
+  .error-text { font-size: 11px; color: var(--red-text); margin-top: 4px; }
 
   /* Flows table */
   .flow-list { display: flex; flex-direction: column; gap: 0; margin-top: 8px; }
@@ -546,52 +885,139 @@
     gap: 8px;
     align-items: center;
     padding: 7px 0;
-    border-top: 1px solid var(--hairline);
-    font-size: 12px;
+    border-top: 1px solid var(--border-muted);
+    font-size: 11.5px;
   }
-  .flow-row.head { border-top: none; font-size: 10.5px; text-transform: uppercase; letter-spacing: 0.05em; color: #71788a; font-weight: 600; padding-top: 2px; }
-  .flow-domain { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ink); }
-  .flow-time { text-align: right; color: var(--muted); font-variant-numeric: tabular-nums; font-size: 11.5px; }
+  .flow-row.head {
+    border-top: none;
+    font-size: 10px;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--muted);
+    font-weight: 700;
+    padding-top: 2px;
+  }
+  .flow-domain {
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: var(--ink-strong);
+  }
+  .flow-time {
+    font-family: var(--font-mono);
+    text-align: right;
+    color: var(--muted);
+    font-variant-numeric: tabular-nums;
+    font-size: 11px;
+  }
 
-  /* Saved proxies */
+  /* Saved proxies & store badges */
   .saved-row { display: flex; align-items: center; gap: 6px; padding: 6px 0; }
-  .saved-row + .saved-row { border-top: 1px solid var(--hairline); }
-  .saved-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12.5px; }
+  .saved-row + .saved-row { border-top: 1px solid var(--border-muted); }
+  .saved-name {
+    flex: 1; min-width: 0;
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    color: var(--ink-strong);
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
   .badge-count {
-    font-size: 11px; font-weight: 600; color: var(--muted);
-    background: rgba(255,255,255,0.08);
-    padding: 1px 7px; border-radius: 999px;
+    font-size: 10.5px;
+    font-weight: 600;
+    color: var(--cyan-light);
+    background: rgba(59, 201, 219, 0.12);
+    border: 1px solid rgba(59, 201, 219, 0.28);
+    padding: 2px 7px;
+    border-radius: var(--radius-xs);
   }
   .stack-gap { display: flex; flex-direction: column; gap: 10px; }
+
+  /* Keyframes */
+  @keyframes vp-slide-forward {
+    from { opacity: 0.25; transform: translateX(12px); }
+    to { opacity: 1; transform: translateX(0); }
+  }
+  @keyframes vp-slide-back {
+    from { opacity: 0.25; transform: translateX(-12px); }
+    to { opacity: 1; transform: translateX(0); }
+  }
+  @keyframes vp-fade-up {
+    from { opacity: 0.3; transform: translateY(6px); }
+    to { opacity: 1; transform: translateY(0); }
+  }
+  @keyframes vp-card-in {
+    from { opacity: 0.35; transform: translateY(7px) scale(0.99); }
+    to { opacity: 1; transform: translateY(0) scale(1); }
+  }
+  @keyframes vp-sheen {
+    0% { transform: skewX(-18deg) translateX(0); }
+    100% { transform: skewX(-18deg) translateX(380px); }
+  }
+  @keyframes rw-shimmer-bar {
+    0% { background-position: 180% 0; }
+    100% { background-position: -180% 0; }
+  }
+  @keyframes radar-spin {
+    from { transform: rotate(0deg); }
+    to { transform: rotate(360deg); }
+  }
+  @keyframes radar-pulse {
+    0% { transform: scale(0.95); opacity: 0.60; }
+    100% { transform: scale(1.42); opacity: 0; }
+  }
+  @keyframes halo-burst {
+    0% { transform: scale(0.92); opacity: 0.72; }
+    100% { transform: scale(1.52); opacity: 0; }
+  }
+  @keyframes vp-icon-pop {
+    0% { transform: scale(0.84); }
+    55% { transform: scale(1.08); }
+    100% { transform: scale(1); }
+  }
+  @keyframes dot-pulse {
+    0%, 100% { opacity: 0.4; transform: scale(0.85); }
+    50% { opacity: 1; transform: scale(1.15); }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after {
+      animation-duration: 0.01ms !important;
+      animation-iteration-count: 1 !important;
+      transition-duration: 0.01ms !important;
+    }
+  }
 </style>
 </head>
 <body>
 <div id="root" class="app"></div>
 <script>
+// Bespoke Vectra Connect duotone SVG icon set (24x24, 1.85px rounded stroke)
 const ICONS = {
-  brand: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none"><path d="M12 2.8L4.6 5.5C4.1 5.7 3.8 6.2 3.8 6.7V11.5C3.8 16 7.2 19.7 12 21.2C16.8 19.7 20.2 16 20.2 11.5V6.7C20.2 6.2 19.9 5.7 19.4 5.5L12 2.8Z" stroke="#eef2f8" stroke-width="2.1" stroke-linejoin="round"/><circle cx="12" cy="11.6" r="2.7" fill="#34d399"/></svg>',
-  shield: '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"><path d="M12 2.8L4.6 5.5C4.1 5.7 3.8 6.2 3.8 6.7V11.5C3.8 16 7.2 19.7 12 21.2C16.8 19.7 20.2 16 20.2 11.5V6.7C20.2 6.2 19.9 5.7 19.4 5.5L12 2.8Z"/><circle cx="12" cy="11.6" r="2.4" fill="currentColor" stroke="none"/></svg>',
-  bag: '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 8h12l1 12H5L6 8z"/><path d="M9 8V6a3 3 0 0 1 6 0v2"/></svg>',
-  gear: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>',
+  brand: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none"><path d="M12 2.8L4.6 5.5C4.1 5.7 3.8 6.2 3.8 6.7V11.5C3.8 16 7.2 19.7 12 21.2C16.8 19.7 20.2 16 20.2 11.5V6.7C20.2 6.2 19.9 5.7 19.4 5.5L12 2.8Z" fill="#3BC9DB" fill-opacity="0.14" stroke="#FFFFFF" stroke-width="2" stroke-linejoin="round"/><circle cx="12" cy="11.6" r="2.7" fill="#3BC9DB"/></svg>',
+  shield: '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linejoin="round"><path d="M12 2.8L4.6 5.5C4.1 5.7 3.8 6.2 3.8 6.7V11.5C3.8 16 7.2 19.7 12 21.2C16.8 19.7 20.2 16 20.2 11.5V6.7C20.2 6.2 19.9 5.7 19.4 5.5L12 2.8Z" fill="currentColor" fill-opacity="0.16"/><circle cx="12" cy="11.6" r="2.4" fill="currentColor" stroke="none"/></svg>',
+  bag: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4 9.5L5.8 4.8H18.2L20 9.5" fill="currentColor" fill-opacity="0.16"/><path d="M4 9.5C4 11 5.3 12 6.7 12C8.1 12 9.3 11 9.3 9.5C9.3 11 10.6 12 12 12C13.4 12 14.7 11 14.7 9.5C14.7 11 15.9 12 17.3 12C18.7 12 20 11 20 9.5"/><path d="M5.5 11.8V19.2H18.5V11.8"/></svg>',
+  gear: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>',
   back: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 18l-6-6 6-6"/></svg>',
   chev: '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18l6-6-6-6"/></svg>',
   chevDown: '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9l6 6 6-6"/></svg>',
-  globe: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="9"/><ellipse cx="12" cy="12" rx="4.2" ry="9"/><path d="M3.5 9h17M3.5 15h17"/></svg>',
+  globe: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9" fill="currentColor" fill-opacity="0.14"/><ellipse cx="12" cy="12" rx="4.2" ry="9"/><path d="M3.5 9h17M3.5 15h17"/></svg>',
   arrows: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4 9h15M15 5l4 4-4 4"/><path d="M20 15H5M9 11l-4 4 4 4"/></svg>',
-  sliders: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M4 7h16M4 17h16"/><circle cx="9" cy="7" r="2.2" fill="#191b21"/><circle cx="15" cy="17" r="2.2" fill="#191b21"/></svg>',
-  sun: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none"><circle cx="12" cy="12" r="4" fill="#fbbf24"/><path d="M12 3v2.4M12 18.6V21M3 12h2.4M18.6 12H21M5.6 5.6l1.7 1.7M16.7 16.7l1.7 1.7M18.4 5.6l-1.7 1.7M7.3 16.7l-1.7 1.7" stroke="#fbbf24" stroke-width="2" stroke-linecap="round"/></svg>',
-  chat: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none"><path d="M4 6.5C4 5.1 5.1 4 6.5 4h7C14.9 4 16 5.1 16 6.5v4c0 1.4-1.1 2.5-2.5 2.5H9l-3.2 2.4V13H6.5C5.1 13 4 11.9 4 10.5v-4z" fill="#2dd4bf"/><path d="M9.5 11.5c0-1.1.9-2 2-2h6.5c1.1 0 2 .9 2 2v3.5c0 1.1-.9 2-2 2h-.5v2.2L14.8 17h-3.3c-1.1 0-2-.9-2-2v-3.5z" fill="#5eead4"/></svg>',
-  sparkle: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none"><path d="M10.5 3.5L12.3 9.7L18.5 11.5L12.3 13.3L10.5 19.5L8.7 13.3L2.5 11.5L8.7 9.7L10.5 3.5Z" fill="#a78bfa"/><path d="M18 3l.8 2.6L21.5 6.5l-2.7.9L18 10l-.8-2.6L14.5 6.5l2.7-.9L18 3z" fill="#c4b5fd"/></svg>',
-  vectra: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none"><path d="M12 2.5L4.5 5.3v5.8c0 4.8 3.3 8.8 7.5 10.4 4.2-1.6 7.5-5.6 7.5-10.4V5.3L12 2.5z" fill="#3b82f6"/><path d="M13 7l-4 5.5h3.2L11 17l4-5.5h-3.2L13 7z" fill="#fff"/></svg>',
+  sliders: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round"><path d="M4 7h16M4 17h16"/><circle cx="9" cy="7" r="2.2" fill="#161B22"/><circle cx="15" cy="17" r="2.2" fill="#161B22"/></svg>',
+  sun: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none"><circle cx="12" cy="12" r="4" fill="#FFA94D" fill-opacity="0.28" stroke="#FFA94D" stroke-width="1.85"/><path d="M12 3v2.4M12 18.6V21M3 12h2.4M18.6 12H21M5.6 5.6l1.7 1.7M16.7 16.7l1.7 1.7M18.4 5.6l-1.7 1.7M7.3 16.7l-1.7 1.7" stroke="#FFA94D" stroke-width="1.95" stroke-linecap="round"/></svg>',
+  chat: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none"><path d="M4 6.5C4 5.1 5.1 4 6.5 4h7C14.9 4 16 5.1 16 6.5v4c0 1.4-1.1 2.5-2.5 2.5H9l-3.2 2.4V13H6.5C5.1 13 4 11.9 4 10.5v-4z" fill="#20C997" fill-opacity="0.24" stroke="#20C997" stroke-width="1.75" stroke-linejoin="round"/><path d="M9.5 11.5c0-1.1.9-2 2-2h6.5c1.1 0 2 .9 2 2v3.5c0 1.1-.9 2-2 2h-.5v2.2L14.8 17h-3.3c-1.1 0-2-.9-2-2v-3.5z" fill="#20C997" fill-opacity="0.32" stroke="#20C997" stroke-width="1.75" stroke-linejoin="round"/></svg>',
+  sparkle: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none"><path d="M10.5 3.5L12.3 9.7L18.5 11.5L12.3 13.3L10.5 19.5L8.7 13.3L2.5 11.5L8.7 9.7L10.5 3.5Z" fill="#B197FC" fill-opacity="0.26" stroke="#B197FC" stroke-width="1.75" stroke-linejoin="round"/><path d="M18 3l.8 2.6L21.5 6.5l-2.7.9L18 10l-.8-2.6L14.5 6.5l2.7-.9L18 3z" fill="#B197FC"/></svg>',
+  vectra: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#3BC9DB" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2.8L4.8 5.6v5.7c0 4.8 3.1 8.8 7.2 10.2 4.1-1.4 7.2-5.4 7.2-10.2V5.6L12 2.8Z" fill="#3BC9DB" fill-opacity="0.18"/><path d="M13 7.2L9.4 12.2H12.3L11.1 16.8L14.7 11.8H11.8L13 7.2Z" fill="#66D9E8" stroke="none"/></svg>',
   heroOk: '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M5 13l4.5 4.5L19 7.5"/></svg>',
-  heroWarn: '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4L21 19H3L12 4z"/><path d="M12 10v4"/><circle cx="12" cy="16.5" r="0.8" fill="currentColor"/></svg>',
+  heroWarn: '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.0" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4L21 19H3L12 4z" fill="currentColor" fill-opacity="0.16"/><path d="M12 10v4"/><circle cx="12" cy="16.5" r="0.85" fill="currentColor" stroke="none"/></svg>',
   miniOk: '<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.7" stroke-linecap="round" stroke-linejoin="round"><path d="M5 13l4.5 4.5L19 7.5"/></svg>',
-  miniWarn: '<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 8v4.5"/><circle cx="12" cy="16" r="0.9" fill="currentColor"/></svg>',
-  miniBad: '<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M15 9l-6 6M9 9l6 6"/></svg>',
-  card: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="#60a5fa" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="5" width="19" height="14" rx="3"/><path d="M2.5 10h19"/><path d="M6.5 15h4"/></svg>',
-  bagCheck: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="#4ade80" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M6 8h12l1 12H5L6 8z"/><path d="M9 8V6a3 3 0 0 1 6 0v2"/><path d="M9.5 14l1.7 1.7 3.3-3.4"/></svg>',
-  wrench: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/></svg>',
-  download: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 8v8M8.5 12.5L12 16l3.5-3.5"/></svg>',
+  miniWarn: '<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 8v4.5"/><circle cx="12" cy="16" r="0.9" fill="currentColor" stroke="none"/></svg>',
+  miniBad: '<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M15 9l-6 6M9 9l6 6"/></svg>',
+  card: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="5" width="19" height="14" rx="3" fill="currentColor" fill-opacity="0.14"/><path d="M2.5 10h19"/><path d="M6.5 15h4"/></svg>',
+  bagCheck: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M6 8h12l1 12H5L6 8z" fill="currentColor" fill-opacity="0.14"/><path d="M9 8V6a3 3 0 0 1 6 0v2"/><path d="M9.5 14l1.7 1.7 3.3-3.4"/></svg>',
+  wrench: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z" fill="currentColor" fill-opacity="0.14"/></svg>',
+  download: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9" fill="currentColor" fill-opacity="0.14"/><path d="M12 8v8M8.5 12.5L12 16l3.5-3.5"/></svg>',
   power: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M12 3v8"/><path d="M18.36 6.64a9 9 0 1 1-12.73 0"/></svg>'
 };
 
@@ -604,10 +1030,18 @@ let ui = {
   storeAmount: 20,
   storeIncludeIp: true,
   copiedId: '',
+  copiedTextKey: '',
   diagNote: '',
   diagContact: '',
-  diagCodeCopied: false
+  diagCodeCopied: false,
+  reportCopied: false
 };
+
+// Motion tracking (prevents animation re-fire during periodic state syncs)
+let lastRouteKey = '';
+let lastRouteDepth = 0;
+let lastHeroSig = '';
+const prevSegIdx = {};
 
 function post(msg) {
   if (window.chrome && window.chrome.webview) {
@@ -624,6 +1058,60 @@ function cleanStatusText(raw) {
   return String(raw || '').replace(/^[✓×!]\s+/, '');
 }
 
+function getRouteMeta(s) {
+  const page = s.page || 'home';
+  if (page === 'service') return { key: 'service:' + (s.selectedService || ''), depth: 1 };
+  if (page === 'store-detail') return { key: 'store-detail:' + (s.storeDetail || ui.storeDetail || 'proxy'), depth: 2 };
+  if (page === 'home') return { key: 'home', depth: 0 };
+  return { key: page, depth: 1 };
+}
+
+function isActivelyScanning(s) {
+  const checkText = String(s.checkText || '');
+  const verdict = String(s.verdict || '');
+  const status = String(s.status || '');
+  const badge = String(s.proxyBadge || '');
+  return checkText.indexOf('Проверяем') !== -1
+    || verdict.indexOf('Проверяем') !== -1
+    || verdict.indexOf('Восстанавливаем') !== -1
+    || status.indexOf('Проверяем') !== -1
+    || status.indexOf('Идёт проверка') !== -1
+    || badge.indexOf('Подключаем') !== -1
+    || badge.indexOf('Переподключение') !== -1;
+}
+
+function renderSegmented(segId, items, activeIndex, colsClass, extraStyle) {
+  const count = items.length;
+  const startIdx = (segId in prevSegIdx && prevSegIdx[segId] < count) ? prevSegIdx[segId] : activeIndex;
+  return `
+    <div class="seg ${colsClass || ''}" data-seg-id="${esc(segId)}" data-seg-target="${activeIndex}"
+      style="--seg-count:${count};--seg-idx:${startIdx};${extraStyle || ''}">
+      <span class="seg-thumb" aria-hidden="true"></span>
+      ${items.join('')}
+    </div>
+  `;
+}
+
+function animateSegmentedControls(root) {
+  const segs = root.querySelectorAll('.seg[data-seg-id]');
+  for (let i = 0; i < segs.length; i++) {
+    const seg = segs[i];
+    const id = seg.dataset.segId;
+    const target = Number(seg.dataset.segTarget || 0);
+    const prev = prevSegIdx[id];
+    if (prev !== undefined && prev !== target) {
+      // Force layout at previous index, then glide to target on next frame
+      void seg.offsetWidth;
+      requestAnimationFrame(() => {
+        seg.style.setProperty('--seg-idx', String(target));
+      });
+    } else {
+      seg.style.setProperty('--seg-idx', String(target));
+    }
+    prevSegIdx[id] = target;
+  }
+}
+
 function renderHeader(isHome, pageTitle) {
   const backTarget = (state.page === 'store-detail') ? 'store' : 'home';
   const backLabel = (state.page === 'store-detail') ? 'Магазин' : 'Назад';
@@ -634,7 +1122,7 @@ function renderHeader(isHome, pageTitle) {
            <span class="brand-title">AI Exit Guard</span>
            <span class="brand-ver">${esc(state.version)}</span>`
         : `<button class="back-btn" data-nav="${backTarget}">${ICONS.back}<span>${backLabel}</span></button>
-           <span class="brand-title">${esc(pageTitle || 'AI Exit Guard')}</span>`}
+           <span class="brand-title sub">${esc(pageTitle || 'AI Exit Guard')}</span>`}
       <span class="spacer"></span>
       ${isHome ? `
         <button class="store-pill" data-nav="store" aria-label="Магазин">${ICONS.bag}<span>Магазин</span></button>
@@ -644,8 +1132,9 @@ function renderHeader(isHome, pageTitle) {
   `;
 }
 
-function renderHome() {
+function renderHome(heroPop) {
   const tone = state.verdictTone || 'neutral';
+  const scanning = isActivelyScanning(state);
   const heroIcon = state.verdictIcon === 'globe' ? ICONS.globe
     : state.verdictIcon === 'check' ? ICONS.heroOk
     : state.verdictIcon === 'warn' ? ICONS.heroWarn
@@ -679,9 +1168,9 @@ function renderHome() {
   }).join('');
 
   const updateHtml = state.update && state.update.available ? `
-    <div class="card update">
+    <div class="card update stagger-item ${state.update.busy ? 'is-scanning' : ''}" style="--i:0">
       <div class="row">
-        <span class="sq blue">${ICONS.download}</span>
+        <span class="sq cyan">${ICONS.download}</span>
         <div class="row-main">
           <div class="row-title">Доступно обновление ${esc(state.update.latest)}</div>
           <div class="row-sub">${esc(state.update.busy ? 'Загрузка с GitHub…' : 'Новая версия готова к установке')}</div>
@@ -691,74 +1180,88 @@ function renderHome() {
     </div>
   ` : '';
 
-  return `
-    ${renderHeader(true)}
-    <div class="hero-card tone-${esc(tone)}">
-      <div class="hero-medallion">${heroIcon}</div>
-      <div class="hero-body">
-        <div class="hero-title">${esc(state.verdict)}</div>
-        <div class="hero-sub">${esc(state.status)}</div>
+  const proxyBadgeTone = state.proxyBadge === 'Подключён' ? 'ok'
+    : (state.proxyBadge === 'Переподключение' ? 'warn' : 'muted');
+
+  return {
+    header: renderHeader(true),
+    body: `
+      ${updateHtml}
+      <div class="hero-card tone-${esc(tone)} ${scanning ? 'is-scanning' : ''} stagger-item" style="--i:0">
+        <div class="hero-medallion ${heroPop ? 'verdict-pop' : ''}">
+          ${scanning ? '<span class="sonar-ring"></span><span class="radar-ring"></span>' : (heroPop ? '<span class="halo-burst"></span>' : '')}
+          ${heroIcon}
+        </div>
+        <div class="hero-body">
+          <div class="hero-title">${esc(state.verdict)}</div>
+          <div class="hero-sub">${esc(state.status)}</div>
+        </div>
       </div>
-    </div>
 
-    ${updateHtml}
+      <div class="card stagger-item" style="--i:1">
+        <div class="card-label">Сервисы</div>
+        ${servicesHtml}
+      </div>
 
-    <div class="card">
-      <div class="card-label">Сервисы</div>
-      ${servicesHtml}
-    </div>
+      <div class="card stagger-item" style="--i:2">
+        <div class="row clickable" data-nav="proxy">
+          <span class="sq cyan">${ICONS.globe}</span>
+          <div class="row-main"><div class="row-title">${esc(state.proxyTitle || 'Прокси')}</div></div>
+          <div class="row-right">
+            <span class="pill ${proxyBadgeTone}">${esc(state.proxyBadge)}</span>
+            <span class="chev">${ICONS.chev}</span>
+          </div>
+        </div>
+        <div class="divider"></div>
+        <div class="row">
+          <div class="row-main">
+            <div class="row-title">Защита по IP</div>
+            <div class="row-sub">${esc(state.modeHint)}</div>
+          </div>
+          <button class="switch ${state.protection ? 'on' : ''}" role="switch" aria-checked="${state.protection ? 'true' : 'false'}"
+            data-action="toggle-protection" ${state.protectionEnabled ? '' : 'disabled'}></button>
+        </div>
+      </div>
 
-    <div class="card">
-      <div class="row clickable" data-nav="proxy">
-        <span class="sq blue">${ICONS.globe}</span>
-        <div class="row-main"><div class="row-title">${esc(state.proxyTitle || 'Прокси')}</div></div>
-        <div class="row-right">
-          <span class="pill ${state.proxyBadge === 'Подключён' ? 'ok' : 'muted'}">${esc(state.proxyBadge)}</span>
+      <div class="card compact stagger-item" style="--i:3">
+        <div class="row clickable" data-nav="connections">
+          <span class="sq cyan">${ICONS.arrows}</span>
+          <div class="row-main"><div class="row-title">Активные подключения</div></div>
           <span class="chev">${ICONS.chev}</span>
         </div>
       </div>
-      <div class="divider"></div>
-      <div class="row">
-        <div class="row-main">
-          <div class="row-title">Защита по IP</div>
-          <div class="row-sub">${esc(state.modeHint)}</div>
+
+      <div class="card vectra stagger-item" style="--i:4">
+        <div class="row">
+          <span class="sq cyan">${ICONS.vectra}</span>
+          <div class="row-main">
+            <div class="row-title">Vectra Connect</div>
+            <div class="row-sub">Лучший VPN-сервис для быстрой и стабильной работы</div>
+          </div>
+          <button class="btn tonal sm" data-action="open-vectra">Открыть</button>
         </div>
-        <button class="switch ${state.protection ? 'on' : ''}" role="switch" aria-checked="${state.protection ? 'true' : 'false'}"
-          data-action="toggle-protection" ${state.protectionEnabled ? '' : 'disabled'}></button>
       </div>
-    </div>
 
-    <div class="card compact">
-      <div class="row clickable" data-nav="connections" style="padding:6px 6px;">
-        <span class="sq slate">${ICONS.arrows}</span>
-        <div class="row-main"><div class="row-title">Активные подключения</div></div>
-        <span class="chev">${ICONS.chev}</span>
+      <div class="footer">
+        <span class="footer-note ${scanning ? 'scanning' : ''}">
+          ${scanning ? '<span class="pulse-dot"></span>' : ''}
+          <span>${esc(state.lastResult)}</span>
+        </span>
+        <button class="btn primary" data-action="check-address" ${state.checkEnabled ? '' : 'disabled'}>${esc(state.checkText || 'Проверить адрес')}</button>
       </div>
-    </div>
-
-    <div class="card vectra">
-      <div class="row">
-        <span class="sq blue">${ICONS.vectra}</span>
-        <div class="row-main">
-          <div class="row-title">Vectra Connect</div>
-          <div class="row-sub">Лучший VPN-сервис для быстрой и стабильной работы</div>
-        </div>
-        <button class="btn sm" data-action="open-vectra">Открыть</button>
-      </div>
-    </div>
-
-    <div class="footer">
-      <span class="footer-note">${esc(state.lastResult)}</span>
-      <button class="btn primary" data-action="check-address" ${state.checkEnabled ? '' : 'disabled'}>${esc(state.checkText || 'Проверить адрес')}</button>
-    </div>
-  `;
+    `
+  };
 }
 
-function renderProxySlot(slot, idx, isPrimary) {
+function renderProxySlot(slot, idx, isPrimary, staggerIdx) {
   const locked = !state.inputsEnabled;
   const schemes = ['HTTP', 'HTTPS', 'SOCKS5'];
+  const activeIdx = Math.max(0, schemes.indexOf(slot.scheme));
+  const segBtns = schemes.map(s =>
+    `<button type="button" class="${slot.scheme === s ? 'active' : ''}" data-slot-scheme="${idx}:${s}" ${locked ? 'disabled' : ''}>${s}</button>`
+  );
   return `
-    <div class="card">
+    <div class="card stagger-item" style="--i:${staggerIdx || 0}">
       ${!isPrimary ? `<div class="card-label" style="margin-bottom:6px">${esc(slot.name)}</div>` : ''}
       <div class="row" style="margin-bottom:2px;min-height:20px">
         <span class="field-label" style="margin:0">Протокол</span>
@@ -768,38 +1271,36 @@ function renderProxySlot(slot, idx, isPrimary) {
           Ввести по полям
         </label>
       </div>
-      <div class="seg">
-        ${schemes.map(s => `<button type="button" class="${slot.scheme === s ? 'active' : ''}" data-slot-scheme="${idx}:${s}" ${locked ? 'disabled' : ''}>${s}</button>`).join('')}
-      </div>
+      ${renderSegmented('slot-scheme-' + idx, segBtns, activeIdx)}
       ${slot.byField ? `
         <div class="stack-gap" style="gap:8px">
           <div>
             <label class="field-label">Адрес и порт</label>
-            <input class="input" type="text" value="${esc(slot.address)}" placeholder="1.2.3.4:8000" data-slot-field="${idx}:address" ${locked ? 'disabled' : ''}>
+            <input class="input mono" type="text" value="${esc(slot.address)}" placeholder="1.2.3.4:8000" data-slot-field="${idx}:address" ${locked ? 'disabled' : ''}>
           </div>
           <div>
             <label class="field-label">Логин</label>
-            <input class="input" type="text" value="${esc(slot.login)}" data-slot-field="${idx}:login" ${locked ? 'disabled' : ''}>
+            <input class="input mono" type="text" value="${esc(slot.login)}" data-slot-field="${idx}:login" ${locked ? 'disabled' : ''}>
           </div>
           <div>
             <label class="field-label">Пароль</label>
-            <input class="input" type="${slot.reveal ? 'text' : 'password'}" value="${esc(slot.password)}" data-slot-field="${idx}:password" ${locked ? 'disabled' : ''}>
+            <input class="input mono" type="${slot.reveal ? 'text' : 'password'}" value="${esc(slot.password)}" data-slot-field="${idx}:password" ${locked ? 'disabled' : ''}>
           </div>
         </div>
       ` : `
         <label class="field-label">Строка прокси · логин:пароль@адрес:порт</label>
-        <input class="input" type="${slot.reveal ? 'text' : 'password'}" value="${esc(slot.url)}" placeholder="user:pass@host:port" data-slot-url="${idx}" ${locked ? 'disabled' : ''}>
+        <input class="input mono" type="${slot.reveal ? 'text' : 'password'}" value="${esc(slot.url)}" placeholder="user:pass@host:port" data-slot-url="${idx}" ${locked ? 'disabled' : ''}>
       `}
       <div class="btn-row">
         <div class="btn-group">
-          ${!slot.byField ? `<button class="btn sm" data-action="paste-proxy" data-idx="${idx}" ${locked ? 'disabled' : ''}>Вставить</button>` : ''}
+          ${!slot.byField ? `<button class="btn tonal sm" data-action="paste-proxy" data-idx="${idx}" ${locked ? 'disabled' : ''}>Вставить</button>` : ''}
           <label class="check-row" style="color:var(--muted);margin-left:4px">
             <input type="checkbox" data-slot-reveal="${idx}" ${slot.reveal ? 'checked' : ''}>
             ${slot.byField ? 'Показать пароль' : 'Показать строку'}
           </label>
         </div>
         ${isPrimary ? `
-          <button class="btn ${state.relayActive ? '' : 'primary'}" data-action="toggle-connect" ${state.startEnabled ? '' : 'disabled'}>${esc(state.startText)}</button>
+          <button class="btn ${state.relayActive ? 'danger-ghost' : 'primary'}" data-action="toggle-connect" ${state.startEnabled ? '' : 'disabled'}>${esc(state.startText)}</button>
         ` : ''}
       </div>
     </div>
@@ -809,141 +1310,143 @@ function renderProxySlot(slot, idx, isPrimary) {
 function renderProxyPage() {
   const slots = state.proxySlots || [];
   const saved = state.savedProxies || [];
-  return `
-    ${renderHeader(false, 'Общий прокси')}
-    ${state.inputFeedback ? `<div class="feedback">${esc(state.inputFeedback)}</div>` : ''}
-    ${slots[0] ? renderProxySlot(slots[0], 0, true) : ''}
+  return {
+    header: renderHeader(false, 'Общий прокси'),
+    body: `
+      ${state.inputFeedback ? `<div class="feedback stagger-item" style="--i:0">${esc(state.inputFeedback)}</div>` : ''}
+      ${slots[0] ? renderProxySlot(slots[0], 0, true, 0) : ''}
 
-    ${saved.length > 0 ? `
-      <div class="card">
-        <div class="card-label">Сохранённые прокси</div>
-        ${saved.map(item => `
-          <div class="saved-row">
-            <span class="saved-name">${esc(item.title)}</span>
-            <button class="btn sm" data-action="use-saved" data-id="${esc(item.id)}">Выбрать</button>
-            <button class="btn sm" data-action="copy-saved" data-id="${esc(item.id)}">${ui.copiedId === item.id ? 'Скопировано' : 'Копировать'}</button>
-            <button class="btn sm danger-ghost" data-action="del-saved" data-id="${esc(item.id)}">×</button>
+      ${saved.length > 0 ? `
+        <div class="card stagger-item" style="--i:1">
+          <div class="card-label">Сохранённые прокси</div>
+          ${saved.map(item => `
+            <div class="saved-row">
+              <span class="saved-name">${esc(item.title)}</span>
+              <button class="btn tonal sm" data-action="use-saved" data-id="${esc(item.id)}">Выбрать</button>
+              <button class="btn sm ${ui.copiedId === item.id ? 'copied' : ''}" data-action="copy-saved" data-id="${esc(item.id)}">${ui.copiedId === item.id ? 'Скопировано' : 'Копировать'}</button>
+              <button class="btn sm danger-ghost" data-action="del-saved" data-id="${esc(item.id)}">×</button>
+            </div>
+          `).join('')}
+        </div>
+      ` : ''}
+
+      <div class="card compact stagger-item" style="--i:2">
+        <div class="row clickable" data-open-store="proxy">
+          <span class="sq cyan">${ICONS.globe}</span>
+          <div class="row-main">
+            <div class="row-title">Купить чистый прокси</div>
+            <div class="row-sub">Статический IP без скачков и банов</div>
           </div>
-        `).join('')}
-      </div>
-    ` : ''}
-
-    <div class="card compact">
-      <div class="row clickable" data-open-store="proxy" style="padding:6px 6px;">
-        <span class="sq blue">${ICONS.globe}</span>
-        <div class="row-main">
-          <div class="row-title">Купить чистый прокси</div>
-          <div class="row-sub">Статический IP без скачков и банов</div>
-        </div>
-        <span class="chev">${ICONS.chev}</span>
-      </div>
-    </div>
-
-    <div class="card compact">
-      <div class="row clickable" data-action="toggle-routes" style="padding:6px 6px;">
-        <span class="sq slate">${ICONS.sliders}</span>
-        <div class="row-main">
-          <div class="row-title">Отдельные прокси</div>
-          <div class="row-sub">Свой маршрут для Claude, ChatGPT или Antigravity</div>
-        </div>
-        <span class="chev">${state.showRouteOptions ? ICONS.chevDown : ICONS.chev}</span>
-      </div>
-    </div>
-
-    ${state.showRouteOptions ? `
-      <div class="stack-gap">
-        ${slots.slice(1).map((s, i) => renderProxySlot(s, i + 1, false)).join('')}
-        <div class="card">
-          <label class="check-row">
-            <input type="checkbox" data-action="toggle-mismatch" ${state.allowMismatch ? 'checked' : ''} ${state.inputsEnabled ? '' : 'disabled'}>
-            Разрешить разные страны Google и IPinfo для Antigravity
-          </label>
+          <span class="chev">${ICONS.chev}</span>
         </div>
       </div>
-    ` : ''}
-  `;
+
+      <div class="card compact stagger-item" style="--i:3">
+        <div class="row clickable" data-action="toggle-routes">
+          <span class="sq slate">${ICONS.sliders}</span>
+          <div class="row-main">
+            <div class="row-title">Отдельные прокси</div>
+            <div class="row-sub">Свой маршрут для Claude, ChatGPT или Antigravity</div>
+          </div>
+          <span class="chev">${state.showRouteOptions ? ICONS.chevDown : ICONS.chev}</span>
+        </div>
+      </div>
+
+      ${state.showRouteOptions ? `
+        <div class="stack-gap">
+          ${slots.slice(1).map((s, i) => renderProxySlot(s, i + 1, false, 0)).join('')}
+          <div class="card">
+            <label class="check-row">
+              <input type="checkbox" data-action="toggle-mismatch" ${state.allowMismatch ? 'checked' : ''} ${state.inputsEnabled ? '' : 'disabled'}>
+              Разрешить разные страны Google и IPinfo для Antigravity
+            </label>
+          </div>
+        </div>
+      ` : ''}
+    `
+  };
 }
 
 function renderConnections() {
   const flows = state.flows || [];
-  return `
-    ${renderHeader(false, 'Подключения')}
-    <div class="card">
-      <div class="row-sub" style="margin-top:0">${esc(state.dnsNote || 'Сверяем прямые TCP-соединения с DNS Windows…')}</div>
-      <div class="flow-list">
-        <div class="flow-row head"><span>Состояние</span><span>Адрес</span><span style="text-align:right">Время</span></div>
-        ${flows.length === 0
-          ? `<div class="row-sub" style="padding:14px 0 8px;text-align:center">Пока нет зафиксированных соединений</div>
-             <div style="text-align:center;padding-bottom:6px">
-               <button class="btn sm" data-nav="settings">Не видно подключений? Отправить диагностику</button>
-             </div>`
-          : flows.map(f => `
-            <div class="flow-row">
-              <span><span class="pill ${esc(f.tone || 'muted')}">${esc(f.state)}</span></span>
-              <span class="flow-domain selectable">${esc(f.domain)}</span>
-              <span class="flow-time">${esc(f.time)}</span>
-            </div>
-          `).join('')}
+  return {
+    header: renderHeader(false, 'Подключения'),
+    body: `
+      <div class="card stagger-item" style="--i:0">
+        <div class="row-sub" style="margin-top:0">${esc(state.dnsNote || 'Сверяем прямые TCP-соединения с DNS Windows…')}</div>
+        <div class="flow-list">
+          <div class="flow-row head"><span>Состояние</span><span>Адрес</span><span style="text-align:right">Время</span></div>
+          ${flows.length === 0
+            ? `<div class="row-sub" style="padding:18px 0;text-align:center">Пока нет зафиксированных соединений</div>`
+            : flows.map(f => `
+              <div class="flow-row">
+                <span><span class="pill ${esc(f.tone || 'muted')}">${esc(f.state)}</span></span>
+                <span class="flow-domain selectable">${esc(f.domain)}</span>
+                <span class="flow-time">${esc(f.time)}</span>
+              </div>
+            `).join('')}
+        </div>
       </div>
-    </div>
-  `;
+    `
+  };
 }
 
 function renderSettings() {
   const p = state.patch || {};
   const u = state.update || {};
-  return `
-    ${renderHeader(false, 'Настройки')}
-
-    ${state.dnsCleanupVisible ? `
-      <div class="card">
-        <div class="row">
-          <div class="row-main">
-            <div class="row-title">Прежнее правило доменов</div>
-            <div class="row-sub">Осталось от предыдущего запуска Guard</div>
+  return {
+    header: renderHeader(false, 'Настройки'),
+    body: `
+      ${state.dnsCleanupVisible ? `
+        <div class="card stagger-item" style="--i:0">
+          <div class="row">
+            <div class="row-main">
+              <div class="row-title">Прежнее правило доменов</div>
+              <div class="row-sub">Осталось от предыдущего запуска Guard</div>
+            </div>
+            <button class="btn tonal sm" data-action="clear-dns">Убрать</button>
           </div>
-          <button class="btn sm" data-action="clear-dns">Убрать</button>
         </div>
-      </div>
-    ` : ''}
+      ` : ''}
 
-    <div class="card">
-      <div class="card-label">Система</div>
-      <div class="row">
-        <span class="sq slate">${ICONS.power}</span>
-        <div class="row-main">
-          <div class="row-title">Запуск при входе</div>
-          <div class="row-sub">Автоматически запускать Guard вместе с Windows</div>
+      <div class="card stagger-item" style="--i:0">
+        <div class="card-label">Система</div>
+        <div class="row">
+          <span class="sq cyan">${ICONS.power}</span>
+          <div class="row-main">
+            <div class="row-title">Запуск при входе</div>
+            <div class="row-sub">Автоматически запускать Guard вместе с Windows</div>
+          </div>
+          <button class="switch ${state.autostart ? 'on' : ''}" role="switch" aria-checked="${state.autostart ? 'true' : 'false'}" data-action="toggle-autostart"></button>
         </div>
-        <button class="switch ${state.autostart ? 'on' : ''}" role="switch" aria-checked="${state.autostart ? 'true' : 'false'}" data-action="toggle-autostart"></button>
-      </div>
-      <div class="divider"></div>
-      <div class="row">
-        <span class="sq ${p.tone === 'ok' ? 'green' : p.tone === 'warn' ? 'amber' : 'slate'}">${ICONS.wrench}</span>
-        <div class="row-main">
-          <div class="row-title">Патч Antigravity</div>
-          <div class="row-sub" style="color:${p.tone === 'ok' ? 'var(--green)' : p.tone === 'warn' ? 'var(--amber)' : 'var(--muted)'}">${esc(p.status || 'Проверяем…')}</div>
-          ${p.error ? `<div class="error-text">${esc(p.error)}</div>` : ''}
+        <div class="divider"></div>
+        <div class="row">
+          <span class="sq ${p.tone === 'ok' ? 'green' : p.tone === 'warn' ? 'amber' : 'slate'}">${ICONS.wrench}</span>
+          <div class="row-main">
+            <div class="row-title">Патч Antigravity</div>
+            <div class="row-sub" style="color:${p.tone === 'ok' ? 'var(--teal-light)' : p.tone === 'warn' ? 'var(--amber-light)' : 'var(--muted)'}">${esc(p.status || 'Проверяем…')}</div>
+            ${p.error ? `<div class="error-text">${esc(p.error)}</div>` : ''}
+          </div>
+          <button class="btn ${p.tone === 'ok' ? '' : 'primary'} sm" data-action="patch-run" ${p.enabled ? '' : 'disabled'}>${esc(p.button || 'Проверить')}</button>
         </div>
-        <button class="btn sm" data-action="patch-run" ${p.enabled ? '' : 'disabled'}>${esc(p.button || 'Проверить')}</button>
-      </div>
-      <div class="divider"></div>
-      <div class="row">
-        <span class="sq blue">${ICONS.download}</span>
-        <div class="row-main">
-          <div class="row-title">Обновления Guard</div>
-          <div class="row-sub" style="color:${u.available ? 'var(--blue-light)' : 'var(--muted)'}">${esc(u.status || ('Версия ' + state.version))}</div>
+        <div class="divider"></div>
+        <div class="row">
+          <span class="sq cyan">${ICONS.download}</span>
+          <div class="row-main">
+            <div class="row-title">Обновления Guard</div>
+            <div class="row-sub" style="color:${u.available ? 'var(--cyan-light)' : 'var(--muted)'}">${esc(u.status || ('Версия ' + state.version))}</div>
+          </div>
+          <button class="btn sm ${u.available ? 'primary' : 'tonal'}" data-action="${u.available ? 'update-install' : 'update-check'}" ${u.busy ? 'disabled' : ''}>${esc(u.button || 'Проверить')}</button>
         </div>
-        <button class="btn sm ${u.available ? 'primary' : ''}" data-action="${u.available ? 'update-install' : 'update-check'}" ${u.busy ? 'disabled' : ''}>${esc(u.button || 'Проверить')}</button>
       </div>
-    </div>
 
-    ${renderDiagnosticsCard()}
+      ${renderDiagnosticsCard()}
 
-    <div>
-      <button class="btn danger-ghost full" data-action="quit">Завершить AI Exit Guard</button>
-    </div>
-  `;
+      <div class="stagger-item" style="--i:2">
+        <button class="btn danger-ghost full" data-action="quit">Завершить AI Exit Guard</button>
+      </div>
+    `
+  };
 }
 
 function renderDiagnosticsCard() {
@@ -955,9 +1458,9 @@ function renderDiagnosticsCard() {
       <div class="feedback ok" style="margin-top:8px">
         <div class="row" style="min-height:22px;gap:8px">
           <span style="flex:1">Отчёт отправлен · код <span class="diag-code selectable">${esc(d.reportId)}</span></span>
-          <button class="btn sm" data-action="copy-diag-code" data-text="${esc(d.reportId)}">${ui.diagCodeCopied ? 'Скопировано' : 'Копировать код'}</button>
+          <button class="btn tonal sm ${ui.diagCodeCopied ? 'copied' : ''}" data-action="copy-diag-code" data-text="${esc(d.reportId)}">${ui.diagCodeCopied ? 'Скопировано' : 'Копировать код'}</button>
         </div>
-        <div class="row-sub" style="color:#a7f3d0;margin-top:4px">Передайте этот код в поддержку — вся диагностика уже у нас.</div>
+        <div class="row-sub" style="color:var(--teal-light);opacity:0.9;margin-top:4px">Передайте этот код в поддержку — вся диагностика уже у нас.</div>
       </div>
     `;
   } else if (d.state === 'error' && d.detail) {
@@ -970,7 +1473,7 @@ function renderDiagnosticsCard() {
     resultHtml = `<div class="feedback" style="margin-top:8px">${esc(d.detail)}</div>`;
   }
   return `
-    <div class="card">
+    <div class="card stagger-item ${busy ? 'is-scanning' : ''}" style="--i:1">
       <div class="card-label">Диагностика и баг-репорт</div>
       <div class="row-sub" style="margin-top:0;margin-bottom:8px">
         Соберёт состояние Guard, hosts, DNS, системный прокси и подключения ИИ-клиентов — без логинов, паролей и переписок.
@@ -981,7 +1484,7 @@ function renderDiagnosticsCard() {
       </div>
       <div class="btn-row">
         <div class="btn-group">
-          <button class="btn sm" data-action="diag-copy" ${busy ? 'disabled' : ''}>${ui.reportCopied ? 'Скопировано' : 'Скопировать'}</button>
+          <button class="btn tonal sm ${ui.reportCopied ? 'copied' : ''}" data-action="diag-copy" ${busy ? 'disabled' : ''}>${ui.reportCopied ? 'Скопировано' : 'Скопировать'}</button>
           <button class="btn sm" data-action="diag-save" ${busy ? 'disabled' : ''}>В файл</button>
         </div>
         <button class="btn primary sm" data-action="diag-send" ${busy ? 'disabled' : ''}>${busy ? 'Отправляем…' : 'Отправить отчёт'}</button>
@@ -1000,53 +1503,55 @@ function renderStore() {
   const pProxy = storeProd('proxy');
   const pCard = storeProd('vectra_card');
   const pClaude = storeProd('claude_account');
-  return `
-    ${renderHeader(false, 'Магазин')}
-    <div class="card">
-      <div class="card-label">Доступ и оплата ИИ</div>
-      <div class="row clickable" data-open-store="proxy" style="padding:6px 6px;">
-        <span class="sq blue">${ICONS.globe}</span>
-        <div class="row-main">
-          <div class="row-title">Чистый прокси</div>
-          <div class="row-sub">Статический IP без скачков и банов</div>
+  return {
+    header: renderHeader(false, 'Магазин'),
+    body: `
+      <div class="card stagger-item" style="--i:0">
+        <div class="card-label">Каталог Vectra</div>
+        <div class="row clickable" data-open-store="proxy">
+          <span class="sq cyan">${ICONS.globe}</span>
+          <div class="row-main">
+            <div class="row-title">Чистый прокси</div>
+            <div class="row-sub">Статический IP без скачков и банов</div>
+          </div>
+          ${pProxy && pProxy.priceLabel ? `<span class="badge-count">${esc(pProxy.priceLabel)}</span>` : ''}
+          <span class="chev">${ICONS.chev}</span>
         </div>
-        ${pProxy && pProxy.priceLabel ? `<span class="badge-count">${esc(pProxy.priceLabel)}</span>` : ''}
-        <span class="chev">${ICONS.chev}</span>
-      </div>
-      <div class="divider tight"></div>
-      <div class="row clickable" data-open-store="card" style="padding:6px 6px;">
-        <span class="sq blue">${ICONS.card}</span>
-        <div class="row-main">
-          <div class="row-title">Карта Vectra Pay</div>
-          <div class="row-sub">Для оплаты Claude, ChatGPT и Cursor</div>
+        <div class="divider tight"></div>
+        <div class="row clickable" data-open-store="card">
+          <span class="sq cyan">${ICONS.card}</span>
+          <div class="row-main">
+            <div class="row-title">Карта Vectra Pay</div>
+            <div class="row-sub">Для оплаты Claude, ChatGPT и Cursor</div>
+          </div>
+          ${pCard && pCard.priceLabel ? `<span class="badge-count">${esc(pCard.priceLabel)}</span>` : ''}
+          <span class="chev">${ICONS.chev}</span>
         </div>
-        ${pCard && pCard.priceLabel ? `<span class="badge-count">${esc(pCard.priceLabel)}</span>` : ''}
-        <span class="chev">${ICONS.chev}</span>
-      </div>
-      <div class="divider tight"></div>
-      <div class="row clickable" data-open-store="claude" style="padding:6px 6px;">
-        <span class="sq violet">${ICONS.sparkle}</span>
-        <div class="row-main">
-          <div class="row-title">Аккаунт Claude</div>
-          <div class="row-sub">Верифицированный · можно сразу с IP</div>
+        <div class="divider tight"></div>
+        <div class="row clickable" data-open-store="claude">
+          <span class="sq amber">${ICONS.sparkle}</span>
+          <div class="row-main">
+            <div class="row-title">Аккаунт Claude</div>
+            <div class="row-sub">Верифицированный · можно сразу с IP</div>
+          </div>
+          ${pClaude && pClaude.priceLabel ? `<span class="badge-count">${esc(pClaude.priceLabel)}</span>` : ''}
+          <span class="chev">${ICONS.chev}</span>
         </div>
-        ${pClaude && pClaude.priceLabel ? `<span class="badge-count">${esc(pClaude.priceLabel)}</span>` : ''}
-        <span class="chev">${ICONS.chev}</span>
       </div>
-    </div>
 
-    <div class="card compact">
-      <div class="row clickable" data-open-store="purchases" style="padding:6px 6px;">
-        <span class="sq green">${ICONS.bagCheck}</span>
-        <div class="row-main">
-          <div class="row-title">Мои покупки</div>
-          <div class="row-sub">Карты, аккаунты и прокси</div>
+      <div class="card compact stagger-item" style="--i:1">
+        <div class="row clickable" data-open-store="purchases">
+          <span class="sq green">${ICONS.bagCheck}</span>
+          <div class="row-main">
+            <div class="row-title">Мои покупки</div>
+            <div class="row-sub">Карты, аккаунты и прокси</div>
+          </div>
+          ${count > 0 ? `<span class="badge-count">${count}</span>` : ''}
+          <span class="chev">${ICONS.chev}</span>
         </div>
-        ${count > 0 ? `<span class="badge-count">${count}</span>` : ''}
-        <span class="chev">${ICONS.chev}</span>
       </div>
-    </div>
-  `;
+    `
+  };
 }
 
 function renderStoreDetail() {
@@ -1054,7 +1559,7 @@ function renderStoreDetail() {
   let title = 'Магазин';
   let body = '';
   const statusHtml = state.storeStatus
-    ? `<div class="row-sub" style="margin:6px 2px 0;color:#93c5fd">${esc(state.storeStatus)}</div>`
+    ? `<div class="row-sub" style="margin:6px 2px 0;color:var(--cyan-light)">${esc(state.storeStatus)}</div>`
     : '';
   if (kind === 'proxy') {
     const prod = storeProd('proxy');
@@ -1063,9 +1568,21 @@ function renderStoreDetail() {
     const avail = Boolean(prod && prod.available);
     const priceHint = prod && prod.priceLabel ? ' · ' + prod.priceLabel : '';
     title = 'Чистый прокси';
+    const monthBtns = [
+      `<button type="button" class="${ui.storeMonths === 1 ? 'active' : ''}" data-store-months="1">1 месяц</button>`,
+      `<button type="button" class="${ui.storeMonths === 3 ? 'active' : ''}" data-store-months="3">3 месяца</button>`
+    ];
     body = `
-      <div class="page-sub">Выделенный IP, проверенный для Claude, ChatGPT и Antigravity.</div>
-      <div class="card stack-gap">
+      <div class="card vectra stagger-item" style="--i:0">
+        <div class="row">
+          <span class="sq cyan">${ICONS.globe}</span>
+          <div class="row-main">
+            <div class="row-title">Чистый прокси</div>
+            <div class="row-sub">Выделенный IP, проверенный для Claude, ChatGPT и Antigravity.</div>
+          </div>
+        </div>
+      </div>
+      <div class="card stack-gap stagger-item" style="--i:1">
         <div>
           <label class="field-label">Страна (${countries.length})</label>
           <select class="select" data-store-country>
@@ -1074,10 +1591,7 @@ function renderStoreDetail() {
         </div>
         <div>
           <label class="field-label">Срок</label>
-          <div class="seg cols-2" style="margin:0">
-            <button type="button" class="${ui.storeMonths === 1 ? 'active' : ''}" data-store-months="1">1 месяц</button>
-            <button type="button" class="${ui.storeMonths === 3 ? 'active' : ''}" data-store-months="3">3 месяца</button>
-          </div>
+          ${renderSegmented('store-months', monthBtns, ui.storeMonths === 3 ? 1 : 0, 'cols-2', 'margin:0')}
         </div>
         ${avail
           ? `<button class="btn primary full" data-store-pay="proxy" ${state.storeBusy ? 'disabled' : ''}>Оплатить${esc(priceHint)}</button>`
@@ -1093,14 +1607,23 @@ function renderStoreDetail() {
     const avail = Boolean(prod && prod.available);
     const priceHint = prod && prod.priceLabel ? ' · ' + prod.priceLabel : '';
     title = 'Карта Vectra Pay';
+    const amtBtns = amounts.map(a =>
+      `<button type="button" class="${ui.storeAmount === a ? 'active' : ''}" data-store-amount="${a}">$${a}</button>`
+    );
     body = `
-      <div class="page-sub">Предоплаченная Visa с готовым Billing Address под оплату ИИ.</div>
-      <div class="card stack-gap">
+      <div class="card vectra stagger-item" style="--i:0">
+        <div class="row">
+          <span class="sq cyan">${ICONS.card}</span>
+          <div class="row-main">
+            <div class="row-title">Карта Vectra Pay</div>
+            <div class="row-sub">Предоплаченная Visa с готовым Billing Address под оплату ИИ.</div>
+          </div>
+        </div>
+      </div>
+      <div class="card stack-gap stagger-item" style="--i:1">
         <div>
           <label class="field-label">Номинал</label>
-          <div class="seg" style="margin:0">
-            ${amounts.map(a => `<button type="button" class="${ui.storeAmount === a ? 'active' : ''}" data-store-amount="${a}">$${a}</button>`).join('')}
-          </div>
+          ${renderSegmented('store-amount', amtBtns, Math.max(0, amounts.indexOf(ui.storeAmount)), '', 'margin:0')}
         </div>
         ${avail
           ? `<button class="btn primary full" data-store-pay="vectra_card" ${state.storeBusy ? 'disabled' : ''}>Выпустить карту${esc(priceHint)}</button>`
@@ -1115,8 +1638,16 @@ function renderStoreDetail() {
     const priceHint = prod && prod.priceLabel ? ' · ' + prod.priceLabel : '';
     title = 'Аккаунт Claude';
     body = `
-      <div class="page-sub">Верифицированный аккаунт с доступом к почте.</div>
-      <div class="card stack-gap">
+      <div class="card stagger-item" style="--i:0">
+        <div class="row">
+          <span class="sq amber">${ICONS.sparkle}</span>
+          <div class="row-main">
+            <div class="row-title">Аккаунт Claude</div>
+            <div class="row-sub">Верифицированный аккаунт с доступом к почте.</div>
+          </div>
+        </div>
+      </div>
+      <div class="card stack-gap stagger-item" style="--i:1">
         <label class="check-row">
           <input type="checkbox" data-store-ip ${ui.storeIncludeIp ? 'checked' : ''}>
           Добавить личный IP (привяжется к Claude автоматически)
@@ -1134,28 +1665,28 @@ function renderStoreDetail() {
     body = `
       ${statusHtml}
       ${list.length === 0 ? `
-        <div class="card">
+        <div class="card stagger-item" style="--i:0">
           <div class="row-title">Покупок пока нет</div>
           <div class="row-sub">Купленные прокси, карты Vectra Pay и аккаунты появятся здесь и сохранятся зашифрованно.</div>
         </div>
-      ` : list.map((item) => `
-        <div class="card stack-gap">
+      ` : list.map((item, idx) => `
+        <div class="card stack-gap stagger-item" style="--i:${Math.min(idx, 4)}">
           <div class="row-title">${esc(item.title || 'Покупка')}</div>
           ${item.expiresAt ? `<div class="row-sub" style="margin:0">До ${esc(item.expiresAt)}</div>` : ''}
           <div class="btn-group" style="flex-wrap:wrap;gap:6px">
-            ${item.cardNumber ? `<button class="btn sm" data-action="copy-text" data-text="${esc(item.cardNumber)}">Номер карты</button>` : ''}
-            ${item.cardExp ? `<button class="btn sm" data-action="copy-text" data-text="${esc(item.cardExp + (item.cardCvc ? ' ' + item.cardCvc : ''))}">Срок / CVC</button>` : ''}
-            ${item.billingAddress ? `<button class="btn sm" data-action="copy-text" data-text="${esc(item.billingAddress)}">Billing Address</button>` : ''}
-            ${item.accountEmail ? `<button class="btn sm" data-action="copy-text" data-text="${esc(item.accountEmail)}">Почта / Логин</button>` : ''}
-            ${item.accountPass ? `<button class="btn sm" data-action="copy-text" data-text="${esc(item.accountPass)}">Пароль</button>` : ''}
-            ${item.proxyLine ? `<button class="btn sm" data-action="copy-text" data-text="${esc(item.proxyLine)}">Копировать прокси</button>` : ''}
+            ${item.cardNumber ? `<button class="btn tonal sm ${ui.copiedTextKey === item.id + ':num' ? 'copied' : ''}" data-action="copy-text" data-copy-key="${esc(item.id + ':num')}" data-text="${esc(item.cardNumber)}">${ui.copiedTextKey === item.id + ':num' ? 'Скопировано' : 'Номер карты'}</button>` : ''}
+            ${item.cardExp ? `<button class="btn tonal sm ${ui.copiedTextKey === item.id + ':exp' ? 'copied' : ''}" data-action="copy-text" data-copy-key="${esc(item.id + ':exp')}" data-text="${esc(item.cardExp + (item.cardCvc ? ' ' + item.cardCvc : ''))}">${ui.copiedTextKey === item.id + ':exp' ? 'Скопировано' : 'Срок / CVC'}</button>` : ''}
+            ${item.billingAddress ? `<button class="btn tonal sm ${ui.copiedTextKey === item.id + ':addr' ? 'copied' : ''}" data-action="copy-text" data-copy-key="${esc(item.id + ':addr')}" data-text="${esc(item.billingAddress)}">${ui.copiedTextKey === item.id + ':addr' ? 'Скопировано' : 'Billing Address'}</button>` : ''}
+            ${item.accountEmail ? `<button class="btn tonal sm ${ui.copiedTextKey === item.id + ':email' ? 'copied' : ''}" data-action="copy-text" data-copy-key="${esc(item.id + ':email')}" data-text="${esc(item.accountEmail)}">${ui.copiedTextKey === item.id + ':email' ? 'Скопировано' : 'Почта / Логин'}</button>` : ''}
+            ${item.accountPass ? `<button class="btn tonal sm ${ui.copiedTextKey === item.id + ':pass' ? 'copied' : ''}" data-action="copy-text" data-copy-key="${esc(item.id + ':pass')}" data-text="${esc(item.accountPass)}">${ui.copiedTextKey === item.id + ':pass' ? 'Скопировано' : 'Пароль'}</button>` : ''}
+            ${item.proxyLine ? `<button class="btn tonal sm ${ui.copiedTextKey === item.id + ':proxy' ? 'copied' : ''}" data-action="copy-text" data-copy-key="${esc(item.id + ':proxy')}" data-text="${esc(item.proxyLine)}">${ui.copiedTextKey === item.id + ':proxy' ? 'Скопировано' : 'Копировать прокси'}</button>` : ''}
             ${item.proxyLine ? `<button class="btn sm primary" data-connect-purchased="${esc(item.proxyLine)}" data-country="${esc(item.country || '')}" data-bind="${esc(item.bindService || '')}">${item.bindService ? 'Привязать к ' + esc(item.bindService) : 'Подключить прокси'}</button>` : ''}
           </div>
         </div>
       `).join('')}
     `;
   }
-  return `${renderHeader(false, title)}${body}`;
+  return { header: renderHeader(false, title), body };
 }
 
 function renderServiceDetail() {
@@ -1164,53 +1695,56 @@ function renderServiceDetail() {
   const tone = svc.tone === 'ok' ? 'ok' : svc.tone === 'warn' ? 'warn' : svc.tone === 'bad' ? 'bad' : 'neutral';
   const heroIcon = tone === 'ok' ? ICONS.heroOk : (tone === 'warn' || tone === 'bad') ? ICONS.heroWarn : ICONS.shield;
   const rows = [];
-  rows.push(['Маршрут', svc.routeKind || 'Общий прокси']);
-  if (svc.ip) rows.push(['IP выхода', svc.ip]);
-  if (svc.traceCountry) rows.push([name === 'Antigravity' ? 'Страна у Google' : 'Страна выхода', svc.traceCountry]);
-  if (svc.country && svc.country !== svc.traceCountry) rows.push(['Страна по IPinfo', svc.country]);
-  if (svc.network) rows.push(['Сеть (IPinfo)', svc.network]);
-  if (svc.trust) rows.push(['Доверие ' + name, svc.trust + ' / 100']);
-  if (svc.risk) rows.push(['Общий риск IP123', svc.risk + ' / 100']);
-  if (svc.detail) rows.push(['Подробности', svc.detail]);
-  if (svc.riskDetail) rows.push(['Риск IP123', svc.riskDetail]);
-  if (svc.infoDetail) rows.push(['IPinfo', svc.infoDetail]);
+  rows.push(['Маршрут', svc.routeKind || 'Общий прокси', false]);
+  if (svc.ip) rows.push(['IP выхода', svc.ip, true]);
+  if (svc.traceCountry) rows.push([name === 'Antigravity' ? 'Страна у Google' : 'Страна выхода', svc.traceCountry, false]);
+  if (svc.country && svc.country !== svc.traceCountry) rows.push(['Страна по IPinfo', svc.country, false]);
+  if (svc.network) rows.push(['Сеть (IPinfo)', svc.network, false]);
+  if (svc.trust) rows.push(['Доверие ' + name, svc.trust + ' / 100', true]);
+  if (svc.risk) rows.push(['Общий риск IP123', svc.risk + ' / 100', true]);
+  if (svc.detail) rows.push(['Подробности', svc.detail, false]);
+  if (svc.riskDetail) rows.push(['Риск IP123', svc.riskDetail, false]);
+  if (svc.infoDetail) rows.push(['IPinfo', svc.infoDetail, false]);
 
-  return `
-    ${renderHeader(false, name)}
-    <div class="hero-card tone-${esc(tone)}">
-      <div class="hero-medallion">${heroIcon}</div>
-      <div class="hero-body">
-        <div class="hero-title">${esc(cleanStatusText(svc.status))}</div>
-        <div class="hero-sub">${esc(svc.reason || 'Проверка выходного адреса через Guard')}</div>
-      </div>
-    </div>
-
-    <div class="card">
-      <div class="row" style="min-height:20px;margin-bottom:4px">
-        <div class="card-label" style="margin:0">Технические сведения</div>
-        <span class="spacer"></span>
-        <button class="btn sm" data-action="copy-report">${ui.reportCopied ? 'Скопировано' : 'Скопировать отчёт'}</button>
-      </div>
-      ${rows.map((r, i) => `
-        ${i > 0 ? '<div class="divider tight"></div>' : ''}
-        <div class="row" style="min-height:24px">
-          <span class="row-sub" style="margin:0;flex:1">${esc(r[0])}</span>
-          <span class="row-title selectable" style="font-size:12.5px;font-variant-numeric:tabular-nums">${esc(r[1])}</span>
+  return {
+    header: renderHeader(false, name),
+    body: `
+      <div class="hero-card tone-${esc(tone)} stagger-item" style="--i:0">
+        <div class="hero-medallion">${heroIcon}</div>
+        <div class="hero-body">
+          <div class="hero-kicker">${esc(name)}</div>
+          <div class="hero-title">${esc(cleanStatusText(svc.status))}</div>
+          <div class="hero-sub">${esc(svc.reason || 'Проверка выходного адреса через Guard')}</div>
         </div>
-      `).join('')}
-    </div>
-
-    <div class="card compact">
-      <div class="row clickable" data-action="open-proxy-routes" style="padding:6px 6px;">
-        <span class="sq blue">${ICONS.sliders}</span>
-        <div class="row-main">
-          <div class="row-title">Настроить отдельный прокси</div>
-          <div class="row-sub">Выделить собственный IP для ${esc(name)}</div>
-        </div>
-        <span class="chev">${ICONS.chev}</span>
       </div>
-    </div>
-  `;
+
+      <div class="card stagger-item" style="--i:1">
+        <div class="row" style="min-height:20px;margin-bottom:4px">
+          <div class="card-label" style="margin:0">Технические сведения</div>
+          <span class="spacer"></span>
+          <button class="btn tonal sm ${ui.reportCopied ? 'copied' : ''}" data-action="copy-report">${ui.reportCopied ? 'Скопировано' : 'Скопировать отчёт'}</button>
+        </div>
+        ${rows.map((r, i) => `
+          ${i > 0 ? '<div class="divider tight"></div>' : ''}
+          <div class="row" style="min-height:24px">
+            <span class="row-sub" style="margin:0;flex:1">${esc(r[0])}</span>
+            <span class="row-title selectable" style="font-size:12px;font-variant-numeric:tabular-nums;${r[2] ? 'font-family:var(--font-mono)' : ''}">${esc(r[1])}</span>
+          </div>
+        `).join('')}
+      </div>
+
+      <div class="card compact stagger-item" style="--i:2">
+        <div class="row clickable" data-action="open-proxy-routes">
+          <span class="sq cyan">${ICONS.sliders}</span>
+          <div class="row-main">
+            <div class="row-title">Настроить отдельный прокси</div>
+            <div class="row-sub">Выделить собственный IP для ${esc(name)}</div>
+          </div>
+          <span class="chev">${ICONS.chev}</span>
+        </div>
+      </div>
+    `
+  };
 }
 
 function render() {
@@ -1234,13 +1768,37 @@ function render() {
   }
   root.className = 'app' + (glow ? ' ' + glow : '');
 
-  if (state.page === 'service') root.innerHTML = renderServiceDetail();
-  else if (state.page === 'proxy') root.innerHTML = renderProxyPage();
-  else if (state.page === 'connections') root.innerHTML = renderConnections();
-  else if (state.page === 'settings') root.innerHTML = renderSettings();
-  else if (state.page === 'store') root.innerHTML = renderStore();
-  else if (state.page === 'store-detail') root.innerHTML = renderStoreDetail();
-  else root.innerHTML = renderHome();
+  // Determine route transition direction (only animate when route actually changes)
+  const meta = getRouteMeta(state);
+  let enterClass = '';
+  if (!lastRouteKey) {
+    enterClass = 'enter-fade';
+  } else if (meta.key !== lastRouteKey) {
+    enterClass = meta.depth >= lastRouteDepth ? 'enter-forward' : 'enter-back';
+  }
+  lastRouteKey = meta.key;
+  lastRouteDepth = meta.depth;
+
+  // Determine hero verdict burst (only when verdict changes on home & not scanning)
+  const scanning = isActivelyScanning(state);
+  const heroSig = (state.verdictTone || '') + ':' + (state.verdictIcon || '') + ':' + (state.verdict || '');
+  const heroPop = Boolean(lastHeroSig && heroSig !== lastHeroSig && !scanning && (!state.page || state.page === 'home'));
+  if (!state.page || state.page === 'home') {
+    lastHeroSig = heroSig;
+  }
+
+  let view;
+  if (state.page === 'service') view = renderServiceDetail();
+  else if (state.page === 'proxy') view = renderProxyPage();
+  else if (state.page === 'connections') view = renderConnections();
+  else if (state.page === 'settings') view = renderSettings();
+  else if (state.page === 'store') view = renderStore();
+  else if (state.page === 'store-detail') view = renderStoreDetail();
+  else view = renderHome(heroPop);
+
+  root.innerHTML = view.header + `<div class="page-shell ${enterClass}">${view.body}</div>`;
+
+  animateSegmentedControls(root);
 
   if (focusKey) {
     const el = focusKey.startsWith('diag:')
@@ -1252,6 +1810,15 @@ function render() {
     }
   }
 }
+
+// Pointer-tracked ambient specular spotlight on hovered Vectra cards
+document.addEventListener('pointermove', (e) => {
+  const card = e.target && e.target.closest ? e.target.closest('.card, .hero-card') : null;
+  if (!card) return;
+  const r = card.getBoundingClientRect();
+  card.style.setProperty('--mx', (e.clientX - r.left) + 'px');
+  card.style.setProperty('--my', (e.clientY - r.top) + 'px');
+}, { passive: true });
 
 document.addEventListener('click', (e) => {
   const nav = e.target.closest('[data-nav]');
@@ -1311,6 +1878,12 @@ document.addEventListener('click', (e) => {
     ui.copiedId = act.dataset.id;
     render();
     setTimeout(() => { if (ui.copiedId === act.dataset.id) { ui.copiedId = ''; render(); } }, 1400);
+  }
+  if (action === 'copy-text' && act.dataset.copyKey) {
+    const k = act.dataset.copyKey;
+    ui.copiedTextKey = k;
+    render();
+    setTimeout(() => { if (ui.copiedTextKey === k) { ui.copiedTextKey = ''; render(); } }, 1400);
   }
   if (action === 'copy-report' || action === 'diag-copy') {
     ui.reportCopied = true;

@@ -40,21 +40,21 @@ sealed class ConnectionPane {
             AccessibleName="Активные соединения и последние попытки"};
         list.OwnerDraw=true;
         list.DrawColumnHeader+=(sender,e)=>{
-            using(var brush=new SolidBrush(Color.FromArgb(66,65,65)))e.Graphics.FillRectangle(brush,e.Bounds);
-            TextRenderer.DrawText(e.Graphics,e.Header.Text,list.Font,Rectangle.Inflate(e.Bounds,-4,0),ink,TextFormatFlags.Left|TextFormatFlags.VerticalCenter);
+            using(var brush=new SolidBrush(Color.FromArgb(33,38,45)))e.Graphics.FillRectangle(brush,e.Bounds);
+            TextRenderer.DrawText(e.Graphics,e.Header.Text,list.Font,Rectangle.Inflate(e.Bounds,-4,0),Color.FromArgb(201,209,217),TextFormatFlags.Left|TextFormatFlags.VerticalCenter);
         };
         list.DrawItem+=(sender,e)=>{if(list.View!=View.Details)e.DrawDefault=true;};
         list.DrawSubItem+=(sender,e)=>{
             Color text=ink;
             if(e.ColumnIndex==0){
                 switch(e.SubItem.Text){
-                    case "Через Guard":text=Color.LightGreen;break;
-                    case "Ошибка прокси":case "Заблокировано":text=Color.LightSalmon;break;
-                    case "Возможный обход":text=Color.FromArgb(255,195,111);break;
+                    case "Через Guard":text=Color.FromArgb(32,201,151);break;
+                    case "Ошибка прокси":case "Заблокировано":text=Color.FromArgb(255,107,107);break;
+                    case "Возможный обход":text=Color.FromArgb(255,169,77);break;
                 }
             }
-            if(e.Item.Selected)text=SystemColors.HighlightText;
-            using(var brush=new SolidBrush(e.Item.Selected?SystemColors.Highlight:surface))e.Graphics.FillRectangle(brush,e.Bounds);
+            if(e.Item.Selected)text=Color.White;
+            using(var brush=new SolidBrush(e.Item.Selected?Color.FromArgb(12,133,153):surface))e.Graphics.FillRectangle(brush,e.Bounds);
             TextRenderer.DrawText(e.Graphics,e.SubItem.Text,list.Font,Rectangle.Inflate(e.Bounds,-3,0),text,TextFormatFlags.Left|TextFormatFlags.VerticalCenter|TextFormatFlags.EndEllipsis);
         };
         list.Columns.Add("Состояние",128);list.Columns.Add("Адрес",175);list.Columns.Add("Время",62);
