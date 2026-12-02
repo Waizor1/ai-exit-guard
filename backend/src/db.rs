@@ -35,6 +35,8 @@ pub struct GuardOrderRow {
     pub customer_email: Option<String>,
     pub supplier_name: Option<String>,
     pub supplier_order_id: Option<String>,
+    pub supplier_proxy_id: Option<String>,
+    pub vectra_user_id: Option<i64>,
     pub inventory_item_id: Option<String>,
     pub delivered_payload_enc: Option<String>,
     pub failure_reason: Option<String>,
@@ -79,8 +81,28 @@ pub struct InternalProxyOrderRow {
     pub status: String,
     pub payload_enc: Option<String>,
     pub error_detail: Option<String>,
+    pub vectra_user_id: Option<i64>,
     pub created_at: String,
     pub updated_at: String,
+}
+
+#[derive(Debug, Clone, FromRow)]
+pub struct GuardAuthSessionRow {
+    pub session_id: String,
+    pub status: String,
+    pub vectra_user_id: Option<i64>,
+    pub display_name: Option<String>,
+    pub created_at: String,
+    pub expires_at: String,
+}
+
+#[derive(Debug, Clone, FromRow)]
+pub struct GuardUserTokenRow {
+    pub token_hash: String,
+    pub vectra_user_id: i64,
+    pub display_name: String,
+    pub created_at: String,
+    pub last_used_at: String,
 }
 
 #[derive(Debug, Clone, FromRow, Serialize)]
@@ -437,6 +459,7 @@ impl Db {
         supplier_cost_usd: f64,
         fx_rate: f64,
         inventory_item_id: Option<&str>,
+        vectra_user_id: Option<i64>,
         ttl_secs: i64,
     ) -> Result<GuardOrderRow> {
         let now = Utc::now();
@@ -447,9 +470,9 @@ impl Db {
             r#"
             INSERT INTO guard_orders (
                 order_id, product_id, options_json, amount_rub, supplier_cost_usd, fx_rate,
-                state, inventory_item_id, created_at, updated_at, expires_at
+                state, inventory_item_id, vectra_user_id, created_at, updated_at, expires_at
             )
-            VALUES (?, ?, ?, ?, ?, ?, 'awaiting_payment', ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, 'awaiting_payment', ?, ?, ?, ?, ?)
             "#,
         )
         .bind(order_id)
@@ -459,6 +482,7 @@ impl Db {
         .bind(supplier_cost_usd)
         .bind(fx_rate)
         .bind(inventory_item_id)
+        .bind(vectra_user_id)
         .bind(&now_str)
         .bind(&now_str)
         .bind(&exp_str)
@@ -502,9 +526,9 @@ impl Db {
         provider_payment_id: &str,
         payment_url: &str,
         customer_email: Option<&str>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let now_str = Utc::now().to_rfc3339();
-        sqlx::query(
+        let affected = sqlx::query(
             r#"
             UPDATE guard_orders
             SET payment_provider = ?,
@@ -522,8 +546,9 @@ impl Db {
         .bind(&now_str)
         .bind(order_id)
         .execute(&self.pool)
-        .await?;
-        Ok(())
+        .await?
+        .rows_affected();
+        Ok(affected > 0)
     }
 
     /// Atomically transition an unpaid order to `paid_pending_fulfillment`.
@@ -597,6 +622,7 @@ impl Db {
         order_id: &str,
         supplier_name: &str,
         supplier_order_id: Option<&str>,
+        supplier_proxy_id: Option<&str>,
         delivered_payload_enc: &str,
     ) -> Result<()> {
         let now_str = Utc::now().to_rfc3339();
@@ -606,6 +632,7 @@ impl Db {
             SET state = 'fulfilled',
                 supplier_name = ?,
                 supplier_order_id = COALESCE(?, supplier_order_id),
+                supplier_proxy_id = COALESCE(?, supplier_proxy_id),
                 delivered_payload_enc = ?,
                 failure_reason = NULL,
                 fulfilled_at = ?,
@@ -615,6 +642,7 @@ impl Db {
         )
         .bind(supplier_name)
         .bind(supplier_order_id)
+        .bind(supplier_proxy_id)
         .bind(delivered_payload_enc)
         .bind(&now_str)
         .bind(&now_str)
@@ -710,6 +738,95 @@ impl Db {
         Ok(rows)
     }
 
+    /// Recover orders stuck in `state = 'fulfilling'` longer than `stale_after_secs` (e.g. after
+    /// an OOM/restart mid-fulfillment). Resets back to `paid_pending_fulfillment` up to
+    /// `max_recoveries` times, or escalates to `needs_review` if attempts are exhausted.
+    /// Returns `(requeued_order_ids, escalated_order_ids)`.
+    pub async fn recover_stuck_fulfilling_orders(
+        &self,
+        stale_after_secs: i64,
+        max_recoveries: u32,
+    ) -> Result<(Vec<String>, Vec<String>)> {
+        let now = Utc::now();
+        let now_str = now.to_rfc3339();
+        let cutoff = now - Duration::seconds(stale_after_secs);
+
+        let rows = sqlx::query_as::<_, GuardOrderRow>(
+            r#"
+            SELECT * FROM guard_orders
+            WHERE state = 'fulfilling'
+            ORDER BY updated_at ASC
+            LIMIT 50
+            "#,
+        )
+        .fetch_all(&self.pool)
+        .await?;
+
+        let mut requeued = Vec::new();
+        let mut escalated = Vec::new();
+
+        for row in rows {
+            let is_stale = DateTime::parse_from_rfc3339(&row.updated_at)
+                .map(|dt| dt.with_timezone(&Utc) <= cutoff)
+                .unwrap_or(false);
+            if !is_stale {
+                continue;
+            }
+
+            let prior_attempts = row
+                .failure_reason
+                .as_deref()
+                .and_then(|s| s.strip_prefix("stale_recovery:"))
+                .and_then(|n| n.parse::<u32>().ok())
+                .unwrap_or(0);
+
+            if prior_attempts >= max_recoveries {
+                let affected = sqlx::query(
+                    r#"
+                    UPDATE guard_orders
+                    SET state = 'needs_review',
+                        failure_reason = ?,
+                        updated_at = ?
+                    WHERE order_id = ? AND state = 'fulfilling' AND updated_at = ?
+                    "#,
+                )
+                .bind("fulfillment_stuck_after_retries")
+                .bind(&now_str)
+                .bind(&row.order_id)
+                .bind(&row.updated_at)
+                .execute(&self.pool)
+                .await?
+                .rows_affected();
+                if affected == 1 {
+                    escalated.push(row.order_id);
+                }
+            } else {
+                let marker = format!("stale_recovery:{}", prior_attempts + 1);
+                let affected = sqlx::query(
+                    r#"
+                    UPDATE guard_orders
+                    SET state = 'paid_pending_fulfillment',
+                        failure_reason = ?,
+                        updated_at = ?
+                    WHERE order_id = ? AND state = 'fulfilling' AND updated_at = ?
+                    "#,
+                )
+                .bind(&marker)
+                .bind(&now_str)
+                .bind(&row.order_id)
+                .bind(&row.updated_at)
+                .execute(&self.pool)
+                .await?
+                .rows_affected();
+                if affected == 1 {
+                    requeued.push(row.order_id);
+                }
+            }
+        }
+
+        Ok((requeued, escalated))
+    }
+
     pub async fn list_recent_orders(&self, limit: i64) -> Result<Vec<GuardOrderRow>> {
         let rows = sqlx::query_as::<_, GuardOrderRow>(
             "SELECT * FROM guard_orders ORDER BY created_at DESC LIMIT ?",
@@ -721,13 +838,17 @@ impl Db {
     }
 
     /// Pending proxy spend reserved by active orders (to avoid overselling supplier balance).
+    /// Excludes `claude_account` orders where `with_proxy` is false.
     pub async fn reserved_proxy_usd(&self) -> Result<f64> {
         let now_str = Utc::now().to_rfc3339();
         let sum: Option<f64> = sqlx::query_scalar(
             r#"
             SELECT COALESCE(SUM(supplier_cost_usd), 0.0)
             FROM guard_orders
-            WHERE product_id IN ('proxy', 'claude_account')
+            WHERE (
+                product_id IN ('proxy', 'proxy_renew')
+                OR (product_id = 'claude_account' AND json_extract(options_json, '$.with_proxy') = 1)
+            )
               AND (
                 state IN ('paid_pending_fulfillment', 'fulfilling')
                 OR (state = 'awaiting_payment' AND expires_at > ?)
@@ -777,27 +898,221 @@ impl Db {
         country: &str,
         months: i64,
         cost_usd: f64,
+        vectra_user_id: Option<i64>,
     ) -> Result<bool> {
         let now_str = Utc::now().to_rfc3339();
         let affected = sqlx::query(
             r#"
             INSERT OR IGNORE INTO internal_proxy_orders (
                 reference, supplier_name, supplier_order_id, country, months, cost_usd,
-                status, created_at, updated_at
+                status, vectra_user_id, created_at, updated_at
             )
-            VALUES (?, '', '', ?, ?, ?, 'submitting', ?, ?)
+            VALUES (?, '', '', ?, ?, ?, 'submitting', ?, ?, ?)
             "#,
         )
         .bind(reference)
         .bind(country)
         .bind(months)
         .bind(cost_usd)
+        .bind(vectra_user_id)
         .bind(&now_str)
         .bind(&now_str)
         .execute(&self.pool)
         .await?
         .rows_affected();
         Ok(affected == 1)
+    }
+
+    // ── Vectra ID auth sessions, tokens, and cross-device purchase recovery ─
+
+    pub async fn create_auth_session(&self, session_id: &str, ttl_secs: i64) -> Result<()> {
+        let now = Utc::now();
+        let now_str = now.to_rfc3339();
+        let exp_str = (now + Duration::seconds(ttl_secs)).to_rfc3339();
+        sqlx::query(
+            r#"
+            INSERT INTO guard_auth_sessions (session_id, status, created_at, expires_at)
+            VALUES (?, 'pending', ?, ?)
+            "#,
+        )
+        .bind(session_id)
+        .bind(&now_str)
+        .bind(&exp_str)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn get_auth_session(&self, session_id: &str) -> Result<Option<GuardAuthSessionRow>> {
+        let row = sqlx::query_as::<_, GuardAuthSessionRow>(
+            "SELECT * FROM guard_auth_sessions WHERE session_id = ?",
+        )
+        .bind(session_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row)
+    }
+
+    pub async fn approve_auth_session(
+        &self,
+        session_id: &str,
+        vectra_user_id: i64,
+        display_name: &str,
+    ) -> Result<bool> {
+        let now_str = Utc::now().to_rfc3339();
+        let affected = sqlx::query(
+            r#"
+            UPDATE guard_auth_sessions
+            SET status = 'approved',
+                vectra_user_id = ?,
+                display_name = ?
+            WHERE session_id = ? AND status = 'pending' AND expires_at > ?
+            "#,
+        )
+        .bind(vectra_user_id)
+        .bind(display_name)
+        .bind(session_id)
+        .bind(&now_str)
+        .execute(&self.pool)
+        .await?
+        .rows_affected();
+        Ok(affected == 1)
+    }
+
+    pub async fn consume_approved_auth_session(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<(i64, String)>> {
+        let mut tx = self.pool.begin().await?;
+        let row = sqlx::query_as::<_, GuardAuthSessionRow>(
+            "SELECT * FROM guard_auth_sessions WHERE session_id = ? AND status = 'approved'",
+        )
+        .bind(session_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(sess) = row else {
+            return Ok(None);
+        };
+        let affected = sqlx::query(
+            "UPDATE guard_auth_sessions SET status = 'consumed' WHERE session_id = ? AND status = 'approved'",
+        )
+        .bind(session_id)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        if affected != 1 {
+            return Ok(None);
+        }
+        tx.commit().await?;
+        Ok(Some((
+            sess.vectra_user_id.unwrap_or(0),
+            sess.display_name.unwrap_or_default(),
+        )))
+    }
+
+    pub async fn create_user_token(
+        &self,
+        token_hash: &str,
+        vectra_user_id: i64,
+        display_name: &str,
+    ) -> Result<()> {
+        let now_str = Utc::now().to_rfc3339();
+        sqlx::query(
+            r#"
+            INSERT INTO guard_user_tokens (token_hash, vectra_user_id, display_name, created_at, last_used_at)
+            VALUES (?, ?, ?, ?, ?)
+            "#,
+        )
+        .bind(token_hash)
+        .bind(vectra_user_id)
+        .bind(display_name)
+        .bind(&now_str)
+        .bind(&now_str)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn resolve_user_token(&self, token_hash: &str) -> Result<Option<GuardUserTokenRow>> {
+        let row = sqlx::query_as::<_, GuardUserTokenRow>(
+            "SELECT * FROM guard_user_tokens WHERE token_hash = ?",
+        )
+        .bind(token_hash)
+        .fetch_optional(&self.pool)
+        .await?;
+        if row.is_some() {
+            let now_str = Utc::now().to_rfc3339();
+            let _ = sqlx::query(
+                "UPDATE guard_user_tokens SET last_used_at = ? WHERE token_hash = ?",
+            )
+            .bind(&now_str)
+            .bind(token_hash)
+            .execute(&self.pool)
+            .await;
+        }
+        Ok(row)
+    }
+
+    pub async fn revoke_user_token(&self, token_hash: &str) -> Result<()> {
+        sqlx::query("DELETE FROM guard_user_tokens WHERE token_hash = ?")
+            .bind(token_hash)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn bind_order_to_user(&self, order_id: &str, vectra_user_id: i64) -> Result<bool> {
+        let now_str = Utc::now().to_rfc3339();
+        let affected = sqlx::query(
+            r#"
+            UPDATE guard_orders
+            SET vectra_user_id = ?, updated_at = ?
+            WHERE order_id = ? AND vectra_user_id IS NULL
+            "#,
+        )
+        .bind(vectra_user_id)
+        .bind(&now_str)
+        .bind(order_id)
+        .execute(&self.pool)
+        .await?
+        .rows_affected();
+        Ok(affected == 1)
+    }
+
+    pub async fn list_fulfilled_guard_orders_for_user(
+        &self,
+        vectra_user_id: i64,
+    ) -> Result<Vec<GuardOrderRow>> {
+        let rows = sqlx::query_as::<_, GuardOrderRow>(
+            r#"
+            SELECT * FROM guard_orders
+            WHERE vectra_user_id = ? AND state = 'fulfilled'
+            ORDER BY COALESCE(fulfilled_at, updated_at) DESC
+            LIMIT 200
+            "#,
+        )
+        .bind(vectra_user_id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows)
+    }
+
+    pub async fn list_completed_internal_proxies_for_user(
+        &self,
+        vectra_user_id: i64,
+    ) -> Result<Vec<InternalProxyOrderRow>> {
+        let rows = sqlx::query_as::<_, InternalProxyOrderRow>(
+            r#"
+            SELECT * FROM internal_proxy_orders
+            WHERE vectra_user_id = ? AND status = 'completed' AND payload_enc IS NOT NULL
+            ORDER BY updated_at DESC
+            LIMIT 200
+            "#,
+        )
+        .bind(vectra_user_id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows)
     }
 
     #[allow(clippy::too_many_arguments)]

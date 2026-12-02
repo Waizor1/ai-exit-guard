@@ -104,6 +104,48 @@ struct ExecuteResp {
     total_price: Option<serde_json::Value>,
 }
 
+#[derive(Debug, Serialize)]
+struct ExtendPeriodReq {
+    #[serde(rename = "periodInMonths")]
+    period_in_months: u32,
+}
+
+#[derive(Debug, Deserialize)]
+struct ProxiesListResp {
+    #[serde(default)]
+    proxies: Vec<OrderProxyItem>,
+}
+
+fn json_id_to_string(v: &serde_json::Value) -> String {
+    match v {
+        serde_json::Value::String(s) => s.trim().to_string(),
+        serde_json::Value::Number(n) => n.to_string(),
+        other => other.to_string(),
+    }
+}
+
+fn extract_usd_price(val: &serde_json::Value) -> Option<f64> {
+    let parse_num = |v: &serde_json::Value| -> Option<f64> {
+        match v {
+            serde_json::Value::Number(n) => n.as_f64(),
+            serde_json::Value::String(s) => s.trim().trim_start_matches('$').parse::<f64>().ok(),
+            _ => None,
+        }
+        .filter(|x| x.is_finite() && *x > 0.0)
+    };
+    for key in ["finalPrice", "totalPrice", "price", "amount"] {
+        if let Some(v) = val.get(key) {
+            if let Some(p) = parse_num(v) {
+                return Some(p);
+            }
+            if let Some(nested) = v.get("finalPrice").or_else(|| v.get("amount")).and_then(parse_num) {
+                return Some(nested);
+            }
+        }
+    }
+    parse_num(val)
+}
+
 #[derive(Debug, Deserialize)]
 struct OrderProxyItem {
     id: serde_json::Value,
@@ -113,6 +155,8 @@ struct OrderProxyItem {
     #[serde(rename = "expiresAt")]
     expires_at: Option<String>,
     metadata: Option<ProxyItemMeta>,
+    #[serde(default, alias = "countryCode")]
+    country: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -366,6 +410,175 @@ impl ProxyCheapClient {
         })
     }
 
+    /// Switch a Proxy-Cheap static proxy protocol (`"SOCKS5"` or `"HTTP"`).
+    pub async fn change_protocol(&self, proxy_id: &str, new_type: &str) -> Result<()> {
+        let safe_id = proxy_id.trim();
+        if safe_id.is_empty()
+            || !safe_id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        {
+            bail!("invalid proxy_id for change-protocol");
+        }
+        let target = new_type.trim().to_ascii_uppercase();
+        if target != "SOCKS5" && target != "HTTP" {
+            bail!("unsupported protocol target: {target}");
+        }
+        let url = format!("{}/proxies/{safe_id}/change-protocol", self.cfg.base_url);
+        let resp = self
+            .auth_headers(self.http.post(&url))
+            .json(&serde_json::json!({ "newType": target }))
+            .send()
+            .await
+            .context("proxy-cheap change-protocol request failed")?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            bail!("proxy-cheap change-protocol returned HTTP {status}: {text}");
+        }
+        info!(
+            supplier = "proxy_cheap",
+            proxy_id = safe_id,
+            new_type = %target,
+            "switched Proxy-Cheap proxy protocol"
+        );
+        Ok(())
+    }
+
+    /// Calculate live USD cost to extend an existing proxy by `months` months
+    /// (`POST /proxies/{id}/period-extension-price`).
+    pub async fn get_extend_price_usd(&self, proxy_id: &str, months: u32) -> Result<f64> {
+        let safe_id = proxy_id.trim();
+        if safe_id.is_empty() || !safe_id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+            bail!("invalid proxy_id for extension price");
+        }
+        let url = format!(
+            "{}/proxies/{safe_id}/period-extension-price",
+            self.cfg.base_url
+        );
+        let req = ExtendPeriodReq {
+            period_in_months: months,
+        };
+        let resp = self
+            .auth_headers(self.http.post(&url))
+            .json(&req)
+            .send()
+            .await
+            .context("proxy-cheap period-extension-price request failed")?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            bail!("proxy-cheap period-extension-price returned HTTP {status}: {text}");
+        }
+        let body: serde_json::Value = resp
+            .json()
+            .await
+            .context("invalid proxy-cheap period-extension-price JSON")?;
+        extract_usd_price(&body)
+            .ok_or_else(|| anyhow!("proxy-cheap period-extension-price missing valid price: {body}"))
+    }
+
+    /// Extend an existing Proxy-Cheap static proxy's period in place (keeps exact same IP/port/creds).
+    pub async fn extend_proxy_period(
+        &self,
+        proxy_id: &str,
+        months: u32,
+    ) -> Result<(SupplierOrderCreated, Option<String>)> {
+        let safe_id = proxy_id.trim();
+        if safe_id.is_empty() || !safe_id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+            bail!("invalid proxy_id for extension");
+        }
+        let url = format!("{}/proxies/{safe_id}/extend-period", self.cfg.base_url);
+        let req = ExtendPeriodReq {
+            period_in_months: months,
+        };
+        let resp = self
+            .auth_headers(self.http.post(&url))
+            .json(&req)
+            .send()
+            .await
+            .context("proxy-cheap extend-period request failed")?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            bail!("proxy-cheap extend-period returned HTTP {status}: {text}");
+        }
+        let text = resp.text().await.unwrap_or_default();
+        let body: serde_json::Value =
+            serde_json::from_str(&text).unwrap_or_else(|_| serde_json::json!({}));
+        let ext_order_id = body
+            .get("orderId")
+            .or_else(|| body.get("id"))
+            .map(json_id_to_string)
+            .filter(|s| !s.is_empty() && s != "null")
+            .unwrap_or_else(|| format!("ext_{safe_id}_{}", uuid::Uuid::new_v4().simple()));
+        let total_price_usd = extract_usd_price(&body).unwrap_or(0.0);
+        let expires_at = body
+            .get("expiresAt")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+
+        info!(
+            supplier = "proxy_cheap",
+            proxy_id = safe_id,
+            months,
+            supplier_order_id = %ext_order_id,
+            total_price_usd,
+            "extended Proxy-Cheap dedicated ISP proxy in place"
+        );
+        Ok((
+            SupplierOrderCreated {
+                supplier: "proxy_cheap".to_string(),
+                supplier_order_id: ext_order_id,
+                total_price_usd,
+            },
+            expires_at,
+        ))
+    }
+
+    /// Fetch an individual Proxy-Cheap proxy by its numeric/string proxy ID (`GET /proxies/{id}` or `GET /proxies`).
+    pub async fn fetch_proxy_by_id(
+        &self,
+        proxy_id: &str,
+        fallback_country: &str,
+    ) -> Result<Option<ProxyCredentials>> {
+        let safe_id = proxy_id.trim();
+        if safe_id.is_empty() || !safe_id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+            bail!("invalid proxy_id");
+        }
+        let direct_url = format!("{}/proxies/{safe_id}", self.cfg.base_url);
+        if let Ok(resp) = self.auth_headers(self.http.get(&direct_url)).send().await {
+            if resp.status().is_success() {
+                if let Ok(item) = resp.json::<OrderProxyItem>().await {
+                    return item_to_credentials(item, safe_id, fallback_country).map(Some);
+                }
+            }
+        }
+        let list_url = format!("{}/proxies", self.cfg.base_url);
+        let resp = self
+            .auth_headers(self.http.get(&list_url))
+            .send()
+            .await
+            .context("proxy-cheap list proxies request failed")?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            bail!("proxy-cheap list proxies returned HTTP {status}: {text}");
+        }
+        let body: ProxiesListResp = resp
+            .json()
+            .await
+            .context("invalid proxy-cheap list proxies JSON")?;
+        let found = body
+            .proxies
+            .into_iter()
+            .find(|p| json_id_to_string(&p.id) == safe_id);
+        match found {
+            Some(item) => item_to_credentials(item, safe_id, fallback_country).map(Some),
+            None => Ok(None),
+        }
+    }
+
     /// Fetch proxies created for a Proxy-Cheap order.
     /// Returns `Ok(None)` while the proxy is still `PENDING`, `Ok(Some(creds))` when `ACTIVE`.
     pub async fn fetch_order_proxy(
@@ -405,56 +618,75 @@ impl ProxyCheapClient {
             );
             bail!("proxy-cheap proxy status is {}", item.status);
         }
-
-        let conn = item
-            .connection
-            .ok_or_else(|| anyhow!("proxy-cheap ACTIVE proxy missing connection block"))?;
-        let auth = item
-            .authentication
-            .ok_or_else(|| anyhow!("proxy-cheap ACTIVE proxy missing authentication block"))?;
-        let host = conn
-            .connect_ip
-            .or_else(|| conn.public_ip.clone())
-            .ok_or_else(|| anyhow!("proxy-cheap ACTIVE proxy missing connectIp/publicIp"))?;
-        let public_ip = conn.public_ip.unwrap_or_else(|| host.clone());
-        let username = auth.username.unwrap_or_default();
-        let password = auth.password.unwrap_or_default();
-        let socks5_port = conn.socks5_port;
-        let http_port = conn.http_port.or(conn.https_port);
-
-        let enc_u = utf8_percent_encode(&username, NON_ALPHANUMERIC).to_string();
-        let enc_p = utf8_percent_encode(&password, NON_ALPHANUMERIC).to_string();
-        let auth_prefix = if !username.is_empty() || !password.is_empty() {
-            format!("{enc_u}:{enc_p}@")
-        } else {
-            String::new()
-        };
-
-        // Canonical URL compatible with BOTH macOS and Windows AI Exit Guard (never `socks5h://`!).
-        let socks5_url = socks5_port.map(|p| format!("socks5://{auth_prefix}{host}:{p}"));
-        let http_url = http_port.map(|p| format!("http://{auth_prefix}{host}:{p}"));
-        let primary_line = socks5_url
-            .clone()
-            .or_else(|| http_url.clone())
-            .ok_or_else(|| anyhow!("proxy-cheap proxy returned neither socks5Port nor httpPort"))?;
-
-        Ok(Some(ProxyCredentials {
-            supplier: "proxy_cheap".to_string(),
-            supplier_order_id: supplier_order_id.to_string(),
-            country: country.to_ascii_uppercase(),
-            primary_line,
-            socks5_url,
-            http_url,
-            host,
-            socks5_port,
-            http_port,
-            username,
-            password,
-            public_ip,
-            isp_name: item.metadata.and_then(|m| m.isp_name),
-            expires_at: item.expires_at,
-        }))
+        item_to_credentials(item, supplier_order_id, country).map(Some)
     }
+}
+
+fn item_to_credentials(
+    item: OrderProxyItem,
+    supplier_order_id: &str,
+    fallback_country: &str,
+) -> Result<ProxyCredentials> {
+    let proxy_id = json_id_to_string(&item.id);
+    let conn = item
+        .connection
+        .ok_or_else(|| anyhow!("proxy-cheap ACTIVE proxy missing connection block"))?;
+    let auth = item
+        .authentication
+        .ok_or_else(|| anyhow!("proxy-cheap ACTIVE proxy missing authentication block"))?;
+    let host = conn
+        .connect_ip
+        .or_else(|| conn.public_ip.clone())
+        .ok_or_else(|| anyhow!("proxy-cheap ACTIVE proxy missing connectIp/publicIp"))?;
+    let public_ip = conn.public_ip.unwrap_or_else(|| host.clone());
+    let username = auth.username.unwrap_or_default();
+    let password = auth.password.unwrap_or_default();
+    let socks5_port = conn.socks5_port;
+    let http_port = conn.http_port.or(conn.https_port);
+
+    let enc_u = utf8_percent_encode(&username, NON_ALPHANUMERIC).to_string();
+    let enc_p = utf8_percent_encode(&password, NON_ALPHANUMERIC).to_string();
+    let auth_prefix = if !username.is_empty() || !password.is_empty() {
+        format!("{enc_u}:{enc_p}@")
+    } else {
+        String::new()
+    };
+
+    // Canonical URL compatible with BOTH macOS and Windows AI Exit Guard (never `socks5h://`!).
+    let socks5_url = socks5_port.map(|p| format!("socks5://{auth_prefix}{host}:{p}"));
+    let http_url = http_port.map(|p| format!("http://{auth_prefix}{host}:{p}"));
+    let primary_line = socks5_url
+        .clone()
+        .or_else(|| http_url.clone())
+        .ok_or_else(|| anyhow!("proxy-cheap proxy returned neither socks5Port nor httpPort"))?;
+    let cc = item
+        .country
+        .as_deref()
+        .filter(|s| s.trim().len() == 2)
+        .unwrap_or(fallback_country)
+        .to_ascii_uppercase();
+
+    Ok(ProxyCredentials {
+        supplier: "proxy_cheap".to_string(),
+        supplier_order_id: supplier_order_id.to_string(),
+        supplier_proxy_id: if proxy_id.is_empty() || proxy_id == "null" {
+            None
+        } else {
+            Some(proxy_id)
+        },
+        country: cc,
+        primary_line,
+        socks5_url,
+        http_url,
+        host,
+        socks5_port,
+        http_port,
+        username,
+        password,
+        public_ip,
+        isp_name: item.metadata.and_then(|m| m.isp_name),
+        expires_at: item.expires_at,
+    })
 }
 
 #[cfg(test)]

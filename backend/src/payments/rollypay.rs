@@ -29,10 +29,30 @@ impl RollyPayClient {
         raw_body: &[u8],
         sig_hex: &str,
     ) -> bool {
+        let ts_trimmed = timestamp.trim();
+        if ts_trimmed.is_empty() {
+            return false;
+        }
+        let ts_secs = if let Ok(n) = ts_trimmed.parse::<i64>() {
+            if n > 1_000_000_000_000 {
+                n / 1000
+            } else {
+                n
+            }
+        } else if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(ts_trimmed) {
+            dt.timestamp()
+        } else {
+            return false;
+        };
+        let now_secs = chrono::Utc::now().timestamp();
+        if (now_secs - ts_secs).abs() > 600 {
+            return false;
+        }
+
         let Ok(mut mac) = HmacSha256::new_from_slice(self.cfg.signing_secret.as_bytes()) else {
             return false;
         };
-        mac.update(timestamp.trim().as_bytes());
+        mac.update(ts_trimmed.as_bytes());
         mac.update(b".");
         mac.update(raw_body);
         let expected = hex::encode(mac.finalize().into_bytes());
@@ -158,15 +178,29 @@ mod tests {
             gateway_cost_pct: 1.0,
         };
         let client = RollyPayClient::new(reqwest::Client::new(), cfg);
-        let ts = "1760000000";
+        let now = chrono::Utc::now().timestamp();
+        let ts = now.to_string();
         let body = br#"{"payment_id":"rp_1","order_id":"ord_1","status":"paid"}"#;
-        let mut mac = HmacSha256::new_from_slice(b"whsec_test_123456").unwrap();
-        mac.update(ts.as_bytes());
-        mac.update(b".");
-        mac.update(body);
-        let sig = hex::encode(mac.finalize().into_bytes());
+        let sign = |t: &str, b: &[u8]| {
+            let mut mac = HmacSha256::new_from_slice(b"whsec_test_123456").unwrap();
+            mac.update(t.as_bytes());
+            mac.update(b".");
+            mac.update(b);
+            hex::encode(mac.finalize().into_bytes())
+        };
+        let sig = sign(&ts, body);
 
-        assert!(client.verify_webhook_signature(ts, body, &sig));
-        assert!(!client.verify_webhook_signature(ts, br#"{}"#, &sig));
+        assert!(client.verify_webhook_signature(&ts, body, &sig));
+        assert!(!client.verify_webhook_signature(&ts, br#"{}"#, &sig));
+
+        // Reject empty or stale (>600s) timestamps even with a matching HMAC.
+        let empty_sig = sign("", body);
+        assert!(!client.verify_webhook_signature("", body, &empty_sig));
+        let stale_ts = (now - 601).to_string();
+        let stale_sig = sign(&stale_ts, body);
+        assert!(!client.verify_webhook_signature(&stale_ts, body, &stale_sig));
+        let future_ts = (now + 601).to_string();
+        let future_sig = sign(&future_ts, body);
+        assert!(!client.verify_webhook_signature(&future_ts, body, &future_sig));
     }
 }

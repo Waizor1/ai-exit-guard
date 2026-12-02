@@ -1,4 +1,5 @@
 pub mod admin;
+pub mod auth;
 pub mod checkout;
 pub mod diagnostics;
 pub mod internal;
@@ -22,11 +23,26 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/guard/orders", post(public::create_order))
         .route("/v1/guard/orders/{order_id}", get(public::get_order))
         .route(
+            "/v1/guard/orders/{order_id}/protocol",
+            post(public::switch_order_protocol),
+        )
+        // Vectra ID device-link auth & cross-device purchase recovery
+        .route("/v1/guard/auth/start", post(auth::start_auth))
+        .route("/v1/guard/auth/poll/{session_id}", get(auth::poll_auth))
+        .route("/v1/guard/auth/logout", post(auth::logout))
+        .route("/v1/guard/me", get(auth::get_me))
+        .route("/v1/guard/me/purchases", get(auth::list_my_purchases))
+        .route("/v1/guard/me/claim", post(auth::claim_orders))
+        .route(
             "/v1/guard/diagnostics",
             post(diagnostics::submit_diagnostic),
         )
-        // Hosted checkout page
+        // Hosted checkout page & JSON info API
         .route("/v1/guard/checkout/{order_id}", get(checkout::checkout_page))
+        .route(
+            "/v1/guard/checkout/{order_id}/info",
+            get(checkout::checkout_info),
+        )
         .route(
             "/v1/guard/checkout/{order_id}/pay",
             post(checkout::start_payment),
@@ -67,8 +83,25 @@ pub fn build_router(state: AppState) -> Router {
         .route("/internal/v1/proxy/quote", post(internal::proxy_quote))
         .route("/internal/v1/proxy/orders", post(internal::proxy_create_order))
         .route(
+            "/internal/v1/proxy/extend/quote",
+            post(internal::proxy_extend_quote),
+        )
+        .route("/internal/v1/proxy/extend", post(internal::proxy_extend_order))
+        .route(
+            "/internal/v1/proxy/protocol",
+            post(internal::proxy_switch_protocol),
+        )
+        .route(
             "/internal/v1/proxy/orders/{id_or_ref}",
             get(internal::proxy_get_order),
+        )
+        .route(
+            "/internal/v1/auth/approve",
+            post(internal::approve_guard_auth),
+        )
+        .route(
+            "/internal/v1/orders/{order_id}/bind-user",
+            post(internal::bind_order_user),
         )
         .layer(RequestBodyLimitLayer::new(256 * 1024))
         .layer(TimeoutLayer::with_status_code(

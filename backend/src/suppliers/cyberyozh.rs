@@ -1,15 +1,24 @@
 use crate::config::CyberYozhConfig;
 use crate::suppliers::{ProxyCredentials, SupplierCountryStock, SupplierOrderCreated};
 use anyhow::{anyhow, bail, Context, Result};
+use chrono::{DateTime, Utc};
 use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
 use serde::Deserialize;
 use std::collections::HashMap;
-use tracing::info;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::RwLock;
+use tokio::time::sleep;
+use tracing::{info, warn};
+
+const SHOP_CACHE_TTL_SECS: i64 = 600;
+type ShopCache = Arc<RwLock<Option<(DateTime<Utc>, Vec<ShopProduct>)>>>;
 
 #[derive(Clone)]
 pub struct CyberYozhClient {
     http: reqwest::Client,
     cfg: CyberYozhConfig,
+    shop_cache: ShopCache,
 }
 
 #[derive(Debug, Deserialize)]
@@ -64,7 +73,11 @@ struct GeoIpBlock {
 
 impl CyberYozhClient {
     pub fn new(http: reqwest::Client, cfg: CyberYozhConfig) -> Self {
-        Self { http, cfg }
+        Self {
+            http,
+            cfg,
+            shop_cache: Arc::new(RwLock::new(None)),
+        }
     }
 
     fn auth(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
@@ -95,21 +108,47 @@ impl CyberYozhClient {
         Ok(bal)
     }
 
-    /// Paginate `/api/v1/proxies/shop/` and filter `residential_static` in-stock SKUs.
+    /// Paginate `/api/v1/proxies/shop/?proxy_category=residential_static&page_size=100`
+    /// and update the in-memory SKU cache.
     pub async fn fetch_residential_static_products(&self) -> Result<Vec<ShopProduct>> {
         let mut out = Vec::new();
         let mut page = 1usize;
-        while page <= 40 {
-            let url = format!("{}/api/v1/proxies/shop/?page={page}", self.cfg.base_url);
-            let resp = self
-                .auth(self.http.get(&url))
-                .send()
-                .await
-                .context("cyberyozh shop request failed")?;
-            if !resp.status().is_success() {
-                bail!("cyberyozh shop returned HTTP {}", resp.status());
-            }
-            let body: ShopPage = resp.json().await.context("invalid cyberyozh shop JSON")?;
+        while page <= 20 {
+            let url = format!(
+                "{}/api/v1/proxies/shop/?page={page}&page_size=100&proxy_category=residential_static",
+                self.cfg.base_url
+            );
+            let mut attempt = 0u32;
+            let body: ShopPage = loop {
+                attempt += 1;
+                let resp = self
+                    .auth(self.http.get(&url))
+                    .send()
+                    .await
+                    .context("cyberyozh shop request failed")?;
+                let status = resp.status();
+                if status == reqwest::StatusCode::TOO_MANY_REQUESTS && attempt <= 3 {
+                    let retry_secs = resp
+                        .headers()
+                        .get("retry-after")
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|s| s.trim().parse::<u64>().ok())
+                        .unwrap_or(1)
+                        .clamp(1, 5);
+                    warn!(page, attempt, retry_secs, "cyberyozh shop rate-limited (429); backing off");
+                    sleep(Duration::from_secs(retry_secs)).await;
+                    continue;
+                }
+                if !status.is_success() {
+                    if !out.is_empty() {
+                        warn!(page, status = %status, collected = out.len(), "cyberyozh shop partial page error; keeping collected SKUs");
+                        *self.shop_cache.write().await = Some((Utc::now(), out.clone()));
+                        return Ok(out);
+                    }
+                    bail!("cyberyozh shop returned HTTP {status}");
+                }
+                break resp.json().await.context("invalid cyberyozh shop JSON")?;
+            };
             for group in body.results {
                 for p in group.proxy_products {
                     if p.proxy_category.as_deref() == Some("residential_static")
@@ -124,7 +163,21 @@ impl CyberYozhClient {
             }
             page += 1;
         }
+        *self.shop_cache.write().await = Some((Utc::now(), out.clone()));
         Ok(out)
+    }
+
+    /// Return cached `residential_static` SKUs if warm (<= 10m), else refresh from API.
+    pub async fn get_residential_static_products(&self) -> Result<Vec<ShopProduct>> {
+        {
+            let guard = self.shop_cache.read().await;
+            if let Some((ts, cached)) = guard.as_ref() {
+                if !cached.is_empty() && (Utc::now() - *ts).num_seconds() < SHOP_CACHE_TTL_SECS {
+                    return Ok(cached.clone());
+                }
+            }
+        }
+        self.fetch_residential_static_products().await
     }
 
     pub async fn fetch_options(&self) -> Result<Vec<SupplierCountryStock>> {
@@ -167,7 +220,7 @@ impl CyberYozhClient {
     pub async fn find_cheapest_sku(&self, country: &str, months: u32) -> Result<ShopProduct> {
         let target_days = months * 30;
         let target_cc = country.trim().to_ascii_uppercase();
-        let products = self.fetch_residential_static_products().await?;
+        let products = self.get_residential_static_products().await?;
         let mut matches: Vec<(f64, ShopProduct)> = products
             .into_iter()
             .filter(|p| {
@@ -287,7 +340,8 @@ impl CyberYozhClient {
 
         Ok(Some(ProxyCredentials {
             supplier: "cyberyozh".to_string(),
-            supplier_order_id: p.id,
+            supplier_order_id: p.id.clone(),
+            supplier_proxy_id: Some(p.id),
             country,
             primary_line: socks5_url.clone(),
             socks5_url: Some(socks5_url),

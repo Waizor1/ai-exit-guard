@@ -7,6 +7,8 @@ use crate::payments::antilopay::AntilopayClient;
 use crate::payments::platega::PlategaClient;
 use crate::payments::rollypay::RollyPayClient;
 use anyhow::{bail, Result};
+use serde::Serialize;
+use tracing::warn;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NormalizedPaymentStatus {
@@ -28,7 +30,7 @@ pub struct PaymentStatusResult {
     pub amount_rub: Option<f64>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct PaymentMethodInfo {
     pub id: &'static str,
     pub title: &'static str,
@@ -61,39 +63,125 @@ impl PaymentGateways {
         })
     }
 
+    pub fn provider_chain_for_method(&self, method_or_provider: &str, amount_rub: i64) -> Vec<&'static str> {
+        let mut chain = Vec::new();
+        let can_ap = self
+            .antilopay
+            .as_ref()
+            .is_some_and(|c| amount_rub >= c.min_charge_rub());
+        let can_pl = self
+            .platega
+            .as_ref()
+            .is_some_and(|c| amount_rub >= c.min_charge_rub());
+        let can_rp = self
+            .rollypay
+            .as_ref()
+            .is_some_and(|c| amount_rub >= c.min_charge_rub());
+
+        match method_or_provider {
+            "sbp" => {
+                if can_ap {
+                    chain.push("antilopay");
+                }
+                if can_pl {
+                    chain.push("platega");
+                }
+                if can_rp {
+                    chain.push("rollypay");
+                }
+            }
+            "card" => {
+                if can_pl {
+                    chain.push("platega");
+                }
+                if can_ap {
+                    chain.push("antilopay");
+                }
+                if can_rp {
+                    chain.push("rollypay");
+                }
+            }
+            "crypto" if can_rp => {
+                chain.push("rollypay");
+            }
+            "antilopay" if can_ap => chain.push("antilopay"),
+            "platega" if can_pl => chain.push("platega"),
+            "rollypay" if can_rp => chain.push("rollypay"),
+            _ => {}
+        }
+        chain
+    }
+
     pub fn enabled_methods_for_amount(&self, amount_rub: i64) -> Vec<PaymentMethodInfo> {
         let mut out = Vec::new();
-        if let Some(a) = &self.antilopay {
-            if amount_rub >= a.min_charge_rub() {
-                out.push(PaymentMethodInfo {
-                    id: "antilopay",
-                    title: "СБП (QR / банк РФ)",
-                    subtitle: "Быстрая оплата по QR · без скрытых наценок",
-                    badge: "Рекомендуем",
-                });
-            }
+        if !self.provider_chain_for_method("sbp", amount_rub).is_empty() {
+            out.push(PaymentMethodInfo {
+                id: "sbp",
+                title: "СБП · по QR-коду",
+                subtitle: "Мгновенная оплата в приложении банка РФ",
+                badge: "Рекомендуем",
+            });
         }
-        if let Some(p) = &self.platega {
-            if amount_rub >= p.min_charge_rub() {
-                out.push(PaymentMethodInfo {
-                    id: "platega",
-                    title: "Карта РФ / СБП · Platega",
-                    subtitle: "Мир, Visa, Mastercard российских банков",
-                    badge: "",
-                });
-            }
+        if !self.provider_chain_for_method("card", amount_rub).is_empty() {
+            out.push(PaymentMethodInfo {
+                id: "card",
+                title: "Банковская карта РФ",
+                subtitle: "Мир, Visa и Mastercard российских банков",
+                badge: "",
+            });
         }
-        if let Some(r) = &self.rollypay {
-            if amount_rub >= r.min_charge_rub() {
-                out.push(PaymentMethodInfo {
-                    id: "rollypay",
-                    title: "СБП / Крипта · RollyPay",
-                    subtitle: "Альтернативный шлюз и USDT",
-                    badge: "",
-                });
-            }
+        if !self.provider_chain_for_method("crypto", amount_rub).is_empty() {
+            out.push(PaymentMethodInfo {
+                id: "crypto",
+                title: "USDT / Криптовалюта",
+                subtitle: "Быстрое зачисление криптовалютой",
+                badge: "",
+            });
         }
         out
+    }
+
+    /// Create a payment session with automatic multi-gateway failover for semantic methods (`sbp`/`card`/`crypto`).
+    pub async fn create_payment_with_failover(
+        &self,
+        method_or_provider: &str,
+        order_id: &str,
+        amount_rub: i64,
+        return_url: &str,
+        fail_url: &str,
+        customer_email: Option<&str>,
+    ) -> Result<PaymentCreateResult> {
+        let chain = self.provider_chain_for_method(method_or_provider, amount_rub);
+        if chain.is_empty() {
+            bail!("no payment gateway available for {method_or_provider} ({amount_rub} RUB)");
+        }
+        let mut last_err = None;
+        for provider in chain {
+            match self
+                .create_payment(
+                    provider,
+                    order_id,
+                    amount_rub,
+                    return_url,
+                    fail_url,
+                    customer_email,
+                )
+                .await
+            {
+                Ok(res) => return Ok(res),
+                Err(e) => {
+                    warn!(
+                        order_id,
+                        method = method_or_provider,
+                        provider,
+                        error = %e,
+                        "payment gateway failed; attempting next failover provider"
+                    );
+                    last_err = Some(e);
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| anyhow::anyhow!("all payment gateways failed")))
     }
 
     pub async fn create_payment(

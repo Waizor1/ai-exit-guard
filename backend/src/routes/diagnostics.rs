@@ -9,6 +9,7 @@ use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use std::net::IpAddr;
 use tracing::warn;
 
 const MAX_DIAG_PAYLOAD_BYTES: usize = 200 * 1024;
@@ -42,17 +43,27 @@ fn generate_report_id() -> String {
     format!("DBG-{}", hex::encode_upper(bytes))
 }
 
+/// Extract client IP from trusted reverse-proxy headers (`X-Real-IP` first, else rightmost
+/// non-empty `X-Forwarded-For` entry) and hash it for rate limiting. Never trusts spoofable
+/// `CF-Connecting-IP` or leftmost `X-Forwarded-For`.
 fn client_ip_hash(headers: &HeaderMap) -> Option<String> {
-    let raw = headers
-        .get("cf-connecting-ip")
-        .or_else(|| headers.get("x-real-ip"))
-        .or_else(|| headers.get("x-forwarded-for"))
+    let ip = headers
+        .get("x-real-ip")
         .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.split(',').next())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())?;
+        .and_then(|s| s.trim().parse::<IpAddr>().ok())
+        .or_else(|| {
+            let xff = headers.get("x-forwarded-for")?.to_str().ok()?;
+            for part in xff.rsplit(',') {
+                let trimmed = part.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                return trimmed.parse::<IpAddr>().ok();
+            }
+            None
+        })?;
     let mut hasher = Sha256::new();
-    hasher.update(raw.as_bytes());
+    hasher.update(ip.to_string().as_bytes());
     let digest = hex::encode(hasher.finalize());
     Some(digest[..16].to_string())
 }

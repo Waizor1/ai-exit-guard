@@ -38,9 +38,13 @@ pub struct StorePurchased {
     pub account_pass: Option<String>,
     #[serde(rename = "bindService", skip_serializing_if = "Option::is_none")]
     pub bind_service: Option<String>,
+    #[serde(rename = "orderId", default, skip_serializing_if = "Option::is_none")]
+    pub order_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub renewable: Option<bool>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct NormalizedOrderOptions {
     #[serde(default)]
     pub country_iso2: Option<String>,
@@ -52,6 +56,14 @@ pub struct NormalizedOrderOptions {
     pub with_proxy: bool,
     #[serde(default)]
     pub preferred_supplier: Option<String>,
+    #[serde(default)]
+    pub renew_order_id: Option<String>,
+    #[serde(default)]
+    pub renew_proxy_id: Option<String>,
+    #[serde(default)]
+    pub protocol: Option<String>,
+    #[serde(rename = "bindService", alias = "bind_service", default, skip_serializing_if = "Option::is_none")]
+    pub bind_service: Option<String>,
 }
 
 #[derive(Clone)]
@@ -212,7 +224,19 @@ impl AppState {
                 if self.db.mark_order_paid(&order.order_id).await? {
                     info!(order_id = %order.order_id, provider, "payment confirmed via status poll");
                 }
-                self.fulfill_order(&order.order_id).await?;
+                let updated = self
+                    .db
+                    .get_guard_order(&order.order_id)
+                    .await?
+                    .ok_or_else(|| anyhow!("order vanished"))?;
+                let st = self.clone();
+                let oid = order.order_id.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = st.fulfill_order(&oid).await {
+                        warn!(order_id = %oid, error = %e, "background fulfillment after payment poll failed");
+                    }
+                });
+                return Ok(updated);
             }
             NormalizedPaymentStatus::Canceled => {
                 // Only expire if the order itself is past TTL — user may retry with another rail.
@@ -243,7 +267,7 @@ impl AppState {
 
         let res = self.execute_fulfillment(&order).await;
         match res {
-            Ok((supplier_name, supplier_order_id, purchased)) => {
+            Ok((supplier_name, supplier_order_id, supplier_proxy_id, purchased)) => {
                 let payload_json = serde_json::to_string(&purchased)?;
                 let enc = self.cipher.encrypt_str(&payload_json)?;
                 self.db
@@ -251,6 +275,7 @@ impl AppState {
                         order_id,
                         &supplier_name,
                         supplier_order_id.as_deref(),
+                        supplier_proxy_id.as_deref(),
                         &enc,
                     )
                     .await?;
@@ -278,7 +303,7 @@ impl AppState {
     async fn execute_fulfillment(
         &self,
         order: &GuardOrderRow,
-    ) -> Result<(String, Option<String>, StorePurchased)> {
+    ) -> Result<(String, Option<String>, Option<String>, StorePurchased)> {
         let opts: NormalizedOrderOptions =
             serde_json::from_str(&order.options_json).context("invalid options_json")?;
         let item_id = generate_token_id("item");
@@ -291,8 +316,8 @@ impl AppState {
                 // Resume existing supplier order if we crashed after placing it!
                 let (supplier_name, supplier_oid, maybe_creds) =
                     if let (Some(sup), Some(oid)) = (
-                        order.supplier_name.as_deref(),
-                        order.supplier_order_id.as_deref(),
+                        order.supplier_name.as_deref().filter(|s| !s.is_empty()),
+                        order.supplier_order_id.as_deref().filter(|s| !s.is_empty()),
                     ) {
                         let c = self
                             .suppliers
@@ -302,7 +327,12 @@ impl AppState {
                     } else {
                         let (created, creds) = self
                             .suppliers
-                            .purchase_and_wait(cc, months, opts.preferred_supplier.as_deref())
+                            .purchase_and_wait(
+                                cc,
+                                months,
+                                opts.preferred_supplier.as_deref(),
+                                opts.protocol.as_deref().unwrap_or("socks5"),
+                            )
                             .await?;
                         self.db
                             .record_supplier_order(
@@ -328,6 +358,8 @@ impl AppState {
                             .format("%d.%m.%Y")
                             .to_string()
                     });
+                let renewable = matches!(supplier_name.as_str(), "proxy_cheap" | "dry_run")
+                    && creds.supplier_proxy_id.is_some();
 
                 let purchased = StorePurchased {
                     id: item_id,
@@ -343,9 +375,122 @@ impl AppState {
                     amount_usd: None,
                     account_email: None,
                     account_pass: None,
-                    bind_service: None,
+                    bind_service: opts.bind_service.clone(),
+                    order_id: Some(order.order_id.clone()),
+                    renewable: Some(renewable),
                 };
-                Ok((supplier_name, Some(supplier_oid), purchased))
+                Ok((
+                    supplier_name,
+                    Some(supplier_oid),
+                    creds.supplier_proxy_id,
+                    purchased,
+                ))
+            }
+            "proxy_renew" => {
+                let proxy_id = opts
+                    .renew_proxy_id
+                    .as_deref()
+                    .ok_or_else(|| anyhow!("proxy_renew missing renew_proxy_id"))?;
+                let months = opts.months.unwrap_or(1);
+                let fallback_cc = opts.country_iso2.as_deref().unwrap_or("NL");
+
+                let orig_item = match opts.renew_order_id.as_deref() {
+                    Some(orig_oid) => self
+                        .db
+                        .get_guard_order(orig_oid)
+                        .await?
+                        .and_then(|o| self.decrypt_delivered_item(&o).ok().flatten()),
+                    None => None,
+                };
+
+                // Double-extend protection: if a supplier_order_id is already recorded on this
+                // renewal order (e.g. crash after extend_and_fetch), NEVER extend a second time!
+                let (supplier_name, supplier_oid, maybe_creds) = if let Some(existing_oid) =
+                    order.supplier_order_id.as_deref().filter(|s| !s.is_empty())
+                {
+                    let sup = order
+                        .supplier_name
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("proxy_cheap");
+                    let existing = self
+                        .suppliers
+                        .fetch_existing_order_proxy(sup, existing_oid, fallback_cc)
+                        .await
+                        .ok()
+                        .flatten();
+                    if let Some(creds) = existing {
+                        (sup.to_string(), existing_oid.to_string(), Some(creds))
+                    } else {
+                        return Err(anyhow!(
+                            "proxy_renew supplier_order_id {existing_oid} already recorded; refusing duplicate extension"
+                        ));
+                    }
+                } else {
+                    let (created, maybe_creds) = self
+                        .suppliers
+                        .extend_and_fetch(proxy_id, months, fallback_cc)
+                        .await?;
+                    self.db
+                        .record_supplier_order(
+                            &order.order_id,
+                            &created.supplier,
+                            &created.supplier_order_id,
+                        )
+                        .await?;
+                    (created.supplier, created.supplier_order_id, maybe_creds)
+                };
+
+                let country_ru = maybe_creds
+                    .as_ref()
+                    .map(|c| countries::display_ru(&c.country))
+                    .or_else(|| orig_item.as_ref().and_then(|i| i.country.clone()))
+                    .unwrap_or_else(|| countries::display_ru(fallback_cc));
+                let expires_short = maybe_creds
+                    .as_ref()
+                    .and_then(|c| c.expires_at.as_deref())
+                    .map(format_expiry_short)
+                    .unwrap_or_else(|| {
+                        (Utc::now() + chrono::Duration::days(i64::from(months) * 30))
+                            .format("%d.%m.%Y")
+                            .to_string()
+                    });
+                let proxy_line = maybe_creds
+                    .as_ref()
+                    .map(|c| c.primary_line.clone())
+                    .or_else(|| orig_item.as_ref().and_then(|i| i.proxy_line.clone()));
+                let bind_service = opts
+                    .bind_service
+                    .clone()
+                    .or_else(|| orig_item.as_ref().and_then(|i| i.bind_service.clone()));
+
+                let purchased = StorePurchased {
+                    id: orig_item
+                        .as_ref()
+                        .map(|i| i.id.clone())
+                        .unwrap_or(item_id),
+                    kind: "proxy".to_string(),
+                    title: format!("Прокси · {country_ru}"),
+                    country: Some(country_ru),
+                    expires_at: Some(expires_short),
+                    proxy_line,
+                    card_number: None,
+                    card_exp: None,
+                    card_cvc: None,
+                    billing_address: None,
+                    amount_usd: None,
+                    account_email: None,
+                    account_pass: None,
+                    bind_service,
+                    order_id: Some(order.order_id.clone()),
+                    renewable: Some(true),
+                };
+                Ok((
+                    supplier_name,
+                    Some(supplier_oid),
+                    Some(proxy_id.to_string()),
+                    purchased,
+                ))
             }
             "vectra_card" => {
                 let amount_usd = opts.amount_usd.unwrap_or(20);
@@ -376,8 +521,15 @@ impl AppState {
                     account_email: None,
                     account_pass: None,
                     bind_service: None,
+                    order_id: Some(order.order_id.clone()),
+                    renewable: None,
                 };
-                Ok(("inventory".to_string(), order.inventory_item_id.clone(), purchased))
+                Ok((
+                    "inventory".to_string(),
+                    order.inventory_item_id.clone(),
+                    None,
+                    purchased,
+                ))
             }
             "claude_account" => {
                 let acct = self
@@ -391,34 +543,61 @@ impl AppState {
                 let mut country_label = None;
                 let mut supplier_name = "inventory".to_string();
                 let mut supplier_oid = order.inventory_item_id.clone();
+                let mut supplier_pid = None;
+                let mut expires_at = None;
+                let mut renewable = None;
 
                 if opts.with_proxy {
                     let cc = opts
                         .country_iso2
                         .as_deref()
                         .unwrap_or(&self.cfg.claude_default_country);
-                    let (created, maybe_creds) = self
-                        .suppliers
-                        .purchase_and_wait(cc, 1, opts.preferred_supplier.as_deref())
-                        .await?;
-                    self.db
-                        .record_supplier_order(
-                            &order.order_id,
-                            &created.supplier,
-                            &created.supplier_order_id,
-                        )
-                        .await?;
+                    // Double-buy protection: resume existing supplier order if already placed.
+                    let (sup_raw, sup_oid, maybe_creds) = if let Some(existing_oid) =
+                        order.supplier_order_id.as_deref().filter(|s| !s.is_empty())
+                    {
+                        let clean_sup = order
+                            .supplier_name
+                            .as_deref()
+                            .map(|s| s.strip_prefix("hybrid:").unwrap_or(s))
+                            .filter(|s| !s.is_empty())
+                            .ok_or_else(|| {
+                                anyhow!(
+                                    "bundled proxy supplier_order_id {existing_oid} recorded without supplier_name"
+                                )
+                            })?;
+                        let c = self
+                            .suppliers
+                            .fetch_existing_order_proxy(clean_sup, existing_oid, cc)
+                            .await?;
+                        (clean_sup.to_string(), existing_oid.to_string(), c)
+                    } else {
+                        let (created, c) = self
+                            .suppliers
+                            .purchase_and_wait(cc, 1, opts.preferred_supplier.as_deref(), "socks5")
+                            .await?;
+                        self.db
+                            .record_supplier_order(
+                                &order.order_id,
+                                &created.supplier,
+                                &created.supplier_order_id,
+                            )
+                            .await?;
+                        (created.supplier, created.supplier_order_id, c)
+                    };
                     let creds = maybe_creds.ok_or_else(|| {
-                        anyhow!(
-                            "bundled proxy order {} still PENDING",
-                            created.supplier_order_id
-                        )
+                        anyhow!("bundled proxy order {sup_oid} still PENDING")
                     })?;
+                    let is_pc = matches!(sup_raw.as_str(), "proxy_cheap" | "dry_run")
+                        && creds.supplier_proxy_id.is_some();
                     proxy_line = Some(creds.primary_line);
                     bind_service = Some("Claude".to_string());
                     country_label = Some(countries::display_ru(&creds.country));
-                    supplier_name = format!("hybrid:{}", created.supplier);
-                    supplier_oid = Some(created.supplier_order_id);
+                    expires_at = creds.expires_at.as_deref().map(format_expiry_short);
+                    supplier_name = format!("hybrid:{sup_raw}");
+                    supplier_oid = Some(sup_oid);
+                    supplier_pid = creds.supplier_proxy_id;
+                    renewable = Some(is_pc);
                 }
 
                 let title = if opts.with_proxy {
@@ -432,7 +611,7 @@ impl AppState {
                     kind: "claude_account".to_string(),
                     title,
                     country: country_label,
-                    expires_at: None,
+                    expires_at,
                     proxy_line,
                     card_number: None,
                     card_exp: None,
@@ -442,8 +621,10 @@ impl AppState {
                     account_email: Some(acct.account_email),
                     account_pass: Some(acct.account_pass),
                     bind_service,
+                    order_id: Some(order.order_id.clone()),
+                    renewable,
                 };
-                Ok((supplier_name, supplier_oid, purchased))
+                Ok((supplier_name, supplier_oid, supplier_pid, purchased))
             }
             other => Err(anyhow!("unknown product_id: {other}")),
         }

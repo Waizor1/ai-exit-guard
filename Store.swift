@@ -28,6 +28,83 @@ struct StorePurchased: Codable, Identifiable {
     let accountEmail: String?
     let accountPass: String?
     let bindService: String?
+    let orderId: String?
+    let renewable: Bool?
+
+    var effectiveOrderId: String? {
+        if let oid = orderId, !oid.isEmpty { return oid }
+        if id.hasPrefix("ord_") { return id }
+        return nil
+    }
+
+    var activeProtocol: String {
+        guard let line = proxyLine?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() else {
+            return "socks5"
+        }
+        return line.hasPrefix("http://") || line.hasPrefix("https://") ? "http" : "socks5"
+    }
+}
+
+struct StoreVectraAuth: Codable {
+    let token: String
+    let vectraUserId: Int64
+    let displayName: String
+}
+
+private struct ParsedProxyParts {
+    let proto: String
+    let username: String
+    let password: String
+    let hostPort: String
+}
+
+private func parseProxyLineParts(_ raw: String?) -> ParsedProxyParts? {
+    guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return nil }
+    guard let schemeEnd = raw.range(of: "://") else { return nil }
+    let proto = String(raw[..<schemeEnd.lowerBound]).uppercased()
+    let rest = String(raw[schemeEnd.upperBound...])
+    guard let atIdx = rest.lastIndex(of: "@") else { return nil }
+    let creds = String(rest[..<atIdx])
+    let hostPort = String(rest[rest.index(after: atIdx)...])
+    guard let colonIdx = creds.firstIndex(of: ":") else { return nil }
+    let user = String(creds[..<colonIdx])
+    let pass = String(creds[creds.index(after: colonIdx)...])
+    if user.isEmpty || hostPort.isEmpty { return nil }
+    return ParsedProxyParts(proto: proto, username: user, password: pass, hostPort: hostPort)
+}
+
+private func parseExpiryDate(_ raw: String?) -> Date? {
+    guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return nil }
+    let iso = ISO8601DateFormatter()
+    iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+    if let d = iso.date(from: raw) { return d }
+    let isoBasic = ISO8601DateFormatter()
+    if let d = isoBasic.date(from: raw) { return d }
+    let df = DateFormatter()
+    df.locale = Locale(identifier: "en_US_POSIX")
+    for fmt in ["dd.MM.yyyy", "yyyy-MM-dd"] {
+        df.dateFormat = fmt
+        if let d = df.date(from: raw) { return d }
+    }
+    return nil
+}
+
+private func expiryNoticeText(_ raw: String?) -> (text: String, isError: Bool)? {
+    guard let d = parseExpiryDate(raw) else { return nil }
+    let diff = d.timeIntervalSinceNow
+    let days = Int(ceil(diff / 86400.0))
+    if diff < 0 {
+        let overdue = abs(Int(floor(diff / 86400.0)))
+        if overdue <= 3 {
+            let left = max(1, 3 - overdue)
+            return ("Срок истёк — этот IP ещё можно продлить (~\(left) дн.)", false)
+        }
+        return ("Срок действия прокси истёк", true)
+    }
+    if days <= 5 {
+        return ("Истекает через \(days) дн. — можно продлить этот же IP", false)
+    }
+    return nil
 }
 
 private struct StoreCatalogReport: Decodable {
@@ -45,8 +122,35 @@ private struct StoreOrderReport: Decodable {
     let rc: Int?
 }
 
+private struct StoreAuthStartReport: Decodable {
+    let sessionId: String?
+    let authUrl: String?
+    let detail: String?
+    let rc: Int?
+}
+
+private struct StoreAuthPollReport: Decodable {
+    let state: String
+    let token: String?
+    let vectraUserId: Int64?
+    let displayName: String?
+    let detail: String?
+    let rc: Int?
+}
+
+private struct StorePurchasesReport: Decodable {
+    let vectraUserId: Int64?
+    let displayName: String?
+    let items: [StorePurchased]?
+    let unauthorized: Bool?
+    let detail: String?
+    let rc: Int?
+}
+
 enum StoreVault {
     private static let vaultName = "store"
+    private static let authVaultName = "store_auth"
+
     static func load() -> [StorePurchased] {
         guard let data = try? LocalVault.read(name: vaultName),
               let decoded = try? JSONDecoder().decode([StorePurchased].self, from: data) else {
@@ -54,9 +158,28 @@ enum StoreVault {
         }
         return decoded
     }
+
     static func save(_ items: [StorePurchased]) {
         guard let data = try? JSONEncoder().encode(items) else { return }
         try? LocalVault.save(data, name: vaultName)
+    }
+
+    static func loadAuth() -> StoreVectraAuth? {
+        guard let data = try? LocalVault.read(name: authVaultName),
+              let decoded = try? JSONDecoder().decode(StoreVectraAuth.self, from: data),
+              !decoded.token.isEmpty else {
+            return nil
+        }
+        return decoded
+    }
+
+    static func saveAuth(_ auth: StoreVectraAuth?) {
+        guard let auth else {
+            try? LocalVault.save(Data(), name: authVaultName)
+            return
+        }
+        guard let data = try? JSONEncoder().encode(auth) else { return }
+        try? LocalVault.save(data, name: authVaultName)
     }
 }
 
@@ -73,9 +196,14 @@ final class StoreModel: ObservableObject {
                      available: false, priceLabel: nil, countries: nil, amountsUsd: nil, months: nil, bundleLabel: "Добавить личный IP")
     ]
     @Published var purchases: [StorePurchased] = []
+    @Published var auth: StoreVectraAuth? = nil
+    @Published var authBusy = false
+    @Published var syncing = false
+    @Published var switchingProtocol = false
     @Published var selectedCountry = "Нидерланды"
     @Published var countryQuery = ""
     @Published var selectedMonths = 1
+    @Published var selectedProtocol = "socks5"
     @Published var selectedAmount = 20
     @Published var includePersonalIP = true
     @Published var busy = false
@@ -83,18 +211,44 @@ final class StoreModel: ObservableObject {
     @Published var copiedKey = ""
     @Published var revealedPasswordId = ""
     private var pollTimer: Timer?
+    private var authPollTimer: Timer?
     private static let pendingOrderKey = "guardStorePendingOrderId"
 
     init() {
         purchases = StoreVault.load()
+        auth = StoreVault.loadAuth()
     }
 
     var isOpen: Bool { screen != nil }
+
+    private func runGuardCLI(_ args: [String], token: String? = nil) -> Data? {
+        let p = Process()
+        p.executableURL = Bundle.main.resourceURL?.appendingPathComponent("guard")
+        p.arguments = args
+        var env = ProcessInfo.processInfo.environment
+        if let tok = token ?? auth?.token, !tok.isEmpty {
+            env["GUARD_STORE_TOKEN"] = tok
+        } else {
+            env.removeValue(forKey: "GUARD_STORE_TOKEN")
+        }
+        p.environment = env
+        let out = Pipe()
+        p.standardOutput = out
+        p.standardError = Pipe()
+        guard (try? p.run()) != nil else { return nil }
+        let data = out.fileHandleForReading.readDataToEndOfFile()
+        p.waitUntilExit()
+        guard let line = data.split(separator: 10).last else { return nil }
+        return Data(line)
+    }
 
     func open(_ target: String = "list", onPaid: ((StorePurchased) -> Void)? = nil) {
         statusMessage = ""
         screen = target
         refreshCatalog()
+        if auth != nil {
+            syncVectraPurchases(silent: true)
+        }
         if let savedOrderId = UserDefaults.standard.string(forKey: Self.pendingOrderKey),
            !savedOrderId.isEmpty, pollTimer == nil {
             statusMessage = "Проверяем незавершённую оплату…"
@@ -107,6 +261,9 @@ final class StoreModel: ObservableObject {
     func goBack() {
         pollTimer?.invalidate()
         pollTimer = nil
+        authPollTimer?.invalidate()
+        authPollTimer = nil
+        authBusy = false
         statusMessage = ""
         guard let current = screen else { return }
         if current == "list" {
@@ -131,22 +288,192 @@ final class StoreModel: ObservableObject {
         }
     }
 
+    private func upsertPurchase(_ item: StorePurchased) {
+        if let idx = purchases.firstIndex(where: {
+            $0.id == item.id ||
+            (item.effectiveOrderId != nil && $0.effectiveOrderId == item.effectiveOrderId)
+        }) {
+            purchases[idx] = item
+        } else {
+            purchases.insert(item, at: 0)
+        }
+        StoreVault.save(purchases)
+    }
+
+    private func mergeCloudPurchases(_ remote: [StorePurchased]) {
+        var merged = remote
+        let remoteOrderIds = Set(remote.compactMap { $0.effectiveOrderId })
+        let remoteIds = Set(remote.map { $0.id })
+        let remoteHosts = Set(remote.compactMap { parseProxyLineParts($0.proxyLine)?.hostPort.split(separator: ":").first.map(String.init) })
+        for local in purchases {
+            if remoteIds.contains(local.id) { continue }
+            if let oid = local.effectiveOrderId, remoteOrderIds.contains(oid) { continue }
+            if let host = parseProxyLineParts(local.proxyLine)?.hostPort.split(separator: ":").first.map(String.init),
+               remoteHosts.contains(host) {
+                continue
+            }
+            merged.append(local)
+        }
+        purchases = merged
+        StoreVault.save(merged)
+    }
+
+    func startVectraLogin() {
+        guard !authBusy else { return }
+        authBusy = true
+        statusMessage = "Открываем вход через Vectra ID…"
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self else { return }
+            let raw = self.runGuardCLI(["store-auth-start"])
+            let rep = raw.flatMap { try? JSONDecoder().decode(StoreAuthStartReport.self, from: $0) }
+            DispatchQueue.main.async {
+                guard let rep, (rep.rc ?? 1) == 0,
+                      let sid = rep.sessionId, let urlStr = rep.authUrl,
+                      let url = URL(string: urlStr) else {
+                    self.authBusy = false
+                    self.statusMessage = rep?.detail ?? "Не удалось открыть вход через Vectra ID."
+                    return
+                }
+                NSWorkspace.shared.open(url)
+                self.statusMessage = "Подтвердите вход в браузере…"
+                self.startAuthPolling(sessionId: sid)
+            }
+        }
+    }
+
+    private func startAuthPolling(sessionId: String) {
+        authPollTimer?.invalidate()
+        var attempts = 0
+        authPollTimer = Timer.scheduledTimer(withTimeInterval: 2.5, repeats: true) { [weak self] timer in
+            guard let self else { timer.invalidate(); return }
+            attempts += 1
+            if attempts > 120 {
+                timer.invalidate()
+                self.authPollTimer = nil
+                self.authBusy = false
+                self.statusMessage = "Время входа через Vectra ID истекло."
+                return
+            }
+            DispatchQueue.global(qos: .utility).async {
+                guard let raw = self.runGuardCLI(["store-auth-poll", sessionId]),
+                      let rep = try? JSONDecoder().decode(StoreAuthPollReport.self, from: raw) else { return }
+                DispatchQueue.main.async {
+                    if rep.state == "authenticated",
+                       let tok = rep.token, !tok.isEmpty,
+                       let uid = rep.vectraUserId {
+                        timer.invalidate()
+                        self.authPollTimer = nil
+                        self.authBusy = false
+                        let newAuth = StoreVectraAuth(
+                            token: tok,
+                            vectraUserId: uid,
+                            displayName: rep.displayName ?? "Vectra #\(uid)"
+                        )
+                        self.auth = newAuth
+                        StoreVault.saveAuth(newAuth)
+                        self.statusMessage = "Вход выполнен: \(newAuth.displayName). Синхронизируем покупки…"
+                        self.syncVectraPurchases(silent: false)
+                    } else if rep.state == "expired" || rep.state == "error" {
+                        timer.invalidate()
+                        self.authPollTimer = nil
+                        self.authBusy = false
+                        self.statusMessage = rep.detail ?? "Вход не завершён."
+                    }
+                }
+            }
+        }
+    }
+
+    func syncVectraPurchases(silent: Bool = false) {
+        guard let currentAuth = auth, !syncing else { return }
+        syncing = true
+        if !silent {
+            statusMessage = "Синхронизируем покупки с Vectra ID…"
+        }
+        let localOrderIds = purchases.compactMap { $0.effectiveOrderId }
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            guard let self else { return }
+            if !localOrderIds.isEmpty,
+               let claimData = try? JSONSerialization.data(withJSONObject: ["orderIds": localOrderIds]),
+               let claimStr = String(data: claimData, encoding: .utf8) {
+                _ = self.runGuardCLI(["store-claim", claimStr], token: currentAuth.token)
+            }
+            let raw = self.runGuardCLI(["store-purchases"], token: currentAuth.token)
+            let rep = raw.flatMap { try? JSONDecoder().decode(StorePurchasesReport.self, from: $0) }
+            DispatchQueue.main.async {
+                self.syncing = false
+                guard let rep else {
+                    if !silent { self.statusMessage = "Не удалось загрузить покупки." }
+                    return
+                }
+                if rep.unauthorized == true {
+                    self.auth = nil
+                    StoreVault.saveAuth(nil)
+                    if !silent { self.statusMessage = "Сессия Vectra ID истекла — войдите снова." }
+                    return
+                }
+                if (rep.rc ?? 1) == 0 {
+                    let remoteItems = rep.items ?? []
+                    self.mergeCloudPurchases(remoteItems)
+                    if !silent {
+                        self.statusMessage = remoteItems.isEmpty
+                            ? "Синхронизировано с Vectra ID."
+                            : "Восстановлено покупок: \(remoteItems.count)."
+                    }
+                } else if !silent {
+                    self.statusMessage = rep.detail ?? "Ошибка синхронизации."
+                }
+            }
+        }
+    }
+
+    func logoutVectra() {
+        let tok = auth?.token
+        auth = nil
+        StoreVault.saveAuth(nil)
+        statusMessage = "Вы вышли из Vectra ID. Локальные покупки сохранены."
+        if let tok, !tok.isEmpty {
+            DispatchQueue.global(qos: .utility).async { [weak self] in
+                _ = self?.runGuardCLI(["store-logout"], token: tok)
+            }
+        }
+    }
+
+    func switchProtocol(for item: StorePurchased, to targetProtocol: String, onUpdated: @escaping (StorePurchased) -> Void) {
+        guard !switchingProtocol, let oid = item.effectiveOrderId else { return }
+        switchingProtocol = true
+        statusMessage = "Переключаем протокол на \(targetProtocol.uppercased())…"
+        let payload: [String: String] = ["orderId": oid, "protocol": targetProtocol]
+        guard let jsonData = try? JSONSerialization.data(withJSONObject: payload),
+              let jsonStr = String(data: jsonData, encoding: .utf8) else {
+            switchingProtocol = false
+            return
+        }
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self else { return }
+            let raw = self.runGuardCLI(["store-switch-protocol", jsonStr])
+            let rep = raw.flatMap { try? JSONDecoder().decode(StoreOrderReport.self, from: $0) }
+            DispatchQueue.main.async {
+                self.switchingProtocol = false
+                if let rep, (rep.rc ?? 1) == 0, let updated = rep.item {
+                    self.upsertPurchase(updated)
+                    self.screen = "item:" + updated.id
+                    self.statusMessage = "Протокол переключён на \(updated.activeProtocol.uppercased())."
+                    onUpdated(updated)
+                } else {
+                    self.statusMessage = rep?.detail ?? "Не удалось переключить протокол (лимит 1 раз в месяц)."
+                }
+            }
+        }
+    }
+
     func refreshCatalog() {
         DispatchQueue.global(qos: .utility).async { [weak self] in
-            let p = Process()
-            p.executableURL = Bundle.main.resourceURL?.appendingPathComponent("guard")
-            p.arguments = ["store-catalog"]
-            let out = Pipe()
-            p.standardOutput = out
-            p.standardError = Pipe()
-            guard (try? p.run()) != nil else { return }
-            let data = out.fileHandleForReading.readDataToEndOfFile()
-            p.waitUntilExit()
-            guard let line = data.split(separator: 10).last,
-                  let report = try? JSONDecoder().decode(StoreCatalogReport.self, from: Data(line)),
+            guard let self else { return }
+            guard let line = self.runGuardCLI(["store-catalog"]),
+                  let report = try? JSONDecoder().decode(StoreCatalogReport.self, from: line),
                   let items = report.products, !items.isEmpty else { return }
             DispatchQueue.main.async {
-                guard let self else { return }
                 self.products = items
                 if let list = items.first(where: { $0.id == "proxy" })?.countries,
                    !list.isEmpty, !list.contains(self.selectedCountry) {
@@ -163,22 +490,10 @@ final class StoreModel: ObservableObject {
         busy = true
         statusMessage = "Создаём заказ…"
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let p = Process()
-            p.executableURL = Bundle.main.resourceURL?.appendingPathComponent("guard")
-            p.arguments = ["store-order", jsonStr]
-            let out = Pipe()
-            p.standardOutput = out
-            p.standardError = Pipe()
-            var report: StoreOrderReport?
-            if (try? p.run()) != nil {
-                let data = out.fileHandleForReading.readDataToEndOfFile()
-                p.waitUntilExit()
-                if let line = data.split(separator: 10).last {
-                    report = try? JSONDecoder().decode(StoreOrderReport.self, from: Data(line))
-                }
-            }
+            guard let self else { return }
+            let raw = self.runGuardCLI(["store-order", jsonStr])
+            let report = raw.flatMap { try? JSONDecoder().decode(StoreOrderReport.self, from: $0) }
             DispatchQueue.main.async {
-                guard let self else { return }
                 self.busy = false
                 guard let report, (report.rc ?? 1) == 0, let orderId = report.orderId,
                       let urlStr = report.paymentUrl, let url = URL(string: urlStr) else {
@@ -206,26 +521,14 @@ final class StoreModel: ObservableObject {
                 return
             }
             DispatchQueue.global(qos: .utility).async {
-                let p = Process()
-                p.executableURL = Bundle.main.resourceURL?.appendingPathComponent("guard")
-                p.arguments = ["store-poll", orderId]
-                let out = Pipe()
-                p.standardOutput = out
-                p.standardError = Pipe()
-                guard (try? p.run()) != nil else { return }
-                let data = out.fileHandleForReading.readDataToEndOfFile()
-                p.waitUntilExit()
-                guard let line = data.split(separator: 10).last,
-                      let rep = try? JSONDecoder().decode(StoreOrderReport.self, from: Data(line)) else { return }
+                guard let raw = self.runGuardCLI(["store-poll", orderId]),
+                      let rep = try? JSONDecoder().decode(StoreOrderReport.self, from: raw) else { return }
                 DispatchQueue.main.async {
                     if rep.state == "paid", let item = rep.item {
                         timer.invalidate()
                         self.pollTimer = nil
                         UserDefaults.standard.removeObject(forKey: Self.pendingOrderKey)
-                        if !self.purchases.contains(where: { $0.id == item.id }) {
-                            self.purchases.insert(item, at: 0)
-                            StoreVault.save(self.purchases)
-                        }
+                        self.upsertPurchase(item)
                         self.statusMessage = "Готово! Сохранено в «Мои покупки»."
                         self.screen = "item:" + item.id
                         onPaid(item)
@@ -252,6 +555,9 @@ struct StoreView: View {
         let screenKey = store.screen ?? "list"
         VStack(alignment: .leading, spacing: 12) {
             if store.screen == "list" {
+                vectraAccountCard()
+                    .vectraAppear(index: 0, trigger: screenKey)
+
                 VectraCard(padding: 8) {
                     VectraSectionLabel("Каталог Vectra")
                         .padding(.horizontal, 6)
@@ -259,7 +565,7 @@ struct StoreView: View {
                         .padding(.bottom, 6)
                     VStack(spacing: 4) {
                         storeRow(icon: "globe", tint: VectraTheme.cyanLight, bgTint: VectraTheme.cyan, title: "Чистый прокси",
-                                 subtitle: "Статический IP без скачков и банов",
+                                 subtitle: "Статический IP · SOCKS5 и HTTP",
                                  trailing: store.product("proxy")?.priceLabel ?? "") { store.screen = "proxy" }
                         VectraDivider(verticalPadding: 1)
                         storeRow(icon: "creditcard.fill", tint: VectraTheme.cyanLight, bgTint: VectraTheme.cyanDark, title: "Карта Vectra Pay",
@@ -271,16 +577,16 @@ struct StoreView: View {
                                  trailing: store.product("claude_account")?.priceLabel ?? "") { store.screen = "claude" }
                     }
                 }
-                .vectraAppear(index: 0, trigger: screenKey)
+                .vectraAppear(index: 1, trigger: screenKey)
 
                 VectraCard(padding: 8) {
                     storeRow(icon: "checkmark.seal.fill", tint: VectraTheme.tealLight, bgTint: VectraTheme.teal, title: "Мои покупки",
-                             subtitle: "Карты, аккаунты и прокси",
+                             subtitle: store.auth != nil ? "Синхронизированы с Vectra ID" : "Карты, аккаунты и прокси",
                              trailing: store.purchases.isEmpty ? "" : "\(store.purchases.count)") {
                         store.screen = "purchases"
                     }
                 }
-                .vectraAppear(index: 1, trigger: screenKey)
+                .vectraAppear(index: 2, trigger: screenKey)
             } else if store.screen == "proxy" {
                 let prod = store.product("proxy")
                 let allCountries = prod?.countries ?? ["Нидерланды", "Германия", "США", "Финляндия", "Великобритания", "Сингапур", "Япония"]
@@ -337,13 +643,25 @@ struct StoreView: View {
                                 selection: $store.selectedMonths
                             )
                         }
+                        VStack(alignment: .leading, spacing: 6) {
+                            VectraSectionLabel("Протокол")
+                            VectraSegmentedControl(
+                                options: [("SOCKS5", "socks5"), ("HTTP", "http")],
+                                selection: $store.selectedProtocol
+                            )
+                        }
                     }
                 }
                 .vectraAppear(index: 1, trigger: screenKey)
                 let priceHint = prod?.priceLabel.map { " · \($0)" } ?? ""
                 orderButton(available: prod?.available == true,
                             title: prod?.available == true ? "Оплатить\(priceHint)" : "Оплатить · Скоро") {
-                    store.createOrder(["productId": "proxy", "country": store.selectedCountry, "months": store.selectedMonths]) { item in
+                    store.createOrder([
+                        "productId": "proxy",
+                        "country": store.selectedCountry,
+                        "months": store.selectedMonths,
+                        "protocol": store.selectedProtocol
+                    ]) { item in
                         if let line = item.proxyLine, !line.isEmpty {
                             proxy.addPurchasedProxy(country: item.country ?? store.selectedCountry, line: line, bindService: item.bindService)
                         }
@@ -440,6 +758,9 @@ struct StoreView: View {
                     .foregroundStyle(VectraTheme.textMuted)
                     .fixedSize(horizontal: false, vertical: true)
             } else if store.screen == "purchases" {
+                vectraAccountCard()
+                    .vectraAppear(index: 0, trigger: screenKey)
+
                 if store.purchases.isEmpty {
                     VectraCard(padding: 14) {
                         VStack(alignment: .leading, spacing: 6) {
@@ -449,13 +770,13 @@ struct StoreView: View {
                                     .font(VectraTheme.ui(13.5, weight: .bold))
                                     .foregroundStyle(VectraTheme.textStrong)
                             }
-                            Text("Купленные прокси, карты Vectra Pay и аккаунты появятся здесь и сохранятся локально в зашифрованном хранилище.")
+                            Text("Купленные прокси, карты Vectra Pay и аккаунты появятся здесь и сохранятся в зашифрованном хранилище. Войдите в Vectra ID, чтобы восстановить покупки с других устройств.")
                                 .font(VectraTheme.ui(11.5, weight: .regular))
                                 .foregroundStyle(VectraTheme.textMuted)
                                 .fixedSize(horizontal: false, vertical: true)
                         }
                     }
-                    .vectraAppear(index: 0, trigger: screenKey)
+                    .vectraAppear(index: 1, trigger: screenKey)
                 } else {
                     VectraCard(padding: 8) {
                         VStack(spacing: 4) {
@@ -464,20 +785,48 @@ struct StoreView: View {
                                 let icon = item.kind == "vectra_card" ? "creditcard.fill" : item.kind == "claude_account" ? "sparkles" : "globe"
                                 let tint: Color = item.kind == "claude_account" ? VectraTheme.warningLight : VectraTheme.cyanLight
                                 let bgTint: Color = item.kind == "claude_account" ? VectraTheme.warning : VectraTheme.cyan
+                                let protoBadge = item.kind == "proxy" ? item.activeProtocol.uppercased() : ""
+                                let sub = item.expiresAt.map { "До \($0)" } ?? "Активно"
                                 storeRow(icon: icon, tint: tint, bgTint: bgTint, title: item.title,
-                                         subtitle: item.expiresAt.map { "До " + $0 } ?? "Активно") {
+                                         subtitle: sub, trailing: protoBadge) {
                                     store.screen = "item:" + item.id
                                 }
                             }
                         }
                     }
-                    .vectraAppear(index: 0, trigger: screenKey)
+                    .vectraAppear(index: 1, trigger: screenKey)
                 }
             } else if let current = store.screen, current.hasPrefix("item:"),
                       let item = store.purchases.first(where: { "item:" + $0.id == current }) {
-                Text(item.title)
-                    .font(VectraTheme.ui(15.5, weight: .bold))
-                    .foregroundStyle(VectraTheme.textStrong)
+                let parts = parseProxyLineParts(item.proxyLine)
+                let expiryNotice = expiryNoticeText(item.expiresAt)
+                HStack(spacing: 8) {
+                    Text(item.title)
+                        .font(VectraTheme.ui(15.5, weight: .bold))
+                        .foregroundStyle(VectraTheme.textStrong)
+                    Spacer()
+                    if item.kind == "proxy" {
+                        Text(item.activeProtocol.uppercased())
+                            .font(VectraTheme.ui(10.5, weight: .bold))
+                            .foregroundStyle(VectraTheme.cyanLight)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3)
+                            .background(VectraTheme.cyan.opacity(0.16), in: RoundedRectangle(cornerRadius: VectraTheme.radiusXs, style: .continuous))
+                    }
+                }
+                if let notice = expiryNotice {
+                    VectraCard(tone: notice.isError ? VectraTheme.danger : VectraTheme.warning, padding: 10) {
+                        HStack(spacing: 8) {
+                            Image(systemName: "clock.badge.exclamationmark")
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(notice.isError ? VectraTheme.dangerText : VectraTheme.warningLight)
+                            Text(notice.text)
+                                .font(VectraTheme.ui(11.5, weight: .medium))
+                                .foregroundStyle(VectraTheme.textStrong)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                }
                 VectraCard(padding: 6) {
                     VStack(spacing: 0) {
                         if let num = item.cardNumber, !num.isEmpty {
@@ -506,7 +855,6 @@ struct StoreView: View {
                                     Text(shown ? pass : "••••••••••••")
                                         .font(VectraTheme.mono(12, weight: .semibold))
                                         .foregroundStyle(VectraTheme.textStrong)
-                                        .blur(radius: (!reduceMotion && !shown) ? 0 : 0)
                                         .id(shown ? "shown-\(item.id)" : "hidden-\(item.id)")
                                         .transition(reduceMotion ? .opacity : .opacity.combined(with: .offset(y: 3)))
                                         .animation(VectraMotion.control, value: shown)
@@ -524,11 +872,20 @@ struct StoreView: View {
                             .padding(.vertical, 8)
                         }
                         if let line = item.proxyLine, !line.isEmpty {
-                            copyRow(label: "Строка прокси", value: line, key: "proxy")
+                            copyRow(label: "Строка прокси (\(item.activeProtocol.uppercased()))", value: line, key: "proxy")
+                            if let p = parts {
+                                VectraDivider()
+                                copyRow(label: "Адрес (Host:Port)", value: p.hostPort, key: "hostport")
+                                VectraDivider()
+                                copyRow(label: "Логин", value: p.username, key: "puser")
+                                VectraDivider()
+                                copyRow(label: "Пароль", value: p.password, key: "ppass")
+                            }
                         }
                     }
                 }
                 .vectraAppear(index: 0, trigger: screenKey)
+
                 if let line = item.proxyLine, !line.isEmpty {
                     Button(item.bindService.map { "Привязать прокси к \($0)" } ?? "Подключить этот прокси") {
                         proxy.addPurchasedProxy(country: item.country ?? "", line: line, bindService: item.bindService)
@@ -536,7 +893,65 @@ struct StoreView: View {
                     .buttonStyle(VectraPrimaryButtonStyle(fullWidth: true))
                     .vectraAppear(index: 1, trigger: screenKey)
                 }
-                Text("Хранится локально в зашифрованном хранилище.")
+
+                if item.kind == "proxy", let oid = item.effectiveOrderId, (item.renewable ?? true) {
+                    let nextProto = item.activeProtocol == "socks5" ? "http" : "socks5"
+                    VectraCard(padding: 10) {
+                        VStack(alignment: .leading, spacing: 8) {
+                            VectraSectionLabel("Управление этим IP")
+                            HStack(spacing: 8) {
+                                Button("Продлить +1 мес") {
+                                    store.createOrder([
+                                        "productId": "proxy_renew",
+                                        "renewOrderId": oid,
+                                        "months": 1
+                                    ]) { renewed in
+                                        if let line = renewed.proxyLine, !line.isEmpty {
+                                            proxy.addPurchasedProxy(country: renewed.country ?? item.country ?? "", line: line, bindService: renewed.bindService)
+                                        }
+                                    }
+                                }
+                                .buttonStyle(VectraTonalButtonStyle(compact: false, positive: false))
+                                .disabled(store.busy)
+                                .frame(maxWidth: .infinity)
+
+                                Button("Продлить +3 мес") {
+                                    store.createOrder([
+                                        "productId": "proxy_renew",
+                                        "renewOrderId": oid,
+                                        "months": 3
+                                    ]) { renewed in
+                                        if let line = renewed.proxyLine, !line.isEmpty {
+                                            proxy.addPurchasedProxy(country: renewed.country ?? item.country ?? "", line: line, bindService: renewed.bindService)
+                                        }
+                                    }
+                                }
+                                .buttonStyle(VectraTonalButtonStyle(compact: false, positive: false))
+                                .disabled(store.busy)
+                                .frame(maxWidth: .infinity)
+                            }
+                            Button(store.switchingProtocol
+                                   ? "Переключаем…"
+                                   : "Переключить на \(nextProto.uppercased())") {
+                                store.switchProtocol(for: item, to: nextProto) { updated in
+                                    if let line = updated.proxyLine, !line.isEmpty {
+                                        proxy.addPurchasedProxy(country: updated.country ?? item.country ?? "", line: line, bindService: updated.bindService)
+                                    }
+                                }
+                            }
+                            .buttonStyle(VectraNeutralButtonStyle(compact: false))
+                            .disabled(store.switchingProtocol)
+                            .frame(maxWidth: .infinity)
+                            Text("Продление сохраняет текущий IP. Смена протокола доступна 1 раз в месяц.")
+                                .font(VectraTheme.ui(10.5, weight: .regular))
+                                .foregroundStyle(VectraTheme.textMuted)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                    .vectraAppear(index: 2, trigger: screenKey)
+                }
+
+                Text(item.expiresAt.map { "Действует до \($0) · Хранится в зашифрованном хранилище." } ?? "Хранится локально в зашифрованном хранилище.")
                     .font(VectraTheme.ui(10.5, weight: .regular))
                     .foregroundStyle(VectraTheme.textMuted)
             }
@@ -544,6 +959,7 @@ struct StoreView: View {
                 Text(store.statusMessage)
                     .font(VectraTheme.ui(11, weight: .medium))
                     .foregroundStyle(VectraTheme.cyanLight)
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
         .onAppear {
@@ -553,6 +969,56 @@ struct StoreView: View {
                     if let line = item.proxyLine, !line.isEmpty {
                         proxy.addPurchasedProxy(country: item.country ?? "", line: line, bindService: item.bindService)
                     }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func vectraAccountCard() -> some View {
+        if let auth = store.auth {
+            VectraCard(tone: VectraTheme.teal, padding: 10) {
+                HStack(spacing: 10) {
+                    VectraIconWell(symbol: "person.crop.circle.badge.checkmark", tint: VectraTheme.tealLight, backgroundTint: VectraTheme.teal, size: 30)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(auth.displayName)
+                            .font(VectraTheme.ui(12.5, weight: .bold))
+                            .foregroundStyle(VectraTheme.textStrong)
+                        Text("Vectra ID подключён")
+                            .font(VectraTheme.ui(10.5, weight: .regular))
+                            .foregroundStyle(VectraTheme.textMuted)
+                    }
+                    Spacer(minLength: 4)
+                    Button(store.syncing ? "…" : "Синхр.") {
+                        store.syncVectraPurchases(silent: false)
+                    }
+                    .buttonStyle(VectraTonalButtonStyle(compact: true, positive: false))
+                    .disabled(store.syncing)
+                    Button("Выйти") {
+                        store.logoutVectra()
+                    }
+                    .buttonStyle(VectraNeutralButtonStyle(compact: true))
+                }
+            }
+        } else {
+            VectraCard(padding: 10) {
+                HStack(spacing: 10) {
+                    VectraIconWell(symbol: "person.crop.circle", tint: VectraTheme.cyanLight, backgroundTint: VectraTheme.cyan, size: 30)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Vectra ID")
+                            .font(VectraTheme.ui(12.5, weight: .bold))
+                            .foregroundStyle(VectraTheme.textStrong)
+                        Text("Восстановление покупок после переустановки")
+                            .font(VectraTheme.ui(10.5, weight: .regular))
+                            .foregroundStyle(VectraTheme.textMuted)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    Spacer(minLength: 4)
+                    Button(store.authBusy ? "Ждём…" : "Войти") {
+                        store.startVectraLogin()
+                    }
+                    .buttonStyle(VectraTonalButtonStyle(compact: true, positive: false))
+                    .disabled(store.authBusy)
                 }
             }
         }

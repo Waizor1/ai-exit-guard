@@ -180,6 +180,10 @@ pub struct InternalCreateOrderRequest {
     pub country: String,
     #[serde(default = "default_one")]
     pub months: u32,
+    #[serde(default)]
+    pub protocol: Option<String>,
+    #[serde(default)]
+    pub vectra_user_id: Option<i64>,
 }
 
 /// Idempotent proxy fulfillment for Vectra Pay (`reference` = `DigitalOrder.idem_key`).
@@ -209,7 +213,13 @@ pub async fn proxy_create_order(
     // Atomic idempotency claim on `reference`.
     let inserted = match state
         .db
-        .insert_internal_proxy_submitting(reference, &iso2, i64::from(req.months), 0.0)
+        .insert_internal_proxy_submitting(
+            reference,
+            &iso2,
+            i64::from(req.months),
+            0.0,
+            req.vectra_user_id,
+        )
         .await
     {
         Ok(v) => v,
@@ -226,9 +236,14 @@ pub async fn proxy_create_order(
         return render_existing_internal_order(&state, reference).await;
     }
 
+    let protocol = match req.protocol.as_deref().map(|s| s.trim().to_ascii_lowercase()) {
+        Some(ref p) if p == "http" => "http",
+        _ => "socks5",
+    };
+
     match state
         .suppliers
-        .purchase_and_wait(&iso2, req.months, None)
+        .purchase_and_wait(&iso2, req.months, None, protocol)
         .await
     {
         Ok((created, maybe_creds)) => {
@@ -293,6 +308,336 @@ pub async fn proxy_create_order(
                 })),
             )
         }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct InternalExtendQuoteRequest {
+    pub proxy_id: String,
+    #[serde(default = "default_one")]
+    pub months: u32,
+}
+
+pub async fn proxy_extend_quote(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<InternalExtendQuoteRequest>,
+) -> impl IntoResponse {
+    if let Err(resp) = check_internal_auth(&state, &headers) {
+        return resp;
+    }
+    let proxy_id = req.proxy_id.trim();
+    if proxy_id.is_empty()
+        || proxy_id.len() > 64
+        || !proxy_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "invalid_proxy_id"})),
+        );
+    }
+    let reserved = state.db.reserved_proxy_usd().await.unwrap_or(0.0);
+    match state
+        .suppliers
+        .live_extend_quote_and_check_balance(proxy_id, req.months, reserved)
+        .await
+    {
+        Ok(q) => (
+            StatusCode::OK,
+            Json(json!({
+                "proxy_id": proxy_id,
+                "months": q.months,
+                "cost_usd": q.cost_usd,
+                "supplier": q.supplier
+            })),
+        ),
+        Err(e) => (
+            StatusCode::CONFLICT,
+            Json(json!({"error": "cannot_extend", "detail": e.to_string()})),
+        ),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct InternalExtendOrderRequest {
+    pub reference: String,
+    pub proxy_id: String,
+    #[serde(default = "default_one")]
+    pub months: u32,
+    #[serde(default)]
+    pub country: Option<String>,
+    #[serde(default)]
+    pub vectra_user_id: Option<i64>,
+}
+
+/// Idempotent proxy period extension for Vectra Pay (`reference` = `DigitalOrder.idem_key`).
+/// Replaying the same `reference` NEVER double-extends or double-charges!
+pub async fn proxy_extend_order(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<InternalExtendOrderRequest>,
+) -> impl IntoResponse {
+    if let Err(resp) = check_internal_auth(&state, &headers) {
+        return resp;
+    }
+    let reference = req.reference.trim();
+    if reference.is_empty() || reference.len() > 128 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "invalid_reference"})),
+        );
+    }
+    let proxy_id = req.proxy_id.trim();
+    if proxy_id.is_empty()
+        || proxy_id.len() > 64
+        || !proxy_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "invalid_proxy_id"})),
+        );
+    }
+    let fallback_cc = req
+        .country
+        .as_deref()
+        .and_then(countries::resolve_to_iso2)
+        .unwrap_or_else(|| "NL".to_string());
+
+    let inserted = match state
+        .db
+        .insert_internal_proxy_submitting(
+            reference,
+            &fallback_cc,
+            i64::from(req.months),
+            0.0,
+            req.vectra_user_id,
+        )
+        .await
+    {
+        Ok(v) => v,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error": e.to_string()})),
+            );
+        }
+    };
+
+    if !inserted {
+        return render_existing_internal_order(&state, reference).await;
+    }
+
+    match state
+        .suppliers
+        .extend_and_fetch(proxy_id, req.months, &fallback_cc)
+        .await
+    {
+        Ok((created, maybe_creds)) => {
+            let enc = maybe_creds
+                .as_ref()
+                .and_then(|c| serde_json::to_string(c).ok())
+                .and_then(|s| state.cipher.encrypt_str(&s).ok());
+
+            let _ = state
+                .db
+                .update_internal_proxy_order(
+                    reference,
+                    &created.supplier,
+                    &created.supplier_order_id,
+                    created.total_price_usd,
+                    "completed",
+                    enc.as_deref(),
+                    None,
+                )
+                .await;
+
+            info!(
+                reference,
+                proxy_id,
+                months = req.months,
+                supplier = %created.supplier,
+                supplier_order_id = %created.supplier_order_id,
+                "extended internal Vectra Pay proxy in place"
+            );
+
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "reference": reference,
+                    "supplier": created.supplier,
+                    "supplier_order_id": created.supplier_order_id,
+                    "cost_usd": created.total_price_usd,
+                    "status": "completed",
+                    "proxy": maybe_creds
+                })),
+            )
+        }
+        Err(e) => {
+            let msg = e.to_string();
+            warn!(reference, proxy_id, error = %msg, "internal Vectra Pay proxy extend failed");
+            let _ = state
+                .db
+                .update_internal_proxy_order(reference, "", "", 0.0, "failed", None, Some(&msg))
+                .await;
+            (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({
+                    "reference": reference,
+                    "status": "failed",
+                    "error": msg
+                })),
+            )
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct InternalSwitchProtocolRequest {
+    pub proxy_id: String,
+    pub protocol: String,
+    #[serde(default)]
+    pub country: Option<String>,
+}
+
+pub async fn proxy_switch_protocol(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<InternalSwitchProtocolRequest>,
+) -> impl IntoResponse {
+    if let Err(resp) = check_internal_auth(&state, &headers) {
+        return resp;
+    }
+    let proxy_id = req.proxy_id.trim();
+    if proxy_id.is_empty()
+        || proxy_id.len() > 64
+        || !proxy_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "invalid_proxy_id"})),
+        );
+    }
+    let target = req.protocol.trim().to_ascii_lowercase();
+    if target != "socks5" && target != "http" {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "invalid_protocol"})),
+        );
+    }
+    let fallback_cc = req
+        .country
+        .as_deref()
+        .and_then(countries::resolve_to_iso2)
+        .unwrap_or_else(|| "NL".to_string());
+    match state
+        .suppliers
+        .switch_proxy_protocol(proxy_id, &target, &fallback_cc)
+        .await
+    {
+        Ok(creds) => (
+            StatusCode::OK,
+            Json(json!({
+                "ok": true,
+                "protocol": target,
+                "proxy": creds
+            })),
+        ),
+        Err(e) => (
+            StatusCode::CONFLICT,
+            Json(json!({"error": "protocol_switch_failed", "detail": e.to_string()})),
+        ),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ApproveGuardAuthRequest {
+    pub session_id: String,
+    pub vectra_user_id: i64,
+    #[serde(default)]
+    pub display_name: String,
+}
+
+/// Called by `bloobcat_store_api` after validating the user's real Vectra ID JWT on `pay.vectra-pro.net/guard/auth`.
+pub async fn approve_guard_auth(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<ApproveGuardAuthRequest>,
+) -> impl IntoResponse {
+    if let Err(resp) = check_internal_auth(&state, &headers) {
+        return resp;
+    }
+    let sid = req.session_id.trim();
+    if sid.is_empty() || req.vectra_user_id <= 0 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "invalid_auth_payload"})),
+        );
+    }
+    let name = if req.display_name.trim().is_empty() {
+        format!("Vectra #{}", req.vectra_user_id)
+    } else {
+        req.display_name.trim().to_string()
+    };
+    match state
+        .db
+        .approve_auth_session(sid, req.vectra_user_id, &name)
+        .await
+    {
+        Ok(true) => {
+            info!(
+                session_id = sid,
+                vectra_user_id = req.vectra_user_id,
+                "approved Guard Vectra ID device-link session"
+            );
+            (StatusCode::OK, Json(json!({"ok": true})))
+        }
+        Ok(false) => (
+            StatusCode::GONE,
+            Json(json!({"error": "session_expired_or_used"})),
+        ),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": e.to_string()})),
+        ),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct BindOrderUserRequest {
+    pub vectra_user_id: i64,
+}
+
+pub async fn bind_order_user(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(order_id): Path<String>,
+    Json(req): Json<BindOrderUserRequest>,
+) -> impl IntoResponse {
+    if let Err(resp) = check_internal_auth(&state, &headers) {
+        return resp;
+    }
+    if req.vectra_user_id <= 0 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "invalid_user_id"})),
+        );
+    }
+    match state
+        .db
+        .bind_order_to_user(&order_id, req.vectra_user_id)
+        .await
+    {
+        Ok(bound) => (StatusCode::OK, Json(json!({"ok": true, "bound": bound}))),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": e.to_string()})),
+        ),
     }
 }
 

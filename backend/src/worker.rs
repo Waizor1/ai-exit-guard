@@ -2,7 +2,7 @@ use crate::db::is_expired_iso;
 use crate::fulfill::AppState;
 use std::time::Duration;
 use tokio::time::sleep;
-use tracing::{info, warn};
+use tracing::{error, info, warn};
 
 /// Spawn background maintenance loops (FX refresh, supplier catalog refresh, payment/order reconciler).
 pub fn spawn_background_workers(state: AppState) {
@@ -88,6 +88,24 @@ pub async fn reconcile_once(state: &AppState) {
                 }
             }
         }
+    }
+
+    // Recover orders wedged in `fulfilling` (e.g. after crash/OOM) older than 90 seconds.
+    match state.db.recover_stuck_fulfilling_orders(90, 3).await {
+        Ok((requeued, escalated)) => {
+            for oid in requeued {
+                warn!(order_id = %oid, "recovered stuck fulfilling order -> paid_pending_fulfillment");
+            }
+            for oid in escalated {
+                error!(order_id = %oid, "stuck fulfilling order exceeded retries -> needs_review");
+                state
+                    .notify_admin(&format!(
+                        "🚨 Guard Store: заказ {oid} завис в статусе fulfilling после нескольких попыток и переведён в needs_review"
+                    ))
+                    .await;
+            }
+        }
+        Err(e) => warn!(error = %e, "failed to recover stuck fulfilling orders"),
     }
 
     // Drain any paid_pending_fulfillment orders (e.g. after a restart or manual retry).

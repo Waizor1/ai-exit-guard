@@ -44,13 +44,21 @@ sealed class GuardWindow : Form {
         public string AccountEmail {get;set;}
         public string AccountPass {get;set;}
         public string BindService {get;set;}
+        public string OrderId {get;set;}
+        public bool Renewable {get;set;}
+    }
+    sealed class StoreVectraAuth {
+        public string Token {get;set;}
+        public long VectraUserId {get;set;}
+        public string DisplayName {get;set;}
     }
     List<Dictionary<string,object>> storeCatalog=new List<Dictionary<string,object>>();
-    bool storeBusy;
+    bool storeBusy, storeAuthBusy, storeSyncing, storeSwitchingProto;
     string storeStatusMessage="";
     string storePendingOrderId="";
-    System.Windows.Forms.Timer storePollTimer;
-    int storePollAttempts;
+    StoreVectraAuth storeAuth;
+    System.Windows.Forms.Timer storePollTimer, storeAuthPollTimer;
+    int storePollAttempts, storeAuthPollAttempts;
     readonly string[] names = {"Общий", "Claude", "ChatGPT", "Antigravity"};
     readonly TextBox[] urls = new TextBox[4];
     readonly ProtocolPicker[] schemes = new ProtocolPicker[4];
@@ -266,6 +274,8 @@ sealed class GuardWindow : Form {
     readonly Label patchError=new Label{AutoSize=true,Dock=DockStyle.Fill,ForeColor=Color.FromArgb(255,107,107),Visible=false,Margin=new Padding(2,2,2,2)};
     Button patchButton;
     bool patchBusy;
+    string patchStateCode="unknown";
+    string patchSummary="";
     readonly Label updateState=new Label{AutoSize=true,Dock=DockStyle.Fill,ForeColor=Color.FromArgb(139,148,158)};
     Button updateButton;
     RoundedCard updateBanner;
@@ -284,6 +294,7 @@ sealed class GuardWindow : Form {
     RoundedCard savedProxiesCard;
     TableLayoutPanel savedProxiesList;
     readonly string savedPurchasesFile;
+    readonly string savedStoreAuthFile;
     readonly List<StorePurchaseItem> storePurchases=new List<StorePurchaseItem>();
     TableLayoutPanel storeDetailHost;
     Label storePurchasesCount;
@@ -695,6 +706,7 @@ sealed class GuardWindow : Form {
         saved=Path.Combine(dataDirectory,"routes.bin");
         savedLibrary=Path.Combine(dataDirectory,"proxy-library.bin");
         savedPurchasesFile=Path.Combine(dataDirectory,"store-purchases.bin");
+        savedStoreAuthFile=Path.Combine(dataDirectory,"store-auth.bin");
         Text="AI Exit Guard"; Font=new Font("Segoe UI",9.5F);
         captionFont=new Font("Segoe UI",8.5F);
         headingFont=new Font("Segoe UI Semibold",10F);
@@ -902,6 +914,7 @@ sealed class GuardWindow : Form {
         storeDetailHost.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,100));
         storeDetailPage.Controls.Add(storeDetailHost);
         LoadStorePurchases();
+        LoadStoreAuth();
         LoadSavedProxies();
         Shown+=(sender,e)=>{if(!smokeMode)RunAppUpdate("check");};
         pages.SelectedIndexChanged+=(sender,e)=>{if(pages.SelectedIndex==3 && !patchBusy)RunAntigravity("status");};
@@ -1056,18 +1069,20 @@ sealed class GuardWindow : Form {
             }
             var purchaseList=new List<object>();
             foreach(var pr in storePurchases){
+                string effOrderId=!String.IsNullOrEmpty(pr.OrderId)?pr.OrderId:(pr.Id!=null && pr.Id.StartsWith("ord_")?pr.Id:"");
                 purchaseList.Add(new Dictionary<string,object>{
                     {"id",pr.Id??""},{"kind",pr.Kind??""},{"title",pr.Title??"Покупка"},
                     {"country",pr.Country??""},{"expiresAt",pr.ExpiresAt??""},
                     {"cardNumber",pr.CardNumber??""},{"cardExp",pr.CardExp??""},
                     {"cardCvc",pr.CardCvc??""},{"billingAddress",pr.BillingAddress??""},
                     {"accountEmail",pr.AccountEmail??""},{"accountPass",pr.AccountPass??""},
-                    {"proxyLine",pr.ProxyLine??""},{"bindService",pr.BindService??""}
+                    {"proxyLine",pr.ProxyLine??""},{"bindService",pr.BindService??""},
+                    {"orderId",effOrderId},{"renewable",pr.Renewable || (!String.IsNullOrEmpty(effOrderId) && pr.Kind=="proxy")}
                 });
             }
             string patchTone="muted";
-            if(patchState.Text.StartsWith("Пропатчен",StringComparison.Ordinal))patchTone="ok";
-            else if(patchState.ForeColor.R>200)patchTone="warn";
+            if(patchStateCode=="patched")patchTone="ok";
+            else if(patchStateCode=="partial" || patchStateCode=="unsupported" || patchStateCode=="error" || patchState.ForeColor.R>200)patchTone="warn";
 
             var payload=new Dictionary<string,object>{
                 {"page",!String.IsNullOrEmpty(selectedService) && pages.SelectedIndex==0?"service":CurrentPageKey()},
@@ -1102,8 +1117,9 @@ sealed class GuardWindow : Form {
                 {"dnsCleanupVisible",dns.Visible},
                 {"patch",new Dictionary<string,object>{
                     {"status",patchState.Text},{"tone",patchTone},
+                    {"summary",patchSummary},
                     {"error",patchError.Visible?patchError.Text:""},
-                    {"button",patchButton.Text},{"enabled",patchButton.Enabled}
+                    {"button",patchButton.Text},{"enabled",patchButton.Enabled},{"busy",patchBusy}
                 }},
                 {"update",new Dictionary<string,object>{
                     {"available",!String.IsNullOrEmpty(availableVersion)},
@@ -1122,7 +1138,14 @@ sealed class GuardWindow : Form {
                 {"purchases",purchaseList},
                 {"storeProducts",storeCatalog},
                 {"storeBusy",storeBusy},
-                {"storeStatus",storeStatusMessage}
+                {"storeSwitching",storeSwitchingProto},
+                {"storeStatus",storeStatusMessage},
+                {"storeAuth",new Dictionary<string,object>{
+                    {"signedIn",storeAuth!=null && !String.IsNullOrEmpty(storeAuth.Token)},
+                    {"displayName",storeAuth!=null?(storeAuth.DisplayName??""):""},
+                    {"busy",storeAuthBusy},
+                    {"syncing",storeSyncing}
+                }}
             };
             string text=json.Serialize(payload);
             if(!force && text==lastWebPayload)return;
@@ -1148,7 +1171,7 @@ sealed class GuardWindow : Form {
                 if(p=="proxy")pages.SelectedIndex=1;
                 else if(p=="connections"){pages.SelectedIndex=2;nextFlows=DateTime.MinValue;}
                 else if(p=="settings")pages.SelectedIndex=3;
-                else if(p=="store"){pages.SelectedIndex=4;RefreshStoreCatalog();}
+                else if(p=="store"){pages.SelectedIndex=4;RefreshStoreCatalog();if(storeAuth!=null)SyncVectraPurchases(true);}
                 else pages.SelectedIndex=0;
                 SyncWebUi(true);
                 break;
@@ -1185,6 +1208,21 @@ sealed class GuardWindow : Form {
                     if(kv.Key!="type")orderReq[kv.Key]=kv.Value;
                 }
                 CreateStoreOrder(orderReq);
+                break;
+            }
+            case "store-auth-start":
+                StartVectraAuth();
+                break;
+            case "store-auth-sync":
+                SyncVectraPurchases(false);
+                break;
+            case "store-auth-logout":
+                LogoutVectra();
+                break;
+            case "store-switch-protocol":{
+                string oid=msg.ContainsKey("orderId")?Convert.ToString(msg["orderId"]):"";
+                string proto=msg.ContainsKey("protocol")?Convert.ToString(msg["protocol"]):"socks5";
+                SwitchStoreProxyProtocol(oid,proto);
                 break;
             }
             case "connect-purchased":{
@@ -1294,15 +1332,45 @@ sealed class GuardWindow : Form {
                 break;
         }
     }
-    void UpdatePatchUi(string state,string detail,string version,int rc,string action){
-        string suffix=String.IsNullOrEmpty(version)?"":" · Antigravity "+version;
-        bool showError=(action=="patch" || action=="restore") && rc!=0 && (state=="patched" || state=="unpatched");
+    static string FormatPatchTargetsSummary(Dictionary<string,object> report){
+        if(report==null || !report.ContainsKey("targets") || report["targets"]==null)return "";
+        var list=report["targets"] as System.Collections.IEnumerable;
+        if(list==null || list is string)return "";
+        var items=new List<Dictionary<string,object>>();
+        foreach(var item in list){
+            var dict=item as Dictionary<string,object>;
+            if(dict!=null)items.Add(dict);
+        }
+        if(items.Count==0)return "";
+        var parts=new List<string>();
+        foreach(var t in items){
+            string name=t.ContainsKey("name")?Convert.ToString(t["name"]):"";
+            string st=t.ContainsKey("state")?Convert.ToString(t["state"]):"";
+            string ver=t.ContainsKey("version")?Convert.ToString(t["version"]):"";
+            if(String.IsNullOrEmpty(name))continue;
+            if(items.Count==1 && (st=="patched" || st=="unpatched")){
+                parts.Add(String.IsNullOrEmpty(ver)?name:(name+" "+ver));
+                continue;
+            }
+            string mark=st=="patched"?"✓":(st=="unpatched"?"— не пропатчен":(st=="unsupported"?"— не поддерживается":"— ошибка"));
+            parts.Add(name+" "+mark);
+        }
+        return String.Join(" · ",parts);
+    }
+    void UpdatePatchUi(string state,string detail,string version,int rc,string action,string summary){
+        patchStateCode=state;
+        patchSummary=(state=="patched" || state=="partial" || state=="unpatched")?summary:"";
+        string suffix=String.IsNullOrEmpty(version) || !String.IsNullOrEmpty(patchSummary)?"":" · Antigravity "+version;
+        bool showError=(action=="patch" || action=="restore") && rc!=0 && (state=="patched" || state=="partial" || state=="unpatched");
         patchError.Text=showError?(String.IsNullOrEmpty(detail)?"Не удалось выполнить операцию":detail):"";
         patchError.Visible=showError;
         switch(state){
             case "patched":
                 patchState.Text="Пропатчен"+suffix;patchState.ForeColor=Color.FromArgb(32,201,151);
                 patchButton.Text="Восстановить";patchButton.Enabled=true;break;
+            case "partial":
+                patchState.Text="Пропатчен частично"+suffix;patchState.ForeColor=Color.FromArgb(255,169,77);
+                patchButton.Text="Пропатчить";patchButton.Enabled=true;break;
             case "unpatched":
                 patchState.Text="Не пропатчен"+suffix;patchState.ForeColor=muted;
                 patchButton.Text="Пропатчить";patchButton.Enabled=true;break;
@@ -1317,13 +1385,15 @@ sealed class GuardWindow : Form {
                 patchState.ForeColor=Color.FromArgb(255,169,77);
                 patchButton.Text="Повторить";patchButton.Enabled=true;break;
         }
+        SyncWebUi(true);
     }
     async void RunAntigravity(string action){
         if(patchBusy)return;
         patchBusy=true;patchButton.Enabled=false;
         patchError.Visible=false;patchError.Text="";
-        if(action=="status"){patchState.Text="Проверяем…";patchState.ForeColor=muted;}
-        else{patchState.Text=action=="restore"?"Восстанавливаем…":"Патчим…";patchState.ForeColor=muted;}
+        if(action=="status"){patchStateCode="checking";patchState.Text="Проверяем…";patchState.ForeColor=muted;}
+        else{patchStateCode=action=="restore"?"restoring":"working";patchState.Text=action=="restore"?"Восстанавливаем…":"Патчим…";patchState.ForeColor=muted;}
+        SyncWebUi(true);
         string output;
         try{
             output=await Task.Run(()=>{
@@ -1338,7 +1408,7 @@ sealed class GuardWindow : Form {
         }catch(Exception ex){
             output=json.Serialize(new Dictionary<string,object>{{"state","error"},{"detail",ex.Message},{"rc",1}});
         }
-        string state="error",detail="Не удалось разобрать ответ патчера",version="";
+        string state="error",detail="Не удалось разобрать ответ патчера",version="",summary="";
         int rc=1;
         try{
             var report=json.Deserialize<Dictionary<string,object>>(output);
@@ -1347,10 +1417,11 @@ sealed class GuardWindow : Form {
                 detail=report.ContainsKey("detail")?Convert.ToString(report["detail"]):"";
                 version=report.ContainsKey("version")?Convert.ToString(report["version"]):"";
                 rc=report.ContainsKey("rc")?Convert.ToInt32(report["rc"]):0;
+                summary=FormatPatchTargetsSummary(report);
             }
         }catch{}
         patchBusy=false;
-        UpdatePatchUi(state,detail,version,rc,action);
+        UpdatePatchUi(state,detail,version,rc,action,summary);
     }
     TableLayoutPanel StoreMenuRow(Mark mark,Color tint,string title,string subtitle,Label countLabel,EventHandler click){
         var row=new TableLayoutPanel{AutoSize=true,Dock=DockStyle.Fill,ColumnCount=4,Margin=new Padding(0,4,0,4),Cursor=Cursors.Hand,BackColor=Color.Transparent};
@@ -1390,17 +1461,240 @@ sealed class GuardWindow : Form {
         }catch{}
         if(storePurchasesCount!=null)storePurchasesCount.Text=storePurchases.Count>0?storePurchases.Count.ToString():"";
     }
+    void LoadStoreAuth(){
+        storeAuth=null;
+        try{
+            if(File.Exists(savedStoreAuthFile)){
+                byte[] plain=ProtectedData.Unprotect(File.ReadAllBytes(savedStoreAuthFile),null,DataProtectionScope.CurrentUser);
+                var parsed=json.Deserialize<StoreVectraAuth>(Encoding.UTF8.GetString(plain));
+                if(parsed!=null && !String.IsNullOrEmpty(parsed.Token))storeAuth=parsed;
+            }
+        }catch{}
+    }
+    void PersistStoreAuth(){
+        try{
+            if(storeAuth==null || String.IsNullOrEmpty(storeAuth.Token)){
+                if(File.Exists(savedStoreAuthFile))File.Delete(savedStoreAuthFile);
+                return;
+            }
+            Directory.CreateDirectory(Path.GetDirectoryName(savedStoreAuthFile));
+            byte[] data=ProtectedData.Protect(Encoding.UTF8.GetBytes(json.Serialize(storeAuth)),null,DataProtectionScope.CurrentUser);
+            File.WriteAllBytes(savedStoreAuthFile,data);
+        }catch{}
+    }
+    string RunGuardStoreCli(string arguments,string stdinBody=null,string tokenOverride=null,int timeoutMs=20000){
+        var psi=new ProcessStartInfo(Path.Combine(dir,"guard-core.exe"),arguments){
+            UseShellExecute=false,CreateNoWindow=true,
+            RedirectStandardInput=(stdinBody!=null),
+            RedirectStandardOutput=true,RedirectStandardError=true,
+            StandardOutputEncoding=Encoding.UTF8
+        };
+        string tok=tokenOverride ?? (storeAuth!=null?storeAuth.Token:"");
+        if(!String.IsNullOrEmpty(tok))psi.EnvironmentVariables["GUARD_STORE_TOKEN"]=tok;
+        else if(psi.EnvironmentVariables.ContainsKey("GUARD_STORE_TOKEN"))psi.EnvironmentVariables.Remove("GUARD_STORE_TOKEN");
+        using(var p=Process.Start(psi)){
+            if(stdinBody!=null){
+                using(var sw=new StreamWriter(p.StandardInput.BaseStream,new UTF8Encoding(false))){
+                    sw.Write(stdinBody);
+                }
+            }
+            string text=p.StandardOutput.ReadToEnd();
+            p.WaitForExit(timeoutMs);
+            return text;
+        }
+    }
+    static StorePurchaseItem ParseStorePurchaseItem(Dictionary<string,object> it){
+        Func<string,string> gs=k=>it.ContainsKey(k) && it[k]!=null?Convert.ToString(it[k]):"";
+        bool renewable=it.ContainsKey("renewable") && it["renewable"]!=null && Convert.ToBoolean(it["renewable"]);
+        return new StorePurchaseItem{
+            Id=gs("id"),Kind=gs("kind"),Title=gs("title"),Country=gs("country"),
+            ExpiresAt=gs("expiresAt"),ProxyLine=gs("proxyLine"),
+            CardNumber=gs("cardNumber"),CardExp=gs("cardExp"),CardCvc=gs("cardCvc"),
+            BillingAddress=gs("billingAddress"),AccountEmail=gs("accountEmail"),
+            AccountPass=gs("accountPass"),BindService=gs("bindService"),
+            OrderId=gs("orderId"),Renewable=renewable
+        };
+    }
+    void UpsertStorePurchase(StorePurchaseItem item){
+        if(item==null || String.IsNullOrEmpty(item.Id))return;
+        string effOid=!String.IsNullOrEmpty(item.OrderId)?item.OrderId:(item.Id.StartsWith("ord_")?item.Id:"");
+        int idx=storePurchases.FindIndex(x=>x.Id==item.Id || (!String.IsNullOrEmpty(effOid) && (x.OrderId==effOid || x.Id==effOid)));
+        if(idx>=0)storePurchases[idx]=item;
+        else storePurchases.Insert(0,item);
+        PersistStorePurchases();
+    }
+    void MergeCloudPurchases(List<StorePurchaseItem> remote){
+        var merged=new List<StorePurchaseItem>(remote);
+        var seenIds=new HashSet<string>(remote.Select(x=>x.Id??""));
+        var seenOrders=new HashSet<string>(remote.Select(x=>!String.IsNullOrEmpty(x.OrderId)?x.OrderId:(x.Id!=null && x.Id.StartsWith("ord_")?x.Id:"")).Where(s=>!String.IsNullOrEmpty(s)));
+        foreach(var local in storePurchases){
+            if(seenIds.Contains(local.Id??""))continue;
+            string loid=!String.IsNullOrEmpty(local.OrderId)?local.OrderId:(local.Id!=null && local.Id.StartsWith("ord_")?local.Id:"");
+            if(!String.IsNullOrEmpty(loid) && seenOrders.Contains(loid))continue;
+            merged.Add(local);
+        }
+        storePurchases.Clear();
+        storePurchases.AddRange(merged);
+        PersistStorePurchases();
+    }
+    async void StartVectraAuth(){
+        if(storeAuthBusy)return;
+        storeAuthBusy=true;storeStatusMessage="Открываем вход через Vectra ID…";SyncWebUi(true);
+        string output="";
+        try{output=await Task.Run(()=>RunGuardStoreCli("store-auth-start"));}catch{}
+        try{
+            var lines=output.Split(new[]{'\r','\n'},StringSplitOptions.RemoveEmptyEntries);
+            var rep=lines.Length>0?json.Deserialize<Dictionary<string,object>>(lines[lines.Length-1]):null;
+            int rc=rep!=null && rep.ContainsKey("rc")?Convert.ToInt32(rep["rc"]):1;
+            string sid=rep!=null && rep.ContainsKey("sessionId")?Convert.ToString(rep["sessionId"]):"";
+            string url=rep!=null && rep.ContainsKey("authUrl")?Convert.ToString(rep["authUrl"]):"";
+            if(rc!=0 || String.IsNullOrEmpty(sid) || String.IsNullOrEmpty(url)){
+                storeAuthBusy=false;
+                storeStatusMessage=rep!=null && rep.ContainsKey("detail")?Convert.ToString(rep["detail"]):"Не удалось начать вход через Vectra ID.";
+                SyncWebUi(true);
+                return;
+            }
+            try{Process.Start(new ProcessStartInfo(url){UseShellExecute=true});}catch{}
+            storeStatusMessage="Подтвердите вход в браузере…";
+            SyncWebUi(true);
+            StartVectraAuthPolling(sid);
+        }catch{
+            storeAuthBusy=false;storeStatusMessage="Ошибка запуска входа через Vectra ID.";SyncWebUi(true);
+        }
+    }
+    void StartVectraAuthPolling(string sessionId){
+        if(storeAuthPollTimer!=null){storeAuthPollTimer.Stop();storeAuthPollTimer.Dispose();storeAuthPollTimer=null;}
+        storeAuthPollAttempts=0;
+        storeAuthPollTimer=new System.Windows.Forms.Timer{Interval=2500};
+        storeAuthPollTimer.Tick+=async (s,e)=>{
+            storeAuthPollAttempts++;
+            if(storeAuthPollAttempts>120 || IsDisposed){
+                if(storeAuthPollTimer!=null){storeAuthPollTimer.Stop();storeAuthPollTimer.Dispose();storeAuthPollTimer=null;}
+                storeAuthBusy=false;storeStatusMessage="Время входа через Vectra ID истекло.";SyncWebUi(true);
+                return;
+            }
+            try{
+                string output=await Task.Run(()=>RunGuardStoreCli("store-auth-poll "+sessionId));
+                var lines=output.Split(new[]{'\r','\n'},StringSplitOptions.RemoveEmptyEntries);
+                if(lines.Length==0)return;
+                var rep=json.Deserialize<Dictionary<string,object>>(lines[lines.Length-1]);
+                if(rep==null)return;
+                string st=rep.ContainsKey("state")?Convert.ToString(rep["state"]):"";
+                if(st=="authenticated" && rep.ContainsKey("token")){
+                    if(storeAuthPollTimer!=null){storeAuthPollTimer.Stop();storeAuthPollTimer.Dispose();storeAuthPollTimer=null;}
+                    storeAuthBusy=false;
+                    string tok=Convert.ToString(rep["token"]);
+                    long uid=rep.ContainsKey("vectraUserId")?Convert.ToInt64(rep["vectraUserId"]):0;
+                    string dname=rep.ContainsKey("displayName")?Convert.ToString(rep["displayName"]):("Vectra #"+uid);
+                    storeAuth=new StoreVectraAuth{Token=tok,VectraUserId=uid,DisplayName=dname};
+                    PersistStoreAuth();
+                    storeStatusMessage="Вход выполнен: "+dname+". Синхронизируем покупки…";
+                    SyncWebUi(true);
+                    SyncVectraPurchases(false);
+                }else if(st=="expired" || st=="error"){
+                    if(storeAuthPollTimer!=null){storeAuthPollTimer.Stop();storeAuthPollTimer.Dispose();storeAuthPollTimer=null;}
+                    storeAuthBusy=false;
+                    storeStatusMessage=rep.ContainsKey("detail")?Convert.ToString(rep["detail"]):"Вход не завершён.";
+                    SyncWebUi(true);
+                }
+            }catch{}
+        };
+        storeAuthPollTimer.Start();
+    }
+    async void SyncVectraPurchases(bool silent){
+        if(storeAuth==null || String.IsNullOrEmpty(storeAuth.Token) || storeSyncing)return;
+        storeSyncing=true;
+        if(!silent){storeStatusMessage="Синхронизируем покупки с Vectra ID…";SyncWebUi(true);}
+        string tok=storeAuth.Token;
+        var localIds=storePurchases.Select(x=>!String.IsNullOrEmpty(x.OrderId)?x.OrderId:(x.Id!=null && x.Id.StartsWith("ord_")?x.Id:"")).Where(s=>!String.IsNullOrEmpty(s)).Distinct().ToList();
+        string output="";
+        try{
+            output=await Task.Run(()=>{
+                if(localIds.Count>0){
+                    string claimBody=json.Serialize(new Dictionary<string,object>{{"orderIds",localIds}});
+                    try{RunGuardStoreCli("store-claim -",claimBody,tok,15000);}catch{}
+                }
+                return RunGuardStoreCli("store-purchases",null,tok,15000);
+            });
+        }catch{}
+        storeSyncing=false;
+        try{
+            var lines=output.Split(new[]{'\r','\n'},StringSplitOptions.RemoveEmptyEntries);
+            var rep=lines.Length>0?json.Deserialize<Dictionary<string,object>>(lines[lines.Length-1]):null;
+            if(rep==null){
+                if(!silent){storeStatusMessage="Не удалось загрузить покупки.";SyncWebUi(true);}
+                return;
+            }
+            if(rep.ContainsKey("unauthorized") && Convert.ToBoolean(rep["unauthorized"])){
+                storeAuth=null;PersistStoreAuth();
+                if(!silent){storeStatusMessage="Сессия Vectra ID истекла — войдите снова.";}
+                SyncWebUi(true);
+                return;
+            }
+            int rc=rep.ContainsKey("rc")?Convert.ToInt32(rep["rc"]):1;
+            if(rc==0){
+                var remote=new List<StorePurchaseItem>();
+                var arr=rep.ContainsKey("items")?rep["items"] as System.Collections.ArrayList:null;
+                if(arr!=null){
+                    foreach(var el in arr){
+                        var d=el as Dictionary<string,object>;
+                        if(d!=null)remote.Add(ParseStorePurchaseItem(d));
+                    }
+                }
+                MergeCloudPurchases(remote);
+                if(!silent)storeStatusMessage=remote.Count==0?"Синхронизировано с Vectra ID.":"Восстановлено покупок: "+remote.Count+".";
+                SyncWebUi(true);
+            }else if(!silent){
+                storeStatusMessage=rep.ContainsKey("detail")?Convert.ToString(rep["detail"]):"Ошибка синхронизации.";
+                SyncWebUi(true);
+            }
+        }catch{
+            if(!silent){storeStatusMessage="Ошибка синхронизации.";SyncWebUi(true);}
+        }
+    }
+    void LogoutVectra(){
+        string tok=storeAuth!=null?storeAuth.Token:"";
+        storeAuth=null;PersistStoreAuth();
+        storeStatusMessage="Вы вышли из Vectra ID. Локальные покупки сохранены.";
+        SyncWebUi(true);
+        if(!String.IsNullOrEmpty(tok)){
+            Task.Run(()=>{try{RunGuardStoreCli("store-logout",null,tok,8000);}catch{}});
+        }
+    }
+    async void SwitchStoreProxyProtocol(string orderId,string protocol){
+        if(storeSwitchingProto || String.IsNullOrEmpty(orderId))return;
+        storeSwitchingProto=true;
+        storeStatusMessage="Переключаем протокол на "+protocol.ToUpperInvariant()+"…";
+        SyncWebUi(true);
+        string body=json.Serialize(new Dictionary<string,object>{{"orderId",orderId},{"protocol",protocol}});
+        string output="";
+        try{output=await Task.Run(()=>RunGuardStoreCli("store-switch-protocol -",body,null,30000));}catch{}
+        storeSwitchingProto=false;
+        try{
+            var lines=output.Split(new[]{'\r','\n'},StringSplitOptions.RemoveEmptyEntries);
+            var rep=lines.Length>0?json.Deserialize<Dictionary<string,object>>(lines[lines.Length-1]):null;
+            int rc=rep!=null && rep.ContainsKey("rc")?Convert.ToInt32(rep["rc"]):1;
+            if(rc==0 && rep.ContainsKey("item") && rep["item"] is Dictionary<string,object>){
+                var updated=ParseStorePurchaseItem((Dictionary<string,object>)rep["item"]);
+                UpsertStorePurchase(updated);
+                storeStatusMessage="Протокол переключён на "+protocol.ToUpperInvariant()+".";
+                SyncWebUi(true);
+                if(!String.IsNullOrEmpty(updated.ProxyLine)){
+                    AddPurchasedProxy(updated.Country,updated.ProxyLine,updated.BindService);
+                }
+            }else{
+                storeStatusMessage=rep!=null && rep.ContainsKey("detail") && !String.IsNullOrEmpty(Convert.ToString(rep["detail"]))
+                    ?Convert.ToString(rep["detail"]):"Не удалось переключить протокол (лимит 1 раз в месяц).";
+                SyncWebUi(true);
+            }
+        }catch{
+            storeStatusMessage="Ошибка переключения протокола.";
+            SyncWebUi(true);
+        }
+    }
     async void RefreshStoreCatalog(){
         try{
-            string output=await Task.Run(()=>{
-                var psi=new ProcessStartInfo(Path.Combine(dir,"guard-core.exe"),"store-catalog"){
-                    UseShellExecute=false,CreateNoWindow=true,RedirectStandardOutput=true,RedirectStandardError=true,StandardOutputEncoding=Encoding.UTF8};
-                using(var p=Process.Start(psi)){
-                    string text=p.StandardOutput.ReadToEnd();
-                    p.WaitForExit(15000);
-                    return text;
-                }
-            });
+            string output=await Task.Run(()=>RunGuardStoreCli("store-catalog",null,null,15000));
             var lines=output.Split(new[]{'\r','\n'},StringSplitOptions.RemoveEmptyEntries);
             if(lines.Length==0)return;
             var rep=json.Deserialize<Dictionary<string,object>>(lines[lines.Length-1]);
@@ -1426,19 +1720,7 @@ sealed class GuardWindow : Form {
         string body=json.Serialize(payload);
         string output="";
         try{
-            output=await Task.Run(()=>{
-                var psi=new ProcessStartInfo(Path.Combine(dir,"guard-core.exe"),"store-order -"){
-                    UseShellExecute=false,CreateNoWindow=true,RedirectStandardInput=true,RedirectStandardOutput=true,RedirectStandardError=true,
-                    StandardOutputEncoding=Encoding.UTF8};
-                using(var p=Process.Start(psi)){
-                    using(var sw=new StreamWriter(p.StandardInput.BaseStream,new UTF8Encoding(false))){
-                        sw.Write(body);
-                    }
-                    string text=p.StandardOutput.ReadToEnd();
-                    p.WaitForExit(20000);
-                    return text;
-                }
-            });
+            output=await Task.Run(()=>RunGuardStoreCli("store-order -",body,null,20000));
         }catch(Exception ex){
             output=json.Serialize(new Dictionary<string,object>{{"state","error"},{"detail",ex.Message},{"rc",1}});
         }
@@ -1477,15 +1759,7 @@ sealed class GuardWindow : Form {
                 return;
             }
             try{
-                string output=await Task.Run(()=>{
-                    var psi=new ProcessStartInfo(Path.Combine(dir,"guard-core.exe"),"store-poll "+orderId){
-                        UseShellExecute=false,CreateNoWindow=true,RedirectStandardOutput=true,RedirectStandardError=true,StandardOutputEncoding=Encoding.UTF8};
-                    using(var p=Process.Start(psi)){
-                        string text=p.StandardOutput.ReadToEnd();
-                        p.WaitForExit(15000);
-                        return text;
-                    }
-                });
+                string output=await Task.Run(()=>RunGuardStoreCli("store-poll "+orderId,null,null,15000));
                 var lines=output.Split(new[]{'\r','\n'},StringSplitOptions.RemoveEmptyEntries);
                 if(lines.Length==0)return;
                 var rep=json.Deserialize<Dictionary<string,object>>(lines[lines.Length-1]);
@@ -1493,19 +1767,8 @@ sealed class GuardWindow : Form {
                 string st=rep.ContainsKey("state")?Convert.ToString(rep["state"]):"";
                 if(st=="paid" && rep.ContainsKey("item") && rep["item"] is Dictionary<string,object>){
                     if(storePollTimer!=null){storePollTimer.Stop();storePollTimer.Dispose();storePollTimer=null;}
-                    var it=(Dictionary<string,object>)rep["item"];
-                    Func<string,string> gs=k=>it.ContainsKey(k) && it[k]!=null?Convert.ToString(it[k]):"";
-                    var item=new StorePurchaseItem{
-                        Id=gs("id"),Kind=gs("kind"),Title=gs("title"),Country=gs("country"),
-                        ExpiresAt=gs("expiresAt"),ProxyLine=gs("proxyLine"),
-                        CardNumber=gs("cardNumber"),CardExp=gs("cardExp"),CardCvc=gs("cardCvc"),
-                        BillingAddress=gs("billingAddress"),AccountEmail=gs("accountEmail"),
-                        AccountPass=gs("accountPass"),BindService=gs("bindService")
-                    };
-                    if(!storePurchases.Any(x=>x.Id==item.Id)){
-                        storePurchases.Insert(0,item);
-                        PersistStorePurchases();
-                    }
+                    var item=ParseStorePurchaseItem((Dictionary<string,object>)rep["item"]);
+                    UpsertStorePurchase(item);
                     storePendingOrderId="";
                     storeStatusMessage="Готово! Сохранено в «Мои покупки».";
                     currentStoreDetail="purchases";

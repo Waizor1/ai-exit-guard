@@ -12,7 +12,10 @@ import (
 	"time"
 )
 
-const defaultStoreBaseURL = "https://api-app.vectra-pro.net/v1/guard"
+const (
+	primaryStoreBaseURL  = "https://pay.vectra-pro.net/api/v1/guard"
+	fallbackStoreBaseURL = "https://api-app.vectra-pro.net/v1/guard"
+)
 
 type storeCatalogReport struct {
 	State    string         `json:"state"` // "live" | "soon" | "error"
@@ -57,13 +60,118 @@ type storePurchased struct {
 	AccountEmail   string `json:"accountEmail,omitempty"`
 	AccountPass    string `json:"accountPass,omitempty"`
 	BindService    string `json:"bindService,omitempty"`
+	OrderID        string `json:"orderId,omitempty"`
+	Renewable      bool   `json:"renewable,omitempty"`
+}
+
+type storeAuthStartReport struct {
+	SessionID     string `json:"sessionId,omitempty"`
+	AuthURL       string `json:"authUrl,omitempty"`
+	ExpiresInSecs int    `json:"expiresInSecs,omitempty"`
+	Detail        string `json:"detail,omitempty"`
+	Rc            int    `json:"rc"`
+}
+
+type storeAuthPollReport struct {
+	State        string `json:"state"` // "pending" | "authenticated" | "expired" | "error"
+	Token        string `json:"token,omitempty"`
+	VectraUserID int64  `json:"vectraUserId,omitempty"`
+	DisplayName  string `json:"displayName,omitempty"`
+	Detail       string `json:"detail,omitempty"`
+	Rc           int    `json:"rc"`
+}
+
+type storeMeReport struct {
+	Authenticated bool   `json:"authenticated"`
+	VectraUserID  int64  `json:"vectraUserId,omitempty"`
+	DisplayName   string `json:"displayName,omitempty"`
+	Detail        string `json:"detail,omitempty"`
+	Rc            int    `json:"rc"`
+}
+
+type storePurchasesReport struct {
+	VectraUserID int64            `json:"vectraUserId,omitempty"`
+	DisplayName  string           `json:"displayName,omitempty"`
+	Items        []storePurchased `json:"items,omitempty"`
+	Unauthorized bool             `json:"unauthorized,omitempty"`
+	Detail       string           `json:"detail,omitempty"`
+	Rc           int              `json:"rc"`
+}
+
+type storeClaimReport struct {
+	OK      bool   `json:"ok"`
+	Claimed int    `json:"claimed"`
+	Detail  string `json:"detail,omitempty"`
+	Rc      int    `json:"rc"`
+}
+
+func storeBaseURLs() []string {
+	if custom := strings.TrimSpace(os.Getenv("AI_GUARD_STORE_URL")); custom != "" {
+		return []string{strings.TrimRight(custom, "/")}
+	}
+	return []string{primaryStoreBaseURL, fallbackStoreBaseURL}
 }
 
 func storeBaseURL() string {
-	if custom := strings.TrimSpace(os.Getenv("AI_GUARD_STORE_URL")); custom != "" {
-		return strings.TrimRight(custom, "/")
+	return storeBaseURLs()[0]
+}
+
+func storeAuthToken() string {
+	return strings.TrimSpace(os.Getenv("GUARD_STORE_TOKEN"))
+}
+
+// storeDoRequest tries the geo-split Vectra Pay edge first and transparently fails over
+// to api-app.vectra-pro.net on network error, timeout, or 5xx so Russian and EU users
+// stay resilient even if one edge hiccups.
+func storeDoRequest(ctx context.Context, method, path string, payload []byte, timeout time.Duration) (int, []byte, error) {
+	urls := storeBaseURLs()
+	token := storeAuthToken()
+	var lastErr error
+	var lastStatus int
+	var lastBody []byte
+
+	for idx, base := range urls {
+		var bodyReader io.Reader
+		if payload != nil {
+			bodyReader = bytes.NewReader(payload)
+		}
+		req, err := http.NewRequestWithContext(ctx, method, base+path, bodyReader)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		req.Header.Set("User-Agent", "AI-Exit-Guard")
+		req.Header.Set("Accept", "application/json")
+		if payload != nil {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		if token != "" {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
+
+		resp, err := (&http.Client{Timeout: timeout}).Do(req)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		body, readErr := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+		resp.Body.Close()
+		if readErr != nil {
+			lastErr = readErr
+			continue
+		}
+		lastStatus = resp.StatusCode
+		lastBody = body
+		if resp.StatusCode >= 500 && idx+1 < len(urls) {
+			lastErr = fmt.Errorf("HTTP %d", resp.StatusCode)
+			continue
+		}
+		return resp.StatusCode, body, nil
 	}
-	return defaultStoreBaseURL
+	if lastStatus > 0 {
+		return lastStatus, lastBody, nil
+	}
+	return 0, nil, lastErr
 }
 
 func defaultStoreProducts() []storeProduct {
@@ -94,22 +202,8 @@ func defaultStoreProducts() []storeProduct {
 }
 
 func storeFetchCatalog(ctx context.Context) storeCatalogReport {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, storeBaseURL()+"/catalog", nil)
-	if err != nil {
-		return storeCatalogReport{State: "soon", Products: defaultStoreProducts(), Rc: 0}
-	}
-	req.Header.Set("User-Agent", "AI-Exit-Guard")
-	req.Header.Set("Accept", "application/json")
-	resp, err := (&http.Client{Timeout: 8 * time.Second}).Do(req)
-	if err != nil {
-		return storeCatalogReport{State: "soon", Products: defaultStoreProducts(), Rc: 0}
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return storeCatalogReport{State: "soon", Products: defaultStoreProducts(), Rc: 0}
-	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if err != nil {
+	status, body, err := storeDoRequest(ctx, http.MethodGet, "/catalog", nil, 8*time.Second)
+	if err != nil || status != http.StatusOK {
 		return storeCatalogReport{State: "soon", Products: defaultStoreProducts(), Rc: 0}
 	}
 	var parsed struct {
@@ -133,27 +227,26 @@ func storeFetchCatalog(ctx context.Context) storeCatalogReport {
 }
 
 func storeCreateOrder(ctx context.Context, payload []byte) storeOrderReport {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, storeBaseURL()+"/orders", bytes.NewReader(payload))
-	if err != nil {
-		return storeOrderReport{State: "error", Detail: err.Error(), Rc: 1}
-	}
-	req.Header.Set("User-Agent", "AI-Exit-Guard")
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Accept", "application/json")
-	resp, err := (&http.Client{Timeout: 15 * time.Second}).Do(req)
+	status, body, err := storeDoRequest(ctx, http.MethodPost, "/orders", payload, 15*time.Second)
 	if err != nil {
 		return storeOrderReport{State: "soon", Detail: "Сервис оплаты скоро заработает.", Rc: 1}
 	}
-	defer resp.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if err != nil {
-		return storeOrderReport{State: "error", Detail: err.Error(), Rc: 1}
-	}
-	if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusServiceUnavailable {
+	if status == http.StatusNotFound || status == http.StatusServiceUnavailable {
+		var rep storeOrderReport
+		if json.Unmarshal(body, &rep) == nil && rep.Detail != "" {
+			rep.Rc = 1
+			return rep
+		}
 		return storeOrderReport{State: "soon", Detail: "Сервис оплаты скоро заработает.", Rc: 1}
 	}
-	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated {
-		return storeOrderReport{State: "error", Detail: fmt.Sprintf("Сервер ответил %s", resp.Status), Rc: 1}
+	if status != http.StatusOK && status != http.StatusCreated {
+		var rep storeOrderReport
+		if json.Unmarshal(body, &rep) == nil && rep.Detail != "" {
+			rep.State = "error"
+			rep.Rc = 1
+			return rep
+		}
+		return storeOrderReport{State: "error", Detail: fmt.Sprintf("Сервер ответил HTTP %d", status), Rc: 1}
 	}
 	var report storeOrderReport
 	if err := json.Unmarshal(body, &report); err != nil || report.OrderID == "" {
@@ -171,23 +264,12 @@ func storePollOrder(ctx context.Context, orderID string) storeOrderReport {
 	if cleanID == "" || strings.ContainsAny(cleanID, "/\\?# ") {
 		return storeOrderReport{State: "error", Detail: "Некорректный номер заказа.", Rc: 1}
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, storeBaseURL()+"/orders/"+cleanID, nil)
+	status, body, err := storeDoRequest(ctx, http.MethodGet, "/orders/"+cleanID, nil, 15*time.Second)
 	if err != nil {
 		return storeOrderReport{State: "error", Detail: err.Error(), Rc: 1}
 	}
-	req.Header.Set("User-Agent", "AI-Exit-Guard")
-	req.Header.Set("Accept", "application/json")
-	resp, err := (&http.Client{Timeout: 15 * time.Second}).Do(req)
-	if err != nil {
-		return storeOrderReport{State: "error", Detail: err.Error(), Rc: 1}
-	}
-	defer resp.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if err != nil {
-		return storeOrderReport{State: "error", Detail: err.Error(), Rc: 1}
-	}
-	if resp.StatusCode != http.StatusOK {
-		return storeOrderReport{State: "error", Detail: fmt.Sprintf("Сервер ответил %s", resp.Status), Rc: 1}
+	if status != http.StatusOK {
+		return storeOrderReport{State: "error", Detail: fmt.Sprintf("Сервер ответил HTTP %d", status), Rc: 1}
 	}
 	var report storeOrderReport
 	if err := json.Unmarshal(body, &report); err != nil || report.State == "" {
@@ -198,21 +280,181 @@ func storePollOrder(ctx context.Context, orderID string) storeOrderReport {
 	return report
 }
 
+func storeSwitchProtocol(ctx context.Context, payload []byte) storeOrderReport {
+	var req struct {
+		OrderID  string `json:"orderId"`
+		Protocol string `json:"protocol"`
+	}
+	if err := json.Unmarshal(payload, &req); err != nil {
+		return storeOrderReport{State: "error", Detail: "Некорректные параметры смены протокола.", Rc: 1}
+	}
+	cleanID := strings.TrimSpace(req.OrderID)
+	proto := strings.ToLower(strings.TrimSpace(req.Protocol))
+	if cleanID == "" || strings.ContainsAny(cleanID, "/\\?# ") || (proto != "socks5" && proto != "http") {
+		return storeOrderReport{State: "error", Detail: "Некорректный заказ или протокол.", Rc: 1}
+	}
+	bodyBytes, _ := json.Marshal(map[string]string{"protocol": proto})
+	status, body, err := storeDoRequest(ctx, http.MethodPost, "/orders/"+cleanID+"/protocol", bodyBytes, 30*time.Second)
+	if err != nil {
+		return storeOrderReport{State: "error", Detail: err.Error(), Rc: 1}
+	}
+	var report storeOrderReport
+	if err := json.Unmarshal(body, &report); err != nil {
+		return storeOrderReport{State: "error", Detail: fmt.Sprintf("Сервер ответил HTTP %d", status), Rc: 1}
+	}
+	if status != http.StatusOK || report.Item == nil {
+		if report.Detail == "" {
+			report.Detail = "Не удалось переключить протокол."
+		}
+		report.State = "error"
+		report.Rc = 1
+		return report
+	}
+	report.OrderID = cleanID
+	report.Rc = 0
+	return report
+}
+
+func storeAuthStart(ctx context.Context) storeAuthStartReport {
+	status, body, err := storeDoRequest(ctx, http.MethodPost, "/auth/start", []byte("{}"), 12*time.Second)
+	if err != nil {
+		return storeAuthStartReport{Detail: "Не удалось начать вход через Vectra ID.", Rc: 1}
+	}
+	if status != http.StatusOK && status != http.StatusCreated {
+		return storeAuthStartReport{Detail: fmt.Sprintf("Сервер входа ответил HTTP %d", status), Rc: 1}
+	}
+	var rep storeAuthStartReport
+	if err := json.Unmarshal(body, &rep); err != nil || rep.SessionID == "" || rep.AuthURL == "" {
+		return storeAuthStartReport{Detail: "Некорректный ответ сервера входа.", Rc: 1}
+	}
+	rep.Rc = 0
+	return rep
+}
+
+func storeAuthPoll(ctx context.Context, sessionID string) storeAuthPollReport {
+	cleanID := strings.TrimSpace(sessionID)
+	if cleanID == "" || strings.ContainsAny(cleanID, "/\\?# ") {
+		return storeAuthPollReport{State: "error", Detail: "Некорректная сессия входа.", Rc: 1}
+	}
+	status, body, err := storeDoRequest(ctx, http.MethodGet, "/auth/poll/"+cleanID, nil, 12*time.Second)
+	if err != nil {
+		return storeAuthPollReport{State: "error", Detail: err.Error(), Rc: 1}
+	}
+	if status != http.StatusOK {
+		return storeAuthPollReport{State: "error", Detail: fmt.Sprintf("HTTP %d", status), Rc: 1}
+	}
+	var rep storeAuthPollReport
+	if err := json.Unmarshal(body, &rep); err != nil || rep.State == "" {
+		return storeAuthPollReport{State: "error", Detail: "Некорректный статус входа.", Rc: 1}
+	}
+	rep.Rc = 0
+	return rep
+}
+
+func storeGetMe(ctx context.Context) storeMeReport {
+	if storeAuthToken() == "" {
+		return storeMeReport{Authenticated: false, Rc: 0}
+	}
+	status, body, err := storeDoRequest(ctx, http.MethodGet, "/me", nil, 10*time.Second)
+	if err != nil {
+		return storeMeReport{Authenticated: false, Detail: err.Error(), Rc: 1}
+	}
+	if status == http.StatusUnauthorized {
+		return storeMeReport{Authenticated: false, Detail: "unauthorized", Rc: 0}
+	}
+	if status != http.StatusOK {
+		return storeMeReport{Authenticated: false, Detail: fmt.Sprintf("HTTP %d", status), Rc: 1}
+	}
+	var rep storeMeReport
+	if err := json.Unmarshal(body, &rep); err != nil {
+		return storeMeReport{Authenticated: false, Detail: err.Error(), Rc: 1}
+	}
+	rep.Authenticated = rep.VectraUserID > 0
+	rep.Rc = 0
+	return rep
+}
+
+func storeFetchPurchases(ctx context.Context) storePurchasesReport {
+	if storeAuthToken() == "" {
+		return storePurchasesReport{Unauthorized: true, Detail: "unauthorized", Rc: 1}
+	}
+	status, body, err := storeDoRequest(ctx, http.MethodGet, "/me/purchases", nil, 15*time.Second)
+	if err != nil {
+		return storePurchasesReport{Detail: err.Error(), Rc: 1}
+	}
+	if status == http.StatusUnauthorized {
+		return storePurchasesReport{Unauthorized: true, Detail: "unauthorized", Rc: 1}
+	}
+	if status != http.StatusOK {
+		return storePurchasesReport{Detail: fmt.Sprintf("HTTP %d", status), Rc: 1}
+	}
+	var rep storePurchasesReport
+	if err := json.Unmarshal(body, &rep); err != nil {
+		return storePurchasesReport{Detail: err.Error(), Rc: 1}
+	}
+	rep.Rc = 0
+	return rep
+}
+
+func storeClaimOrders(ctx context.Context, payload []byte) storeClaimReport {
+	if storeAuthToken() == "" {
+		return storeClaimReport{OK: false, Detail: "unauthorized", Rc: 1}
+	}
+	status, body, err := storeDoRequest(ctx, http.MethodPost, "/me/claim", payload, 15*time.Second)
+	if err != nil {
+		return storeClaimReport{OK: false, Detail: err.Error(), Rc: 1}
+	}
+	if status != http.StatusOK {
+		return storeClaimReport{OK: false, Detail: fmt.Sprintf("HTTP %d", status), Rc: 1}
+	}
+	var rep storeClaimReport
+	if err := json.Unmarshal(body, &rep); err != nil {
+		return storeClaimReport{OK: false, Detail: err.Error(), Rc: 1}
+	}
+	rep.Rc = 0
+	return rep
+}
+
+func storeLogout(ctx context.Context) storeClaimReport {
+	if storeAuthToken() == "" {
+		return storeClaimReport{OK: true, Rc: 0}
+	}
+	_, _, _ = storeDoRequest(ctx, http.MethodPost, "/auth/logout", []byte("{}"), 8*time.Second)
+	return storeClaimReport{OK: true, Rc: 0}
+}
+
+func readArgOrStdin(arg string) []byte {
+	if strings.TrimSpace(arg) == "-" {
+		if stdinBytes, err := io.ReadAll(io.LimitReader(os.Stdin, 1<<20)); err == nil {
+			return stdinBytes
+		}
+	}
+	return []byte(arg)
+}
+
 func storeCommand(ctx context.Context, action, arg string) int {
 	var out any
 	switch action {
 	case "catalog":
 		out = storeFetchCatalog(ctx)
 	case "order":
-		payload := []byte(arg)
-		if strings.TrimSpace(arg) == "-" {
-			if stdinBytes, err := io.ReadAll(io.LimitReader(os.Stdin, 1<<20)); err == nil {
-				payload = stdinBytes
-			}
-		}
-		out = storeCreateOrder(ctx, payload)
+		out = storeCreateOrder(ctx, readArgOrStdin(arg))
 	case "poll":
 		out = storePollOrder(ctx, arg)
+	case "switch-protocol":
+		out = storeSwitchProtocol(ctx, readArgOrStdin(arg))
+	case "auth-start":
+		out = storeAuthStart(ctx)
+	case "auth-poll":
+		out = storeAuthPoll(ctx, arg)
+	case "me":
+		out = storeGetMe(ctx)
+	case "purchases":
+		out = storeFetchPurchases(ctx)
+	case "claim":
+		out = storeClaimOrders(ctx, readArgOrStdin(arg))
+	case "logout":
+		out = storeLogout(ctx)
 	default:
 		fmt.Fprintln(os.Stderr, "unknown store action:", action)
 		return 2

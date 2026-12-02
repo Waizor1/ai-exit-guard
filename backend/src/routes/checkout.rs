@@ -1,21 +1,64 @@
 use crate::countries;
 use crate::db::{is_expired_iso, GuardOrderRow};
-use crate::fulfill::{AppState, NormalizedOrderOptions};
+use crate::fulfill::{AppState, NormalizedOrderOptions, StorePurchased};
+use crate::payments::PaymentMethodInfo;
 use crate::pricing::format_rub;
 use axum::{
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::StatusCode,
-    response::{Html, IntoResponse},
+    response::{Html, IntoResponse, Redirect},
     Json,
 };
+use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 
 #[derive(Debug, Deserialize)]
 pub struct StartPaymentRequest {
+    #[serde(default, alias = "method")]
     pub provider: String,
     #[serde(default)]
     pub email: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct CheckoutQuery {
+    #[serde(default)]
+    pub returned: Option<String>,
+    #[serde(default)]
+    pub failed: Option<String>,
+    #[serde(default)]
+    pub paid: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct CheckoutInfoResponse {
+    #[serde(rename = "orderId")]
+    pub order_id: String,
+    #[serde(rename = "shortCode")]
+    pub short_code: String,
+    #[serde(rename = "productId")]
+    pub product_id: String,
+    pub title: String,
+    pub subtitle: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub country: Option<String>,
+    #[serde(rename = "countryIso2", skip_serializing_if = "Option::is_none")]
+    pub country_iso2: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub months: Option<u32>,
+    #[serde(rename = "amountRub")]
+    pub amount_rub: i64,
+    pub state: String,
+    #[serde(rename = "expiresAt")]
+    pub expires_at: String,
+    #[serde(rename = "remainingSecs")]
+    pub remaining_secs: i64,
+    #[serde(rename = "dryRun")]
+    pub dry_run: bool,
+    pub methods: Vec<PaymentMethodInfo>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub item: Option<StorePurchased>,
 }
 
 #[derive(Debug, Serialize)]
@@ -27,15 +70,60 @@ pub struct StartPaymentResponse {
     pub error: Option<String>,
 }
 
+fn sanitize_query_flag(val: Option<String>) -> Option<String> {
+    let v = val?;
+    let trimmed = v.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 16
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
 pub async fn checkout_page(
     State(state): State<AppState>,
     Path(order_id): Path<String>,
+    Query(q): Query<CheckoutQuery>,
 ) -> impl IntoResponse {
+    // When the branded Vectra Pay checkout origin (`https://pay.vectra-pro.net/guard`) is configured,
+    // redirect legacy `/v1/guard/checkout/{id}` links cleanly onto it.
+    if let Some(base) = &state.cfg.checkout_public_base_url {
+        if order_id.is_empty()
+            || order_id.len() > 96
+            || !order_id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        {
+            return (StatusCode::BAD_REQUEST, Html(render_not_found_html(&order_id))).into_response();
+        }
+        let mut target = format!("{}/{order_id}", base.trim_end_matches('/'));
+        let mut qs = Vec::new();
+        if let Some(v) = sanitize_query_flag(q.returned) {
+            qs.push(format!("returned={v}"));
+        }
+        if let Some(v) = sanitize_query_flag(q.failed) {
+            qs.push(format!("failed={v}"));
+        }
+        if let Some(v) = sanitize_query_flag(q.paid) {
+            qs.push(format!("paid={v}"));
+        }
+        if !qs.is_empty() {
+            target.push('?');
+            target.push_str(&qs.join("&"));
+        }
+        return Redirect::temporary(&target).into_response();
+    }
+
     let Some(mut order) = state.db.get_guard_order(&order_id).await.ok().flatten() else {
         return (
             StatusCode::NOT_FOUND,
             Html(render_not_found_html(&order_id)),
-        );
+        )
+            .into_response();
     };
 
     if order.state == "awaiting_payment" && order.provider_payment_id.is_some() {
@@ -50,7 +138,75 @@ pub async fn checkout_page(
     }
 
     let html = render_checkout_html(&state, &order);
-    (StatusCode::OK, Html(html))
+    (StatusCode::OK, Html(html)).into_response()
+}
+
+/// JSON checkout state consumed by the flagship React checkout at `https://pay.vectra-pro.net/guard/{orderId}`.
+pub async fn checkout_info(
+    State(state): State<AppState>,
+    Path(order_id): Path<String>,
+) -> impl IntoResponse {
+    let Some(mut order) = state.db.get_guard_order(&order_id).await.ok().flatten() else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({"error": "order_not_found"})),
+        );
+    };
+
+    if order.state == "awaiting_payment" && order.provider_payment_id.is_some() {
+        if let Ok(updated) = state.poll_payment_and_maybe_fulfill(&order).await {
+            order = updated;
+        }
+    }
+
+    if order.state == "awaiting_payment" && is_expired_iso(&order.expires_at) {
+        let _ = state.db.mark_order_expired(&order.order_id).await;
+        order.state = "expired".to_string();
+    }
+
+    let (title, subtitle) = describe_order(&order);
+    let opts: NormalizedOrderOptions =
+        serde_json::from_str(&order.options_json).unwrap_or_default();
+    let country_ru = opts.country_iso2.as_deref().map(countries::display_ru);
+    let remaining_secs = chrono::DateTime::parse_from_rfc3339(&order.expires_at)
+        .map(|dt| (dt.with_timezone(&Utc) - Utc::now()).num_seconds().max(0))
+        .unwrap_or(0);
+    let short_code = order
+        .order_id
+        .strip_prefix("ord_")
+        .unwrap_or(&order.order_id)
+        .chars()
+        .take(6)
+        .collect::<String>()
+        .to_ascii_uppercase();
+    let methods = state.payments.enabled_methods_for_amount(order.amount_rub);
+    let item = if order.state == "fulfilled" {
+        state.decrypt_delivered_item(&order).ok().flatten()
+    } else {
+        None
+    };
+
+    (
+        StatusCode::OK,
+        Json(serde_json::to_value(CheckoutInfoResponse {
+            order_id: order.order_id,
+            short_code,
+            product_id: order.product_id,
+            title,
+            subtitle,
+            country: country_ru,
+            country_iso2: opts.country_iso2,
+            months: opts.months,
+            amount_rub: order.amount_rub,
+            state: order.state,
+            expires_at: order.expires_at,
+            remaining_secs,
+            dry_run: state.cfg.dry_run,
+            methods,
+            item,
+        })
+        .unwrap_or_default()),
+    )
 }
 
 pub async fn start_payment(
@@ -96,10 +252,7 @@ pub async fn start_payment(
     if state.cfg.dry_run && req.provider == "dry_run" {
         let _ = state.db.mark_order_paid(&order.order_id).await;
         let _ = state.fulfill_order(&order.order_id).await;
-        let done_url = format!(
-            "{}/v1/guard/checkout/{}?paid=1",
-            state.cfg.public_base_url, order.order_id
-        );
+        let done_url = format!("{}?paid=1", state.cfg.checkout_url(&order.order_id));
         return (
             StatusCode::OK,
             Json(StartPaymentResponse {
@@ -110,32 +263,32 @@ pub async fn start_payment(
         );
     }
 
-    // Reuse existing active payment URL if the user clicked the same provider twice.
-    if order.payment_provider.as_deref() == Some(req.provider.as_str()) {
-        if let Some(existing_url) = order.provider_payment_url.as_deref() {
-            return (
-                StatusCode::OK,
-                Json(StartPaymentResponse {
-                    ok: true,
-                    payment_url: Some(existing_url.to_string()),
-                    error: None,
-                }),
-            );
+    // Reuse existing active payment URL only if the exact same primary provider matches.
+    let chain = state
+        .payments
+        .provider_chain_for_method(&req.provider, order.amount_rub);
+    if let Some(first_provider) = chain.first().copied() {
+        if order.payment_provider.as_deref() == Some(first_provider) {
+            if let Some(existing_url) = order.provider_payment_url.as_deref() {
+                return (
+                    StatusCode::OK,
+                    Json(StartPaymentResponse {
+                        ok: true,
+                        payment_url: Some(existing_url.to_string()),
+                        error: None,
+                    }),
+                );
+            }
         }
     }
 
-    let return_url = format!(
-        "{}/v1/guard/checkout/{}?returned=1",
-        state.cfg.public_base_url, order.order_id
-    );
-    let fail_url = format!(
-        "{}/v1/guard/checkout/{}?failed=1",
-        state.cfg.public_base_url, order.order_id
-    );
+    let base_checkout = state.cfg.checkout_url(&order.order_id);
+    let return_url = format!("{base_checkout}?returned=1");
+    let fail_url = format!("{base_checkout}?failed=1");
 
     match state
         .payments
-        .create_payment(
+        .create_payment_with_failover(
             &req.provider,
             &order.order_id,
             order.amount_rub,
@@ -146,7 +299,7 @@ pub async fn start_payment(
         .await
     {
         Ok(created) => {
-            if let Err(e) = state
+            match state
                 .db
                 .attach_payment_session(
                     &order.order_id,
@@ -157,7 +310,33 @@ pub async fn start_payment(
                 )
                 .await
             {
-                warn!(order_id = %order.order_id, error = %e, "failed to save payment session");
+                Ok(true) => {}
+                Ok(false) => {
+                    warn!(
+                        order_id = %order.order_id,
+                        provider = %created.provider,
+                        "attach_payment_session updated 0 rows (order state changed concurrently)"
+                    );
+                    return (
+                        StatusCode::CONFLICT,
+                        Json(StartPaymentResponse {
+                            ok: false,
+                            payment_url: None,
+                            error: Some("Этот заказ уже оплачен или истёк.".into()),
+                        }),
+                    );
+                }
+                Err(e) => {
+                    warn!(order_id = %order.order_id, error = %e, "failed to save payment session");
+                    return (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(StartPaymentResponse {
+                            ok: false,
+                            payment_url: None,
+                            error: Some("Не удалось сохранить платёжную сессию. Попробуйте ещё раз.".into()),
+                        }),
+                    );
+                }
             }
             info!(
                 order_id = %order.order_id,
@@ -190,13 +369,7 @@ pub async fn start_payment(
 
 fn describe_order(order: &GuardOrderRow) -> (String, String) {
     let opts: NormalizedOrderOptions =
-        serde_json::from_str(&order.options_json).unwrap_or(NormalizedOrderOptions {
-            country_iso2: None,
-            months: None,
-            amount_usd: None,
-            with_proxy: false,
-            preferred_supplier: None,
-        });
+        serde_json::from_str(&order.options_json).unwrap_or_default();
     match order.product_id.as_str() {
         "proxy" => {
             let cc = opts.country_iso2.as_deref().unwrap_or("NL");
@@ -211,6 +384,21 @@ fn describe_order(order: &GuardOrderRow) -> (String, String) {
             (
                 format!("Чистый прокси · {ru}"),
                 format!("Статический ISP IPv4 · {m_word} · автоподключение в Guard"),
+            )
+        }
+        "proxy_renew" => {
+            let cc = opts.country_iso2.as_deref().unwrap_or("NL");
+            let ru = countries::display_ru(cc);
+            let m = opts.months.unwrap_or(1);
+            let m_word = match m {
+                1 => "1 месяц",
+                3 => "3 месяца",
+                6 => "6 месяцев",
+                _ => "месяцев",
+            };
+            (
+                format!("Продление прокси · {ru}"),
+                format!("Продление текущего IP · +{m_word} · настройки не меняются"),
             )
         }
         "vectra_card" => {

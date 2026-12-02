@@ -88,6 +88,12 @@ pub fn generate_token_id(prefix: &str) -> String {
     format!("{prefix}_{}", hex::encode(bytes))
 }
 
+pub fn sha256_hex(input: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(input.as_bytes());
+    hex::encode(hasher.finalize())
+}
+
 /// Constant-time string equality for bearer tokens and secrets.
 pub fn ct_eq(a: &str, b: &str) -> bool {
     if a.len() != b.len() {

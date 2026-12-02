@@ -10,18 +10,25 @@ use serde_json::json;
 use std::net::IpAddr;
 use tracing::{info, warn};
 
-/// Extract client IP from X-Forwarded-For / X-Real-IP (behind trusted Caddy proxy).
+/// Extract client IP from reverse-proxy headers (`X-Real-IP` first, else rightmost non-empty
+/// entry of `X-Forwarded-For` appended by the trusted proxy — never trust spoofable leftmost).
 fn extract_client_ip(headers: &HeaderMap) -> Option<IpAddr> {
-    if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
-        if let Some(first) = xff.split(',').next() {
-            if let Ok(ip) = first.trim().parse::<IpAddr>() {
-                return Some(ip);
-            }
-        }
-    }
     if let Some(xri) = headers.get("x-real-ip").and_then(|v| v.to_str().ok()) {
         if let Ok(ip) = xri.trim().parse::<IpAddr>() {
             return Some(ip);
+        }
+    }
+    if let Some(xff) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
+        for part in xff.rsplit(',') {
+            let trimmed = part.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Ok(ip) = trimmed.parse::<IpAddr>() {
+                return Some(ip);
+            }
+            // Rightmost non-empty token is malformed; do not fall back to attacker-controlled left tokens.
+            break;
         }
     }
     None
@@ -36,11 +43,23 @@ pub async fn antilopay_webhook(
         return (StatusCode::NOT_FOUND, Json(json!({"status": "disabled"})));
     };
 
-    if let Some(ip) = extract_client_ip(&headers) {
-        if !client.is_callback_ip_allowed(ip) {
-            warn!(%ip, "rejected Antilopay webhook from unlisted IP");
+    let ip_allowlist_enforced = state
+        .cfg
+        .antilopay
+        .as_ref()
+        .is_some_and(|c| !c.allowed_callback_ips.is_empty());
+    match extract_client_ip(&headers) {
+        Some(ip) => {
+            if !client.is_callback_ip_allowed(ip) {
+                warn!(%ip, "rejected Antilopay webhook from unlisted IP");
+                return (StatusCode::FORBIDDEN, Json(json!({"status": "forbidden"})));
+            }
+        }
+        None if ip_allowlist_enforced && !state.cfg.dry_run => {
+            warn!("rejected Antilopay webhook with missing client IP while allowlist is enforced");
             return (StatusCode::FORBIDDEN, Json(json!({"status": "forbidden"})));
         }
+        None => {}
     }
 
     let sig = headers
@@ -263,6 +282,46 @@ pub async fn rollypay_webhook(
     };
 
     if status == "paid" {
+        if let Some(curr) = data
+            .get("payment_currency")
+            .or_else(|| data.get("currency"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if !curr.eq_ignore_ascii_case("RUB") {
+                warn!(
+                    order_id = %order.order_id,
+                    currency = curr,
+                    "RollyPay currency mismatch"
+                );
+                let _ = state
+                    .db
+                    .mark_order_needs_review(&order.order_id, "rollypay_currency_mismatch")
+                    .await;
+                return (StatusCode::OK, Json(json!({"status": "review"})));
+            }
+        }
+        let amount = data
+            .get("amount")
+            .or_else(|| data.get("paid_amount"))
+            .or_else(|| data.get("original_amount"))
+            .and_then(|v| v.as_f64().or_else(|| v.as_str()?.parse().ok()));
+        if let Some(paid) = amount {
+            if paid + 1.0 < order.amount_rub as f64 {
+                warn!(
+                    order_id = %order.order_id,
+                    paid,
+                    expected = order.amount_rub,
+                    "RollyPay underpayment"
+                );
+                let _ = state
+                    .db
+                    .mark_order_needs_review(&order.order_id, "rollypay_underpaid")
+                    .await;
+                return (StatusCode::OK, Json(json!({"status": "review"})));
+            }
+        }
         let oid = order.order_id.clone();
         if state.db.mark_order_paid(&oid).await.unwrap_or(false) {
             info!(order_id = %oid, "RollyPay webhook confirmed payment");

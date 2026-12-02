@@ -8,6 +8,7 @@ pub struct Config {
     pub bind_addr: String,
     pub database_url: String,
     pub public_base_url: String,
+    pub checkout_public_base_url: Option<String>,
     pub dry_run: bool,
 
     // Security & encryption
@@ -107,6 +108,8 @@ impl Config {
         let public_base_url = env_str("GUARD_PUBLIC_BASE_URL", "https://api-app.vectra-pro.net")
             .trim_end_matches('/')
             .to_string();
+        let checkout_public_base_url = env_opt("GUARD_CHECKOUT_BASE_URL")
+            .map(|s| s.trim_end_matches('/').to_string());
         let dry_run = env_bool("GUARD_DRY_RUN", false);
 
         let payload_secret = env::var("GUARD_PAYLOAD_SECRET").unwrap_or_default();
@@ -237,6 +240,7 @@ impl Config {
             bind_addr,
             database_url,
             public_base_url,
+            checkout_public_base_url,
             dry_run,
             payload_secret,
             payload_secret_old,
@@ -275,6 +279,14 @@ impl Config {
 
     pub fn has_any_payment_gateway(&self) -> bool {
         self.antilopay.is_some() || self.platega.is_some() || self.rollypay.is_some()
+    }
+
+    pub fn checkout_url(&self, order_id: &str) -> String {
+        if let Some(base) = &self.checkout_public_base_url {
+            format!("{base}/{order_id}")
+        } else {
+            format!("{}/v1/guard/checkout/{order_id}", self.public_base_url)
+        }
     }
 }
 

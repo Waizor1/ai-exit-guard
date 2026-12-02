@@ -42,6 +42,8 @@ pub struct SupplierOrderCreated {
 pub struct ProxyCredentials {
     pub supplier: String,
     pub supplier_order_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supplier_proxy_id: Option<String>,
     pub country: String,
     pub primary_line: String,
     pub socks5_url: Option<String>,
@@ -134,19 +136,42 @@ impl ProxySuppliers {
             }
         }
 
+        let pc_funded = self.dry_run || pc_balance.unwrap_or(0.0) >= 3.60;
         if let Some(cy) = &self.cyberyozh {
             match cy.get_balance_usd().await {
                 Ok(b) => cy_balance = Some(b),
                 Err(e) => warn!(error = %e, "cyberyozh balance refresh failed"),
             }
-            // Only fetch CyberYozh's 25-page catalog if Proxy-Cheap yielded empty or has zero balance.
-            let need_cy_catalog = merged.is_empty() || pc_balance.unwrap_or(0.0) < 3.60;
+            // Fetch CyberYozh's 2-page static-residential catalog whenever Proxy-Cheap is empty or unfunded.
+            let need_cy_catalog = merged.is_empty() || !pc_funded;
             if need_cy_catalog {
                 match cy.fetch_options().await {
                     Ok(list) => {
                         info!(count = list.len(), "loaded CyberYozh fallback countries");
-                        for item in list {
-                            merged.entry(item.iso2.clone()).or_insert(item);
+                        if !pc_funded {
+                            // Proxy-Cheap is currently unfunded: reflect CyberYozh's real active SKU
+                            // prices and availability so browse tiles match live checkout quotes exactly.
+                            let mut cy_map: HashMap<String, SupplierCountryStock> = list
+                                .into_iter()
+                                .map(|item| (item.iso2.clone(), item))
+                                .collect();
+                            for (iso2, entry) in merged.iter_mut() {
+                                if let Some(cy_item) = cy_map.remove(iso2) {
+                                    entry.supplier = cy_item.supplier;
+                                    entry.estimated_1m_usd = cy_item.estimated_1m_usd;
+                                    entry.months_supported = cy_item.months_supported;
+                                    entry.stock = cy_item.stock;
+                                } else {
+                                    entry.stock = 0;
+                                }
+                            }
+                            for (iso2, cy_item) in cy_map {
+                                merged.insert(iso2, cy_item);
+                            }
+                        } else {
+                            for item in list {
+                                merged.entry(item.iso2.clone()).or_insert(item);
+                            }
                         }
                     }
                     Err(e) => warn!(error = %e, "cyberyozh options refresh failed"),
@@ -297,28 +322,45 @@ impl ProxySuppliers {
     }
 
     /// Execute a real proxy purchase (or dry-run mock if `GUARD_DRY_RUN=true`) and poll until ACTIVE.
+    /// `protocol`: `"socks5"` (default) or `"http"`.
     pub async fn purchase_and_wait(
         &self,
         country_iso2: &str,
         months: u32,
         preferred_supplier: Option<&str>,
+        protocol: &str,
     ) -> Result<(SupplierOrderCreated, Option<ProxyCredentials>)> {
         let cc = country_iso2.trim().to_ascii_uppercase();
+        let want_http = protocol.eq_ignore_ascii_case("http");
         if self.dry_run {
             let oid = format!("dry_{}", uuid::Uuid::new_v4());
             let expires = (Utc::now() + chrono::Duration::days(i64::from(months) * 30))
                 .format("%Y-%m-%d")
                 .to_string();
+            let primary = if want_http {
+                "http://demo_user:demo_pass@203.0.113.10:8080".to_string()
+            } else {
+                "socks5://demo_user:demo_pass@203.0.113.10:1080".to_string()
+            };
             let creds = ProxyCredentials {
                 supplier: "dry_run".to_string(),
                 supplier_order_id: oid.clone(),
+                supplier_proxy_id: Some(format!("dry_px_{}", uuid::Uuid::new_v4().simple())),
                 country: cc.clone(),
-                primary_line: "socks5://demo_user:demo_pass@203.0.113.10:1080".to_string(),
-                socks5_url: Some("socks5://demo_user:demo_pass@203.0.113.10:1080".to_string()),
-                http_url: Some("http://demo_user:demo_pass@203.0.113.10:8080".to_string()),
+                primary_line: primary,
+                socks5_url: if want_http {
+                    None
+                } else {
+                    Some("socks5://demo_user:demo_pass@203.0.113.10:1080".to_string())
+                },
+                http_url: if want_http {
+                    Some("http://demo_user:demo_pass@203.0.113.10:8080".to_string())
+                } else {
+                    None
+                },
                 host: "203.0.113.10".to_string(),
-                socks5_port: Some(1080),
-                http_port: Some(8080),
+                socks5_port: if want_http { None } else { Some(1080) },
+                http_port: if want_http { Some(8080) } else { None },
                 username: "demo_user".to_string(),
                 password: "demo_pass".to_string(),
                 public_ip: "203.0.113.10".to_string(),
@@ -352,9 +394,48 @@ impl ProxySuppliers {
                     .await
                 {
                     Ok(created) => {
-                        let creds = self
+                        let mut creds = self
                             .poll_proxy_cheap_until_active(pc, &created.supplier_order_id, &cc)
                             .await?;
+                        // Proxy-Cheap provisions Static Residential IPv4 as HTTP by default.
+                        // When the buyer wants SOCKS5 (the default), switch automatically via
+                        // `change-protocol`; when they explicitly picked HTTP, keep HTTP untouched
+                        // so their once-per-month protocol switch remains unused.
+                        if !want_http {
+                            if let Some(ref c) = creds {
+                                if c.socks5_port.is_none() {
+                                    if let Some(ref pid) = c.supplier_proxy_id {
+                                        match pc.change_protocol(pid, "SOCKS5").await {
+                                            Ok(()) => {
+                                                for attempt in 0..5 {
+                                                    sleep(Duration::from_millis(if attempt == 0 {
+                                                        600
+                                                    } else {
+                                                        1000
+                                                    }))
+                                                    .await;
+                                                    if let Ok(Some(updated)) =
+                                                        pc.fetch_proxy_by_id(pid, &cc).await
+                                                    {
+                                                        if updated.socks5_port.is_some() {
+                                                            creds = Some(updated);
+                                                            break;
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            Err(e) => {
+                                                warn!(
+                                                    proxy_id = %pid,
+                                                    error = %e,
+                                                    "change-protocol to SOCKS5 failed; keeping HTTP credentials"
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         return Ok((created, creds));
                     }
                     Err(e) => {
@@ -400,6 +481,170 @@ impl ProxySuppliers {
             }
         }
         Ok(None)
+    }
+
+    /// Authoritative live USD quote to extend an existing Proxy-Cheap static proxy in place.
+    pub async fn live_extend_quote_and_check_balance(
+        &self,
+        proxy_id: &str,
+        months: u32,
+        reserved_usd: f64,
+    ) -> Result<ProxyQuote> {
+        if !matches!(months, 1 | 3 | 6) {
+            bail!("unsupported extension duration: {months} months");
+        }
+        if self.dry_run {
+            return Ok(ProxyQuote {
+                supplier: "dry_run".to_string(),
+                country: "NL".to_string(),
+                months,
+                cost_usd: 3.59 * f64::from(months),
+                isp_id: None,
+                isp_label: None,
+            });
+        }
+        let pc = self
+            .proxy_cheap
+            .as_ref()
+            .ok_or_else(|| anyhow!("proxy_cheap not configured for renewal"))?;
+        let price_usd = pc.get_extend_price_usd(proxy_id, months).await?;
+        let bal = pc.get_balance_usd().await.unwrap_or(0.0);
+        if bal < price_usd + reserved_usd + 0.25 {
+            bail!(
+                "proxy-cheap balance (${bal:.2}) insufficient for renewal (${price_usd:.2} + reserved ${reserved_usd:.2})"
+            );
+        }
+        Ok(ProxyQuote {
+            supplier: "proxy_cheap".to_string(),
+            country: String::new(),
+            months,
+            cost_usd: price_usd,
+            isp_id: None,
+            isp_label: None,
+        })
+    }
+
+    /// Extend an existing Proxy-Cheap static IP in place and fetch updated credentials/expiry.
+    pub async fn extend_and_fetch(
+        &self,
+        proxy_id: &str,
+        months: u32,
+        fallback_country: &str,
+    ) -> Result<(SupplierOrderCreated, Option<ProxyCredentials>)> {
+        let cc = fallback_country.trim().to_ascii_uppercase();
+        if self.dry_run {
+            let oid = format!("dry_ext_{}", uuid::Uuid::new_v4().simple());
+            let expires = (Utc::now() + chrono::Duration::days(i64::from(months) * 30))
+                .to_rfc3339();
+            let creds = ProxyCredentials {
+                supplier: "dry_run".to_string(),
+                supplier_order_id: oid.clone(),
+                supplier_proxy_id: Some(proxy_id.to_string()),
+                country: if cc.len() == 2 { cc } else { "NL".to_string() },
+                primary_line: "socks5://demo_user:demo_pass@203.0.113.10:1080".to_string(),
+                socks5_url: Some("socks5://demo_user:demo_pass@203.0.113.10:1080".to_string()),
+                http_url: Some("http://demo_user:demo_pass@203.0.113.10:8080".to_string()),
+                host: "203.0.113.10".to_string(),
+                socks5_port: Some(1080),
+                http_port: Some(8080),
+                username: "demo_user".to_string(),
+                password: "demo_pass".to_string(),
+                public_ip: "203.0.113.10".to_string(),
+                isp_name: Some("DryRun ISP".to_string()),
+                expires_at: Some(expires),
+            };
+            return Ok((
+                SupplierOrderCreated {
+                    supplier: "dry_run".to_string(),
+                    supplier_order_id: oid,
+                    total_price_usd: 3.59 * f64::from(months),
+                },
+                Some(creds),
+            ));
+        }
+
+        let pc = self
+            .proxy_cheap
+            .as_ref()
+            .ok_or_else(|| anyhow!("proxy_cheap not configured for renewal"))?;
+        let (created, direct_expires) = pc.extend_proxy_period(proxy_id, months).await?;
+        let mut creds = pc
+            .fetch_proxy_by_id(proxy_id, if cc.len() == 2 { &cc } else { "NL" })
+            .await
+            .ok()
+            .flatten();
+        if let (Some(c), Some(exp)) = (creds.as_mut(), direct_expires) {
+            if c.expires_at.is_none() {
+                c.expires_at = Some(exp);
+            }
+        }
+        Ok((created, creds))
+    }
+
+    /// Switch an existing Proxy-Cheap static proxy between `"SOCKS5"` and `"HTTP"` and return fresh credentials.
+    pub async fn switch_proxy_protocol(
+        &self,
+        proxy_id: &str,
+        protocol: &str,
+        fallback_country: &str,
+    ) -> Result<ProxyCredentials> {
+        let target = if protocol.eq_ignore_ascii_case("http") {
+            "HTTP"
+        } else if protocol.eq_ignore_ascii_case("socks5") {
+            "SOCKS5"
+        } else {
+            bail!("unsupported protocol: {protocol}");
+        };
+        let cc = fallback_country.trim().to_ascii_uppercase();
+        let cc_use = if cc.len() == 2 { cc } else { "NL".to_string() };
+        if self.dry_run {
+            let is_http = target == "HTTP";
+            return Ok(ProxyCredentials {
+                supplier: "dry_run".to_string(),
+                supplier_order_id: format!("dry_proto_{proxy_id}"),
+                supplier_proxy_id: Some(proxy_id.to_string()),
+                country: cc_use,
+                primary_line: if is_http {
+                    "http://demo_user:demo_pass@203.0.113.10:8080".to_string()
+                } else {
+                    "socks5://demo_user:demo_pass@203.0.113.10:1080".to_string()
+                },
+                socks5_url: if is_http {
+                    None
+                } else {
+                    Some("socks5://demo_user:demo_pass@203.0.113.10:1080".to_string())
+                },
+                http_url: if is_http {
+                    Some("http://demo_user:demo_pass@203.0.113.10:8080".to_string())
+                } else {
+                    None
+                },
+                host: "203.0.113.10".to_string(),
+                socks5_port: if is_http { None } else { Some(1080) },
+                http_port: if is_http { Some(8080) } else { None },
+                username: "demo_user".to_string(),
+                password: "demo_pass".to_string(),
+                public_ip: "203.0.113.10".to_string(),
+                isp_name: Some("DryRun ISP".to_string()),
+                expires_at: None,
+            });
+        }
+        let pc = self
+            .proxy_cheap
+            .as_ref()
+            .ok_or_else(|| anyhow!("proxy_cheap not configured"))?;
+        pc.change_protocol(proxy_id, target).await?;
+        for attempt in 0..5 {
+            sleep(Duration::from_millis(if attempt == 0 { 600 } else { 1000 })).await;
+            if let Ok(Some(creds)) = pc.fetch_proxy_by_id(proxy_id, &cc_use).await {
+                let matched = (target == "SOCKS5" && creds.socks5_port.is_some())
+                    || (target == "HTTP" && creds.http_port.is_some());
+                if matched || attempt == 4 {
+                    return Ok(creds);
+                }
+            }
+        }
+        bail!("proxy-cheap protocol switched to {target}, but updated proxy credentials could not be fetched")
     }
 
     pub async fn fetch_existing_order_proxy(

@@ -1027,6 +1027,7 @@ let ui = {
   storeDetail: 'proxy',
   storeCountry: 'Нидерланды',
   storeMonths: 1,
+  storeProtocol: 'socks5',
   storeAmount: 20,
   storeIncludeIp: true,
   copiedId: '',
@@ -1425,9 +1426,10 @@ function renderSettings() {
           <div class="row-main">
             <div class="row-title">Патч Antigravity</div>
             <div class="row-sub" style="color:${p.tone === 'ok' ? 'var(--teal-light)' : p.tone === 'warn' ? 'var(--amber-light)' : 'var(--muted)'}">${esc(p.status || 'Проверяем…')}</div>
+            ${p.summary ? `<div class="row-sub">${esc(p.summary)}</div>` : ''}
             ${p.error ? `<div class="error-text">${esc(p.error)}</div>` : ''}
           </div>
-          <button class="btn ${p.tone === 'ok' ? '' : 'primary'} sm" data-action="patch-run" ${p.enabled ? '' : 'disabled'}>${esc(p.button || 'Проверить')}</button>
+          <button class="btn ${p.tone === 'ok' ? '' : 'primary'} sm" data-action="patch-run" ${p.enabled && !p.busy ? '' : 'disabled'}>${esc(p.button || 'Проверить')}</button>
         </div>
         <div class="divider"></div>
         <div class="row">
@@ -1498,6 +1500,68 @@ function storeProd(id) {
   return (state && state.storeProducts || []).find(p => p.id === id) || null;
 }
 
+function parseProxyParts(raw) {
+  if (!raw) return null;
+  const m = /^(socks5|https?):\/\/([^:@]+):([^@]+)@([^/\s]+)$/i.exec(String(raw).trim());
+  if (!m) return null;
+  return { proto: m[1].toUpperCase(), user: m[2], pass: m[3], hostPort: m[4] };
+}
+
+function proxyExpiryBadge(raw) {
+  if (!raw) return '';
+  let d = new Date(raw);
+  if (Number.isNaN(d.getTime())) {
+    const m = /^(\d{2})\.(\d{2})\.(\d{4})$/.exec(String(raw).trim());
+    if (m) d = new Date(`${m[3]}-${m[2]}-${m[1]}T23:59:59Z`);
+  }
+  if (Number.isNaN(d.getTime())) return '';
+  const diff = d.getTime() - Date.now();
+  const days = Math.ceil(diff / 86400000);
+  if (diff < 0) {
+    const over = Math.abs(Math.floor(diff / 86400000));
+    if (over <= 3) {
+      const left = Math.max(1, 3 - over);
+      return `<div class="row-sub" style="margin:0;color:#FFA94D">Срок истёк — этот же IP ещё можно продлить (~${left} дн.)</div>`;
+    }
+    return `<div class="row-sub" style="margin:0;color:#FF6B6B">Срок действия прокси истёк</div>`;
+  }
+  if (days <= 5) {
+    return `<div class="row-sub" style="margin:0;color:#FFA94D">Истекает через ${days} дн. — можно продлить этот же IP</div>`;
+  }
+  return '';
+}
+
+function renderVectraAuthCard() {
+  const auth = state.storeAuth || {};
+  if (auth.signedIn) {
+    return `
+      <div class="card compact stagger-item" style="--i:0">
+        <div class="row" style="gap:8px">
+          <span class="sq green">${ICONS.shield}</span>
+          <div class="row-main">
+            <div class="row-title">${esc(auth.displayName || 'Vectra ID')}</div>
+            <div class="row-sub">Vectra ID подключён · покупки синхронизированы</div>
+          </div>
+          <button class="btn tonal sm" data-store-auth="sync" ${auth.syncing ? 'disabled' : ''}>${auth.syncing ? '…' : 'Синхр.'}</button>
+          <button class="btn sm" data-store-auth="logout">Выйти</button>
+        </div>
+      </div>
+    `;
+  }
+  return `
+    <div class="card compact stagger-item" style="--i:0">
+      <div class="row" style="gap:8px">
+        <span class="sq cyan">${ICONS.shield}</span>
+        <div class="row-main">
+          <div class="row-title">Vectra ID</div>
+          <div class="row-sub">Восстановление покупок после переустановки</div>
+        </div>
+        <button class="btn tonal sm" data-store-auth="start" ${auth.busy ? 'disabled' : ''}>${auth.busy ? 'Ждём…' : 'Войти'}</button>
+      </div>
+    </div>
+  `;
+}
+
 function renderStore() {
   const count = (state.purchases || []).length;
   const pProxy = storeProd('proxy');
@@ -1506,13 +1570,14 @@ function renderStore() {
   return {
     header: renderHeader(false, 'Магазин'),
     body: `
-      <div class="card stagger-item" style="--i:0">
+      ${renderVectraAuthCard()}
+      <div class="card stagger-item" style="--i:1">
         <div class="card-label">Каталог Vectra</div>
         <div class="row clickable" data-open-store="proxy">
           <span class="sq cyan">${ICONS.globe}</span>
           <div class="row-main">
             <div class="row-title">Чистый прокси</div>
-            <div class="row-sub">Статический IP без скачков и банов</div>
+            <div class="row-sub">Статический IP · SOCKS5 и HTTP</div>
           </div>
           ${pProxy && pProxy.priceLabel ? `<span class="badge-count">${esc(pProxy.priceLabel)}</span>` : ''}
           <span class="chev">${ICONS.chev}</span>
@@ -1572,6 +1637,10 @@ function renderStoreDetail() {
       `<button type="button" class="${ui.storeMonths === 1 ? 'active' : ''}" data-store-months="1">1 месяц</button>`,
       `<button type="button" class="${ui.storeMonths === 3 ? 'active' : ''}" data-store-months="3">3 месяца</button>`
     ];
+    const protoBtns = [
+      `<button type="button" class="${ui.storeProtocol === 'socks5' ? 'active' : ''}" data-store-proto="socks5">SOCKS5</button>`,
+      `<button type="button" class="${ui.storeProtocol === 'http' ? 'active' : ''}" data-store-proto="http">HTTP</button>`
+    ];
     body = `
       <div class="card vectra stagger-item" style="--i:0">
         <div class="row">
@@ -1592,6 +1661,10 @@ function renderStoreDetail() {
         <div>
           <label class="field-label">Срок</label>
           ${renderSegmented('store-months', monthBtns, ui.storeMonths === 3 ? 1 : 0, 'cols-2', 'margin:0')}
+        </div>
+        <div>
+          <label class="field-label">Протокол</label>
+          ${renderSegmented('store-proto', protoBtns, ui.storeProtocol === 'http' ? 1 : 0, 'cols-2', 'margin:0')}
         </div>
         ${avail
           ? `<button class="btn primary full" data-store-pay="proxy" ${state.storeBusy ? 'disabled' : ''}>Оплатить${esc(priceHint)}</button>`
@@ -1663,27 +1736,48 @@ function renderStoreDetail() {
     title = 'Мои покупки';
     const list = state.purchases || [];
     body = `
+      ${renderVectraAuthCard()}
       ${statusHtml}
       ${list.length === 0 ? `
-        <div class="card stagger-item" style="--i:0">
+        <div class="card stagger-item" style="--i:1">
           <div class="row-title">Покупок пока нет</div>
-          <div class="row-sub">Купленные прокси, карты Vectra Pay и аккаунты появятся здесь и сохранятся зашифрованно.</div>
+          <div class="row-sub">Купленные прокси, карты Vectra Pay и аккаунты появятся здесь и сохранятся зашифрованно. Войдите через Vectra ID, чтобы восстановить покупки.</div>
         </div>
-      ` : list.map((item, idx) => `
-        <div class="card stack-gap stagger-item" style="--i:${Math.min(idx, 4)}">
-          <div class="row-title">${esc(item.title || 'Покупка')}</div>
+      ` : list.map((item, idx) => {
+        const parts = parseProxyParts(item.proxyLine);
+        const curProto = (parts && parts.proto === 'HTTP') ? 'http' : 'socks5';
+        const nextProto = curProto === 'socks5' ? 'http' : 'socks5';
+        const effOid = item.orderId || (item.id && String(item.id).startsWith('ord_') ? item.id : '');
+        const canManage = item.kind === 'proxy' && Boolean(effOid) && item.renewable !== false;
+        return `
+        <div class="card stack-gap stagger-item" style="--i:${Math.min(idx + 1, 5)}">
+          <div class="row" style="justify-content:space-between;align-items:center">
+            <div class="row-title">${esc(item.title || 'Покупка')}</div>
+            ${item.kind === 'proxy' ? `<span class="badge-count">${curProto.toUpperCase()}</span>` : ''}
+          </div>
           ${item.expiresAt ? `<div class="row-sub" style="margin:0">До ${esc(item.expiresAt)}</div>` : ''}
+          ${proxyExpiryBadge(item.expiresAt)}
           <div class="btn-group" style="flex-wrap:wrap;gap:6px">
             ${item.cardNumber ? `<button class="btn tonal sm ${ui.copiedTextKey === item.id + ':num' ? 'copied' : ''}" data-action="copy-text" data-copy-key="${esc(item.id + ':num')}" data-text="${esc(item.cardNumber)}">${ui.copiedTextKey === item.id + ':num' ? 'Скопировано' : 'Номер карты'}</button>` : ''}
             ${item.cardExp ? `<button class="btn tonal sm ${ui.copiedTextKey === item.id + ':exp' ? 'copied' : ''}" data-action="copy-text" data-copy-key="${esc(item.id + ':exp')}" data-text="${esc(item.cardExp + (item.cardCvc ? ' ' + item.cardCvc : ''))}">${ui.copiedTextKey === item.id + ':exp' ? 'Скопировано' : 'Срок / CVC'}</button>` : ''}
             ${item.billingAddress ? `<button class="btn tonal sm ${ui.copiedTextKey === item.id + ':addr' ? 'copied' : ''}" data-action="copy-text" data-copy-key="${esc(item.id + ':addr')}" data-text="${esc(item.billingAddress)}">${ui.copiedTextKey === item.id + ':addr' ? 'Скопировано' : 'Billing Address'}</button>` : ''}
             ${item.accountEmail ? `<button class="btn tonal sm ${ui.copiedTextKey === item.id + ':email' ? 'copied' : ''}" data-action="copy-text" data-copy-key="${esc(item.id + ':email')}" data-text="${esc(item.accountEmail)}">${ui.copiedTextKey === item.id + ':email' ? 'Скопировано' : 'Почта / Логин'}</button>` : ''}
             ${item.accountPass ? `<button class="btn tonal sm ${ui.copiedTextKey === item.id + ':pass' ? 'copied' : ''}" data-action="copy-text" data-copy-key="${esc(item.id + ':pass')}" data-text="${esc(item.accountPass)}">${ui.copiedTextKey === item.id + ':pass' ? 'Скопировано' : 'Пароль'}</button>` : ''}
-            ${item.proxyLine ? `<button class="btn tonal sm ${ui.copiedTextKey === item.id + ':proxy' ? 'copied' : ''}" data-action="copy-text" data-copy-key="${esc(item.id + ':proxy')}" data-text="${esc(item.proxyLine)}">${ui.copiedTextKey === item.id + ':proxy' ? 'Скопировано' : 'Копировать прокси'}</button>` : ''}
+            ${item.proxyLine ? `<button class="btn tonal sm ${ui.copiedTextKey === item.id + ':proxy' ? 'copied' : ''}" data-action="copy-text" data-copy-key="${esc(item.id + ':proxy')}" data-text="${esc(item.proxyLine)}">${ui.copiedTextKey === item.id + ':proxy' ? 'Скопировано' : 'Прокси (' + curProto.toUpperCase() + ')'}</button>` : ''}
+            ${parts ? `<button class="btn tonal sm ${ui.copiedTextKey === item.id + ':hp' ? 'copied' : ''}" data-action="copy-text" data-copy-key="${esc(item.id + ':hp')}" data-text="${esc(parts.hostPort)}">${ui.copiedTextKey === item.id + ':hp' ? 'Скопировано' : 'Host:Port'}</button>` : ''}
+            ${parts ? `<button class="btn tonal sm ${ui.copiedTextKey === item.id + ':u' ? 'copied' : ''}" data-action="copy-text" data-copy-key="${esc(item.id + ':u')}" data-text="${esc(parts.user)}">${ui.copiedTextKey === item.id + ':u' ? 'Скопировано' : 'Логин'}</button>` : ''}
+            ${parts ? `<button class="btn tonal sm ${ui.copiedTextKey === item.id + ':p' ? 'copied' : ''}" data-action="copy-text" data-copy-key="${esc(item.id + ':p')}" data-text="${esc(parts.pass)}">${ui.copiedTextKey === item.id + ':p' ? 'Скопировано' : 'Пароль'}</button>` : ''}
             ${item.proxyLine ? `<button class="btn sm primary" data-connect-purchased="${esc(item.proxyLine)}" data-country="${esc(item.country || '')}" data-bind="${esc(item.bindService || '')}">${item.bindService ? 'Привязать к ' + esc(item.bindService) : 'Подключить прокси'}</button>` : ''}
           </div>
+          ${canManage ? `
+            <div class="btn-group" style="flex-wrap:wrap;gap:6px;padding-top:4px;border-top:1px solid var(--border-subtle)">
+              <button class="btn tonal sm" data-store-renew="${esc(effOid)}" data-renew-months="1" ${state.storeBusy ? 'disabled' : ''}>Продлить +1 мес</button>
+              <button class="btn tonal sm" data-store-renew="${esc(effOid)}" data-renew-months="3" ${state.storeBusy ? 'disabled' : ''}>Продлить +3 мес</button>
+              <button class="btn sm" data-store-switch-proto="${esc(effOid)}" data-target-proto="${nextProto}" ${state.storeSwitching ? 'disabled' : ''}>Переключить на ${nextProto.toUpperCase()}</button>
+            </div>
+          ` : ''}
         </div>
-      `).join('')}
+      `; }).join('')}
     `;
   }
   return { header: renderHeader(false, title), body };
@@ -1844,6 +1938,39 @@ document.addEventListener('click', (e) => {
   const monthsBtn = e.target.closest('[data-store-months]');
   if (monthsBtn) { ui.storeMonths = Number(monthsBtn.dataset.storeMonths); render(); return; }
 
+  const protoBtn = e.target.closest('[data-store-proto]');
+  if (protoBtn) { ui.storeProtocol = protoBtn.dataset.storeProto === 'http' ? 'http' : 'socks5'; render(); return; }
+
+  const authBtn = e.target.closest('[data-store-auth]');
+  if (authBtn) {
+    const act = authBtn.dataset.storeAuth;
+    if (act === 'start') post({ type: 'store-auth-start' });
+    else if (act === 'sync') post({ type: 'store-auth-sync' });
+    else if (act === 'logout') post({ type: 'store-auth-logout' });
+    return;
+  }
+
+  const renewBtn = e.target.closest('[data-store-renew]');
+  if (renewBtn) {
+    post({
+      type: 'store-order',
+      productId: 'proxy_renew',
+      renewOrderId: renewBtn.dataset.storeRenew,
+      months: Number(renewBtn.dataset.renewMonths) || 1
+    });
+    return;
+  }
+
+  const switchProtoBtn = e.target.closest('[data-store-switch-proto]');
+  if (switchProtoBtn) {
+    post({
+      type: 'store-switch-protocol',
+      orderId: switchProtoBtn.dataset.storeSwitchProto,
+      protocol: switchProtoBtn.dataset.targetProto || 'socks5'
+    });
+    return;
+  }
+
   const amtBtn = e.target.closest('[data-store-amount]');
   if (amtBtn) { ui.storeAmount = Number(amtBtn.dataset.storeAmount); render(); return; }
 
@@ -1851,7 +1978,7 @@ document.addEventListener('click', (e) => {
   if (payBtn) {
     const pid = payBtn.dataset.storePay;
     if (pid === 'proxy') {
-      post({ type: 'store-order', productId: 'proxy', country: ui.storeCountry, months: ui.storeMonths });
+      post({ type: 'store-order', productId: 'proxy', country: ui.storeCountry, months: ui.storeMonths, protocol: ui.storeProtocol });
     } else if (pid === 'vectra_card') {
       post({ type: 'store-order', productId: 'vectra_card', amountUsd: ui.storeAmount });
     } else if (pid === 'claude_account') {
