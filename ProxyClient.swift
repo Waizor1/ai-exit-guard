@@ -1,7 +1,6 @@
 import AppKit
 import CryptoKit
 import IOKit
-import Security
 import SwiftUI
 import SystemConfiguration
 
@@ -200,8 +199,6 @@ enum SystemRoute {
 }
 
 enum LocalVault {
-    private static let keychainService = "local.aiexitguard.vault.master"
-    private static let keychainLock = NSLock()
     private static let hardwareID: String = {
         let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOPlatformExpertDevice"))
         if service != 0 {
@@ -221,48 +218,9 @@ enum LocalVault {
         return dir
     }
 
-    private static func legacyKey(for name: String) -> SymmetricKey {
+    private static func key(for name: String) -> SymmetricKey {
         let material = Data("local.aiexitguard.vault.v1|\(hardwareID)|\(NSUserName())|\(name)".utf8)
         return SymmetricKey(data: SHA256.hash(data: material))
-    }
-
-    private static func keychainKey(for name: String, createIfMissing: Bool) -> SymmetricKey? {
-        keychainLock.lock()
-        defer { keychainLock.unlock() }
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: keychainService,
-            kSecAttrAccount as String: name,
-            kSecReturnData as String: true,
-            kSecMatchLimit as String: kSecMatchLimitOne
-        ]
-        var item: CFTypeRef?
-        let status = SecItemCopyMatching(query as CFDictionary, &item)
-        if status == errSecSuccess, let keyData = item as? Data, keyData.count == 32 {
-            return SymmetricKey(data: keyData)
-        }
-        guard status == errSecItemNotFound, createIfMissing else { return nil }
-        let generated = SymmetricKey(size: .bits256)
-        let keyData = generated.withUnsafeBytes { Data($0) }
-        let addQuery: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: keychainService,
-            kSecAttrAccount as String: name,
-            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
-            kSecValueData as String: keyData
-        ]
-        let addStatus = SecItemAdd(addQuery as CFDictionary, nil)
-        if addStatus == errSecSuccess {
-            return generated
-        }
-        if addStatus == errSecDuplicateItem {
-            var retryItem: CFTypeRef?
-            if SecItemCopyMatching(query as CFDictionary, &retryItem) == errSecSuccess,
-               let existing = retryItem as? Data, existing.count == 32 {
-                return SymmetricKey(data: existing)
-            }
-        }
-        return nil
     }
 
     private static func fileURL(for name: String) throws -> URL {
@@ -293,8 +251,7 @@ enum LocalVault {
     }
 
     static func save(_ data: Data, name: String) throws {
-        let key = keychainKey(for: name, createIfMissing: true) ?? legacyKey(for: name)
-        let sealed = try AES.GCM.seal(data, using: key)
+        let sealed = try AES.GCM.seal(data, using: key(for: name))
         guard let combined = sealed.combined else { throw ProxyIssue("Не удалось зашифровать данные.") }
         let url = try fileURL(for: name)
         try writeAtomicRestricted(combined, to: url)
@@ -305,17 +262,7 @@ enum LocalVault {
         guard FileManager.default.fileExists(atPath: url.path) else { return nil }
         let combined = try Data(contentsOf: url)
         let box = try AES.GCM.SealedBox(combined: combined)
-        if let kcKey = keychainKey(for: name, createIfMissing: false),
-           let plaintext = try? AES.GCM.open(box, using: kcKey) {
-            return plaintext
-        }
-        let plaintext = try AES.GCM.open(box, using: legacyKey(for: name))
-        if let kcKey = keychainKey(for: name, createIfMissing: true),
-           let sealed = try? AES.GCM.seal(plaintext, using: kcKey),
-           let migrated = sealed.combined {
-            try? writeAtomicRestricted(migrated, to: url)
-        }
-        return plaintext
+        return try AES.GCM.open(box, using: key(for: name))
     }
 
     static func clear(name: String) {
