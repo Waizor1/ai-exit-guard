@@ -55,7 +55,7 @@ static class DomainLock {
             var fields=line.Split('#')[0].Split((char[])null,StringSplitOptions.RemoveEmptyEntries);
             for(int k=1;k<fields.Length;k++)if(names.Contains(fields[k].TrimEnd('.')))throw new InvalidDataException("Домен уже настроен вручную в hosts.");
         }
-        if(old.Length>0 && !old.EndsWith("\n"))throw new InvalidDataException("Добавьте перенос строки в конце файла hosts.");
+        if(old.Length>0 && !old.EndsWith("\n"))old+="\r\n";
         return old+block;
     }
     internal static string PathName{get{return Path.Combine(Environment.SystemDirectory,@"drivers\etc\hosts");}}
@@ -63,7 +63,10 @@ static class DomainLock {
     internal static void Apply(bool enabled){
         string path=PathName;
         using(var mutex=new Mutex(false,@"Global\AIExitGuardHosts")){
-            if(!mutex.WaitOne(5000))throw new IOException("Файл hosts занят.");
+            bool acquired=false;
+            try{acquired=mutex.WaitOne(5000);}
+            catch(AbandonedMutexException){acquired=true;}
+            if(!acquired)throw new IOException("Файл hosts занят.");
             try{
                 if((File.GetAttributes(path)&FileAttributes.ReparsePoint)!=0)throw new IOException("Файл hosts перенаправлен.");
                 var old=Raw.GetString(File.ReadAllBytes(path));
@@ -77,7 +80,8 @@ static class DomainLock {
             }finally{mutex.ReleaseMutex();}
         }
         using(var flush=System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(Path.Combine(Environment.SystemDirectory,"ipconfig.exe"),"/flushdns"){UseShellExecute=false,CreateNoWindow=true})){
-            flush.WaitForExit();if(flush.ExitCode!=0)throw new IOException("Не удалось обновить кэш DNS.");
+            if(!flush.WaitForExit(5000)){try{flush.Kill();}catch{}throw new IOException("Не удалось обновить кэш DNS.");}
+            if(flush.ExitCode!=0)throw new IOException("Не удалось обновить кэш DNS.");
         }
     }
 }

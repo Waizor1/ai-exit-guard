@@ -18,6 +18,11 @@ func TestSanitizeProxyValueStripsCredentials(t *testing.T) {
 		{"http://alice:s3cr3t@1.2.3.4:8080", "http://redacted@1.2.3.4:8080"},
 		{"socks5://user:p@ss@proxy.local:1080", "socks5://redacted@proxy.local:1080"},
 		{"http=bob:pass@127.0.0.1:7890;https=carol:pw@127.0.0.1:7890", "http=redacted@127.0.0.1:7890;https=redacted@127.0.0.1:7890"},
+		{"http=http://alice:s3cr3t@1.2.3.4:8080;https=https://bob:pw@5.6.7.8:8443", "http=http://redacted@1.2.3.4:8080;https=https://redacted@5.6.7.8:8443"},
+		{"http://alice:s3cr3t@1.2.3.4:8080;https://bob:pw@5.6.7.8:8443", "http://redacted@1.2.3.4:8080;https://redacted@5.6.7.8:8443"},
+		{"https://pac.example.com/proxy.pac?token=tok123&key=k456&mode=auto", "https://pac.example.com/proxy.pac?token=redacted&key=redacted&mode=auto"},
+		{"https://pac.example.com/auth=myauth/pass=mypw/password=mypw2/secret=mysec/proxy.pac?api_key=sk-1", "https://pac.example.com/auth=redacted/pass=redacted/password=redacted/secret=redacted/proxy.pac?api_key=redacted"},
+		{"Proxy Server(s) :  http=bob:pass@1.2.3.4:8080;https=carol:pw@5.6.7.8:8080", "Proxy Server(s) :  http=redacted@1.2.3.4:8080;https=redacted@5.6.7.8:8080"},
 		{"127.0.0.1:10808", "127.0.0.1:10808"},
 		{"", ""},
 	}
@@ -26,8 +31,10 @@ func TestSanitizeProxyValueStripsCredentials(t *testing.T) {
 		if got != tc.want {
 			t.Errorf("sanitizeProxyValue(%q) = %q, want %q", tc.in, got, tc.want)
 		}
-		if strings.Contains(got, "s3cr3t") || strings.Contains(got, "bob") || strings.Contains(got, "carol") || strings.Contains(got, "p@ss") {
-			t.Errorf("sanitizeProxyValue(%q) leaked secret: %q", tc.in, got)
+		for _, secret := range []string{"s3cr3t", "bob", "carol", "p@ss", "tok123", "k456", "myauth", "mypw", "mysec", "sk-1"} {
+			if strings.Contains(got, secret) {
+				t.Errorf("sanitizeProxyValue(%q) leaked secret %q: %q", tc.in, secret, got)
+			}
 		}
 	}
 }

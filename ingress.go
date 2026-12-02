@@ -142,6 +142,10 @@ func (s *ingressStats) snapshot() ingressSnapshot {
 }
 
 func ingressAllowed(name string) bool {
+	if !validHostname(name) {
+		return false
+	}
+	name = strings.ToLower(strings.TrimSuffix(name, "."))
 	if slices.Contains(mappedHosts, name) {
 		return true
 	}
@@ -169,7 +173,7 @@ func forwardTLS(client net.Conn, relay string, stats *ingressStats) {
 		}
 		return
 	}
-	if !ingressAllowed(name) {
+	if !validHostname(name) || !ingressAllowed(name) {
 		stats.recordUnmapped(name)
 		return
 	}
@@ -200,6 +204,9 @@ func forwardTLS(client net.Conn, relay string, stats *ingressStats) {
 	headers := &io.LimitedReader{R: peer, N: 32768}
 	response := bufio.NewReaderSize(headers, 4096)
 	res, err := http.ReadResponse(response, &http.Request{Method: "CONNECT"})
+	if res != nil && res.Body != nil {
+		defer res.Body.Close()
+	}
 	if err != nil || res.StatusCode != http.StatusOK {
 		if stats != nil {
 			detail := ""
@@ -228,9 +235,16 @@ func forwardTLS(client net.Conn, relay string, stats *ingressStats) {
 	peer.SetDeadline(time.Time{})
 	client.SetDeadline(time.Time{})
 	done := make(chan struct{})
-	go func() { io.Copy(peer, client); peer.Close(); close(done) }()
-	io.Copy(client, response)
-	client.Close()
+	go func() {
+		_, _ = io.Copy(peer, client)
+		closeWrite(peer)
+		close(done)
+	}()
+	_, peerErr := io.Copy(client, response)
+	closeWrite(client)
+	if peerErr != nil {
+		client.Close()
+	}
 	<-done
 }
 
@@ -242,7 +256,7 @@ func serveIngressWithStats(ctx context.Context, ln net.Listener, relay string, s
 	stop := context.AfterFunc(ctx, func() { ln.Close() })
 	defer stop()
 	defer ln.Close()
-	slots := make(chan struct{}, 128)
+	slots := make(chan struct{}, 512)
 	for {
 		c, err := ln.Accept()
 		if err != nil {

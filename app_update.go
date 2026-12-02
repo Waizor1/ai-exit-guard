@@ -136,14 +136,38 @@ func selectReleaseAsset(assets []githubAsset, goos string) (asset githubAsset, s
 	return asset, sumsURL, ok
 }
 
+func isHexSHA256(s string) bool {
+	if len(s) != 64 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return false
+		}
+	}
+	return true
+}
+
 func parseSHA256Sums(body, filename string) string {
 	for _, line := range strings.Split(body, "\n") {
-		fields := strings.Fields(line)
-		if len(fields) >= 2 {
-			name := strings.TrimPrefix(fields[1], "*")
-			if name == filename && len(fields[0]) == 64 {
-				return strings.ToLower(fields[0])
-			}
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		idx := strings.IndexAny(line, " \t")
+		if idx < 0 {
+			continue
+		}
+		hash := line[:idx]
+		if !isHexSHA256(hash) {
+			continue
+		}
+		name := strings.TrimLeft(line[idx:], " \t")
+		name = strings.TrimPrefix(name, "*")
+		name = strings.TrimPrefix(name, "./")
+		if name == filename {
+			return strings.ToLower(hash)
 		}
 	}
 	return ""
@@ -176,22 +200,16 @@ func appUpdateFetchReleases(ctx context.Context) ([]githubRelease, error) {
 	return releases, nil
 }
 
-func appUpdateLatest(ctx context.Context, current string) (appUpdateReport, *githubRelease, githubAsset, string) {
-	report := appUpdateReport{State: "error", Current: strings.TrimPrefix(strings.TrimSpace(current), "v"), Rc: 1}
-	releases, err := appUpdateFetchReleases(ctx)
-	if err != nil {
-		report.Detail = "Не удалось проверить обновления: " + err.Error()
-		return report, nil, githubAsset{}, ""
-	}
+func selectBestRelease(releases []githubRelease, goos string) (*githubRelease, githubAsset, string) {
 	var best *githubRelease
 	var bestAsset githubAsset
 	var bestSums string
 	for i := range releases {
 		rel := &releases[i]
-		if rel.Draft {
+		if rel.Draft || rel.Prerelease {
 			continue
 		}
-		asset, sums, ok := selectReleaseAsset(rel.Assets, runtime.GOOS)
+		asset, sums, ok := selectReleaseAsset(rel.Assets, goos)
 		if !ok {
 			continue
 		}
@@ -201,6 +219,17 @@ func appUpdateLatest(ctx context.Context, current string) (appUpdateReport, *git
 			bestSums = sums
 		}
 	}
+	return best, bestAsset, bestSums
+}
+
+func appUpdateLatest(ctx context.Context, current string) (appUpdateReport, *githubRelease, githubAsset, string) {
+	report := appUpdateReport{State: "error", Current: strings.TrimPrefix(strings.TrimSpace(current), "v"), Rc: 1}
+	releases, err := appUpdateFetchReleases(ctx)
+	if err != nil {
+		report.Detail = "Не удалось проверить обновления: " + err.Error()
+		return report, nil, githubAsset{}, ""
+	}
+	best, bestAsset, bestSums := selectBestRelease(releases, runtime.GOOS)
 	if best == nil {
 		report.State = "current"
 		report.Latest = report.Current
@@ -263,19 +292,19 @@ func appUpdateVerifySums(ctx context.Context, sumsURL, filename, actualHash stri
 	req.Header.Set("User-Agent", "AI-Exit-Guard")
 	resp, err := (&http.Client{Timeout: 30 * time.Second}).Do(req)
 	if err != nil {
-		return err
+		return fmt.Errorf("не удалось загрузить SHA256SUMS.txt: %w", err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return nil
+		return fmt.Errorf("не удалось загрузить SHA256SUMS.txt: сервер ответил %s", resp.Status)
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 256<<10))
 	if err != nil {
-		return err
+		return fmt.Errorf("не удалось прочитать SHA256SUMS.txt: %w", err)
 	}
 	expected := parseSHA256Sums(string(body), filename)
 	if expected == "" {
-		return nil
+		return fmt.Errorf("в SHA256SUMS.txt отсутствует контрольная сумма для %s", filename)
 	}
 	if !strings.EqualFold(expected, actualHash) {
 		return errors.New("контрольная сумма SHA-256 не совпала — обновление отменено")
@@ -321,9 +350,24 @@ func appUpdateInstall(ctx context.Context, current string) appUpdateReport {
 			mountPoint := filepath.Join(stageDir, "mnt")
 			_ = os.MkdirAll(mountPoint, 0o700)
 			if err := exec.CommandContext(ctx, "/usr/bin/hdiutil", "attach", "-nobrowse", "-readonly", "-mountpoint", mountPoint, dest).Run(); err == nil {
+				var stagedPkg string
 				matches, _ := filepath.Glob(filepath.Join(mountPoint, "*.pkg"))
 				if len(matches) > 0 {
-					if err := exec.CommandContext(ctx, "/usr/bin/open", matches[0]).Run(); err == nil {
+					if fi, statErr := os.Stat(matches[0]); statErr == nil && !fi.IsDir() {
+						candidate := filepath.Join(stageDir, filepath.Base(matches[0]))
+						if copyErr := copyFileSafe(matches[0], candidate, 256<<20); copyErr == nil {
+							stagedPkg = candidate
+						}
+					}
+				}
+				detachCtx, detachCancel := context.WithTimeout(context.Background(), 10*time.Second)
+				if err := exec.CommandContext(detachCtx, "/usr/bin/hdiutil", "detach", "-quiet", mountPoint).Run(); err != nil {
+					_ = exec.CommandContext(detachCtx, "/usr/bin/hdiutil", "detach", "-force", "-quiet", mountPoint).Run()
+				}
+				detachCancel()
+				if stagedPkg != "" {
+					if err := exec.CommandContext(ctx, "/usr/bin/open", stagedPkg).Run(); err == nil {
+						report.Path = stagedPkg
 						report.State = "installing"
 						report.Detail = "Установщик обновления открыт."
 						report.Rc = 0
@@ -359,7 +403,13 @@ func appUpdateInstall(ctx context.Context, current string) appUpdateReport {
 		}
 		installDir := filepath.Dir(exe)
 		scriptPath := filepath.Join(stageDir, "apply-update.cmd")
-		script := fmt.Sprintf("@echo off\r\ntimeout /t 2 /nobreak >nul\r\nxcopy /E /Y /I \"%s\\*\" \"%s\\\" >nul\r\nstart \"\" \"%s\\AI Exit Guard.exe\"\r\n", extractDir, installDir, installDir)
+		script, err := buildWindowsUpdateScript(extractDir, installDir)
+		if err != nil {
+			report.State = "error"
+			report.Rc = 1
+			report.Detail = "Не удалось подготовить скрипт обновления: " + err.Error()
+			return report
+		}
 		if err := os.WriteFile(scriptPath, []byte(script), 0o700); err != nil {
 			report.State = "error"
 			report.Rc = 1
@@ -398,7 +448,84 @@ func sanitizeTag(tag string) string {
 	return b.String()
 }
 
+const (
+	maxZipFileBytes  = 256 << 20
+	maxZipTotalBytes = 512 << 20
+)
+
+func copyFileSafe(src, dst string, maxBytes int64) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		return err
+	}
+	n, copyErr := io.Copy(out, io.LimitReader(in, maxBytes+1))
+	closeErr := out.Close()
+	if copyErr != nil {
+		_ = os.Remove(dst)
+		return copyErr
+	}
+	if closeErr != nil {
+		_ = os.Remove(dst)
+		return closeErr
+	}
+	if n > maxBytes {
+		_ = os.Remove(dst)
+		return errors.New("файл обновления превышает допустимый размер")
+	}
+	return nil
+}
+
+func escapeBatchPath(p string) (string, error) {
+	if p == "" || strings.ContainsAny(p, "\r\n\"") {
+		return "", errors.New("недопустимый путь для скрипта обновления")
+	}
+	p = strings.TrimRight(p, `\`)
+	if p == "" {
+		return "", errors.New("недопустимый путь для скрипта обновления")
+	}
+	return strings.ReplaceAll(p, "%", "%%"), nil
+}
+
+func buildWindowsUpdateScript(extractDir, installDir string) (string, error) {
+	src, err := escapeBatchPath(extractDir)
+	if err != nil {
+		return "", err
+	}
+	dst, err := escapeBatchPath(installDir)
+	if err != nil {
+		return "", err
+	}
+	return strings.Join([]string{
+		"@echo off",
+		"setlocal DisableDelayedExpansion",
+		`set "SRC=` + src + `"`,
+		`set "DST=` + dst + `"`,
+		"for /L %%I in (1,1,15) do (",
+		`  tasklist /FI "IMAGENAME eq AI Exit Guard.exe" /NH 2>nul | find /I "AI Exit Guard.exe" >nul`,
+		"  if errorlevel 1 (",
+		`    tasklist /FI "IMAGENAME eq guard-core.exe" /NH 2>nul | find /I "guard-core.exe" >nul`,
+		"    if errorlevel 1 goto :apply",
+		"  )",
+		"  timeout /t 1 /nobreak >nul",
+		")",
+		":apply",
+		`xcopy /E /Y /I "%SRC%\*" "%DST%\" >nul`,
+		`start "" "%DST%\AI Exit Guard.exe"`,
+		"endlocal",
+		"",
+	}, "\r\n"), nil
+}
+
 func extractZipSafe(zipPath, destDir string) error {
+	return extractZipSafeWithLimit(zipPath, destDir, maxZipFileBytes, maxZipTotalBytes)
+}
+
+func extractZipSafeWithLimit(zipPath, destDir string, maxFile, maxTotal int64) error {
 	r, err := zip.OpenReader(zipPath)
 	if err != nil {
 		return err
@@ -408,10 +535,14 @@ func extractZipSafe(zipPath, destDir string) error {
 		return err
 	}
 	cleanDest := filepath.Clean(destDir) + string(os.PathSeparator)
+	var totalWritten int64
 	for _, f := range r.File {
 		target := filepath.Join(destDir, f.Name)
 		if !strings.HasPrefix(filepath.Clean(target)+string(os.PathSeparator), cleanDest) && filepath.Clean(target) != filepath.Clean(destDir) {
 			return errors.New("недопустимый путь в архиве")
+		}
+		if f.Mode()&os.ModeSymlink != 0 {
+			return errors.New("символические ссылки в архиве обновления не допускаются")
 		}
 		if f.FileInfo().IsDir() {
 			if err := os.MkdirAll(target, 0o755); err != nil {
@@ -422,6 +553,11 @@ func extractZipSafe(zipPath, destDir string) error {
 		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
 			return err
 		}
+		remaining := maxTotal - totalWritten
+		if remaining <= 0 {
+			return errors.New("архив обновления превышает допустимый размер")
+		}
+		perFile := min(maxFile, remaining)
 		rc, err := f.Open()
 		if err != nil {
 			return err
@@ -431,7 +567,7 @@ func extractZipSafe(zipPath, destDir string) error {
 			rc.Close()
 			return err
 		}
-		_, copyErr := io.Copy(out, io.LimitReader(rc, 256<<20))
+		n, copyErr := io.Copy(out, io.LimitReader(rc, perFile+1))
 		closeErr := out.Close()
 		rc.Close()
 		if copyErr != nil {
@@ -440,6 +576,11 @@ func extractZipSafe(zipPath, destDir string) error {
 		if closeErr != nil {
 			return closeErr
 		}
+		if n > perFile {
+			_ = os.Remove(target)
+			return errors.New("архив обновления превышает допустимый размер")
+		}
+		totalWritten += n
 	}
 	return nil
 }

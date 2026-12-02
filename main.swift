@@ -82,6 +82,38 @@ final class Monitor: NSObject, ObservableObject {
     @Published var loginState = "Проверяем"
     var policyDate: () -> Date = Date.init
     var changed: (() -> Void)?
+    private var postPurchaseCheck: AnyCancellable?
+
+    override init() {
+        super.init()
+        store.onOrderPaid = { [weak self] item in
+            guard let self else { return }
+            if let line = item.proxyLine, !line.isEmpty {
+                let defaultCountry = item.kind == "claude_account" ? "US" : self.store.selectedCountry
+                let bindService = item.bindService ?? (item.kind == "claude_account" ? "Claude" : nil)
+                self.proxy.addPurchasedProxy(
+                    country: item.country ?? defaultCountry,
+                    line: line,
+                    bindService: bindService
+                )
+                if item.kind == "proxy" {
+                    self.store.screen = nil
+                }
+                self.notify("Чистый прокси подключён — можно работать.")
+                self.postPurchaseCheck?.cancel()
+                self.postPurchaseCheck = self.proxy.$ready
+                    .combineLatest(self.proxy.$busy)
+                    .filter { ready, busy in ready && !busy }
+                    .first()
+                    .receive(on: DispatchQueue.main)
+                    .sink { [weak self] _ in
+                        self?.check()
+                    }
+            }
+        }
+        store.refreshCatalog()
+        store.resumePendingOrderIfNeeded()
+    }
     static let hosts = ["claude.ai", "api.anthropic.com", "chatgpt.com", "api.openai.com"]
     static let googleHost="accounts.google.com"
     static func service(_ host:String)->String {
@@ -359,7 +391,7 @@ final class Monitor: NSObject, ObservableObject {
             let outPipe = Pipe()
             p.standardInput = inPipe
             p.standardOutput = outPipe
-            p.standardError = Pipe()
+            p.standardError = FileHandle.nullDevice
             var decoded: DiagRes?
             do {
                 try p.run()
@@ -471,7 +503,7 @@ final class Monitor: NSObject, ObservableObject {
         guard let worst=findings.max(by:{ $0.1.rawValue < $1.1.rawValue }) else {return ""}
         if overall == .clear {
             if !proxy.expected.isEmpty && !proxy.allowsTraffic() {return "Доступ через Guard закрыт. Ждём подтверждения проверки."}
-            return "IP123 подтвердил хорошую репутацию и доверие для всех четырёх выходов."
+            return "IP123 подтвердил хорошую репутацию и доверие для всех сервисов."
         }
         if worst.1 == .waiting && running {return "Дождитесь окончания проверки перед входом."}
         if findings.allSatisfy({$0.1 == worst.1}) {return worst.1.explanation}
@@ -515,7 +547,7 @@ final class Monitor: NSObject, ObservableObject {
         if closeAll {verifiedExit.removeAll();proxy.setLease(0)}
         generation += 1
         if let p=process,p.isRunning {p.terminate()}
-        process=nil;previous.removeAll();fresh.removeAll();received.removeAll();running=false;note=message;changed?()
+        process=nil;previous.removeAll();fresh.removeAll();received.removeAll();notified.removeAll();running=false;note=message;changed?()
     }
     func check() {
         guard !running else {return}
@@ -705,6 +737,14 @@ final class Monitor: NSObject, ObservableObject {
 // State comes from `guard antigravity-status|patch|restore|check-update|update`,
 // one JSON line each.
 final class AntigravityPatch:ObservableObject {
+    struct TargetReport:Decodable,Equatable {
+        let id:String
+        let name:String
+        let state:String
+        let path:String?
+        let version:String?
+        let detail:String?
+    }
     struct Report:Decodable {
         let state:String
         let path:String?
@@ -715,6 +755,7 @@ final class AntigravityPatch:ObservableObject {
         let engineAt:String?
         let update:String?
         let commit:String?
+        let targets:[TargetReport]?
     }
     @Published private(set) var state="unknown"
     @Published private(set) var version=""
@@ -724,11 +765,13 @@ final class AntigravityPatch:ObservableObject {
     @Published private(set) var update=""
     @Published private(set) var updateDetail=""
     @Published private(set) var engineAt=""
+    @Published private(set) var targets:[TargetReport]=[]
     private var generation=0
 
     var title:String {
         switch state {
         case "patched": return "Пропатчен"
+        case "partial": return "Пропатчен частично"
         case "unpatched": return "Не пропатчен"
         case "missing": return "Antigravity не найден"
         case "unsupported": return "Версия не поддерживается"
@@ -741,7 +784,7 @@ final class AntigravityPatch:ObservableObject {
     var symbol:String {
         switch state {
         case "patched": return "checkmark.seal.fill"
-        case "unpatched": return "exclamationmark.triangle.fill"
+        case "unpatched","partial": return "exclamationmark.triangle.fill"
         case "missing","unsupported": return "questionmark.circle"
         case "error": return "xmark.octagon.fill"
         default: return "hourglass"
@@ -750,19 +793,39 @@ final class AntigravityPatch:ObservableObject {
     var tint:Color {
         switch state {
         case "patched": return VectraTheme.teal
-        case "unpatched": return VectraTheme.warning
+        case "unpatched","partial": return VectraTheme.warning
         case "error": return VectraTheme.dangerText
         default: return VectraTheme.textMuted
         }
     }
     var subtitle:String {
-        if state=="patched" || state=="unpatched" {
+        if state=="patched" || state=="partial" || state=="unpatched" {
+            let parts = targets.map { t -> String in
+                let label:String
+                switch t.state {
+                case "patched": label = "\(t.name) ✓"
+                case "unpatched": label = "\(t.name) — не пропатчен"
+                case "unsupported": label = "\(t.name) — не поддерживается"
+                default: label = "\(t.name) — ошибка"
+                }
+                if targets.count == 1, let v = t.version, !v.isEmpty {
+                    return "\(t.name) \(v)"
+                }
+                return label
+            }
+            if !parts.isEmpty {
+                let summary = parts.joined(separator: " · ")
+                if targets.count > 1 && !version.isEmpty {
+                    return "\(summary) · \(version)"
+                }
+                return summary
+            }
             return version.isEmpty ? "" : "Antigravity \(version)"
         }
         return detail.isEmpty ? "Патч доступа к аккаунту Google" : detail
     }
-    var canPatch:Bool { !busy && (state=="unpatched" || state=="error" || state=="unsupported") }
-    var canRestore:Bool { !busy && state=="patched" }
+    var canPatch:Bool { !busy && (state=="unpatched" || state=="partial" || state=="error" || state=="unsupported") }
+    var canRestore:Bool { !busy && (state=="patched" || state=="partial") }
     var updateNote:String {
         switch update {
         case "available": return "Доступно обновление патчера"
@@ -795,7 +858,7 @@ final class AntigravityPatch:ObservableObject {
         p.arguments=["antigravity-\(action)"]
         let output=Pipe()
         p.standardOutput=output
-        p.standardError=Pipe()
+        p.standardError=FileHandle.nullDevice
         DispatchQueue.global(qos:.userInitiated).async { [weak self] in
             var report:Report?
             do {
@@ -820,7 +883,8 @@ final class AntigravityPatch:ObservableObject {
                     self.state=report.state
                     self.version=report.version ?? ""
                     self.detail=report.detail ?? ""
-                    if (action=="patch" || action=="restore") && (report.rc ?? 0) != 0 && (report.state=="patched" || report.state=="unpatched") {
+                    self.targets=report.targets ?? []
+                    if (action=="patch" || action=="restore") && (report.rc ?? 0) != 0 && (report.state=="patched" || report.state=="partial" || report.state=="unpatched") {
                         self.actionError=self.detail.isEmpty ? "Не удалось выполнить операцию" : self.detail
                     } else {
                         self.actionError=""
@@ -893,7 +957,7 @@ final class AppUpdater:ObservableObject {
         p.arguments = ["app-update-\(action)", ver]
         let output = Pipe()
         p.standardOutput = output
-        p.standardError = Pipe()
+        p.standardError = FileHandle.nullDevice
         DispatchQueue.global(qos:.utility).async { [weak self] in
             var report:Report?
             do {
@@ -1092,6 +1156,13 @@ final class GuardDelegate: NSObject, NSApplicationDelegate {
             } else if event.window !== self.panel && event.window !== self.item.button?.window {self.closePanel()}
             return event
         }
+        if !UserDefaults.standard.bool(forKey: "guardHasOpenedOnce") {
+            UserDefaults.standard.set(true, forKey: "guardHasOpenedOnce")
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
+                guard let self, !self.panel.isVisible else { return }
+                self.toggle()
+            }
+        }
     }
     func recheck(keepPinned:Bool=false) {
         pending?.cancel()
@@ -1187,7 +1258,18 @@ final class GuardDelegate: NSObject, NSApplicationDelegate {
         if host.frame.size != document {host.setFrameSize(document)}
         // Keep the current scroll position during checks. Start a newly opened
         // page at its heading even when both pages exceed the screen height.
-        let page=model.showConnections ? "connections" : model.proxySettings ? "proxy" : model.permissions ? "settings" : (model.selectedService ?? "home")+(model.showHistory ? "/history" : model.technical ? "/detail" : "")
+        let page: String
+        if let storeScreen = model.store.screen {
+            page = "store:" + storeScreen
+        } else if model.showConnections {
+            page = "connections"
+        } else if model.proxySettings {
+            page = "proxy"
+        } else if model.permissions {
+            page = "settings"
+        } else {
+            page = (model.selectedService ?? "home") + (model.showHistory ? "/history" : model.technical ? "/detail" : "")
+        }
         let changedPage=page != displayedPage
         displayedPage=page
         if (changedPage || height >= document.height) && scroll.contentView.bounds.origin != .zero {

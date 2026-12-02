@@ -166,3 +166,85 @@ func TestDoTResolverFailsOverCachesAndRefusesLocal(t *testing.T) {
 		t.Fatalf("expected REFUSED for .local, got %x", localResp)
 	}
 }
+
+func TestDoTResolverLargeTCPResponseAndCacheTTLDecrement(t *testing.T) {
+	largeServer, pool, closeLarge := startFakeDoTServer(t, func(q []byte) []byte {
+		parsed, ok := readMCPQuestion(q)
+		if !ok {
+			return mcpDNSReply(q, 12, 1)
+		}
+		reply := mcpDNSReply(q, parsed.end, 0)
+		// Emit 40 TXT records (~5000+ bytes) with TTL=60, exceeding 4096.
+		txt := make([]byte, 120)
+		for i := range txt {
+			txt[i] = 'x'
+		}
+		for range 40 {
+			reply = append(reply, 0xc0, 0x0c)
+			reply = binary.BigEndian.AppendUint16(reply, 16) // TXT
+			reply = binary.BigEndian.AppendUint16(reply, 1)  // IN
+			reply = binary.BigEndian.AppendUint32(reply, 60) // TTL
+			reply = binary.BigEndian.AppendUint16(reply, uint16(len(txt)+1))
+			reply = append(reply, byte(len(txt)))
+			reply = append(reply, txt...)
+		}
+		binary.BigEndian.PutUint16(reply[6:8], 40)
+		return reply
+	})
+	defer closeLarge()
+
+	r := newDoTResolver([]dotUpstream{largeServer})
+	r.tlsConfig = func(u dotUpstream) *tls.Config {
+		return &tls.Config{ServerName: u.serverName, RootCAs: pool, MinVersion: tls.VersionTLS12}
+	}
+	defer r.closePools()
+
+	q := []byte{
+		0x22, 0x33, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+		5, 'l', 'a', 'r', 'g', 'e', 3, 'c', 'o', 'm', 0,
+		0x00, 0x10, 0x00, 0x01, // TXT IN
+	}
+	tcpResp := r.answer(context.Background(), "tcp", q)
+	if len(tcpResp) <= systemDNSLimit || tcpResp[2]&0x02 != 0 {
+		t.Fatalf("expected full >4096 TCP response without TC, got len=%d flags=%02x", len(tcpResp), tcpResp[2])
+	}
+	udpResp := r.answer(context.Background(), "udp", q)
+	if len(udpResp) == 0 || udpResp[2]&0x02 == 0 {
+		t.Fatalf("expected truncated UDP response for >4096 cached entry, got len=%d", len(udpResp))
+	}
+
+	// Simulate 25 seconds elapsed in cache and verify TTL decremented from 60 to 35.
+	key := dotCacheKey{host: "large.com", kind: 16}
+	r.cacheMu.Lock()
+	entry := r.cache[key]
+	entry.storedAt = time.Now().Add(-25 * time.Second)
+	r.cache[key] = entry
+	r.cacheMu.Unlock()
+
+	cached := r.lookupCache(key, []byte{0x99, 0x88})
+	if cached == nil || cached[0] != 0x99 || cached[1] != 0x88 {
+		t.Fatalf("expected cached response")
+	}
+	gotTTL := extractMinTTL(cached)
+	if gotTTL < 33*time.Second || gotTTL > 36*time.Second {
+		t.Fatalf("expected decremented TTL ~35s, got %v", gotTTL)
+	}
+
+	// Verify decrementDNSTTLs preserves EDNS0 OPT record TTL/flags and clamps normal RR TTL to 0.
+	pkt := makeFakeAResponse([]byte{
+		0x11, 0x22, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+		4, 't', 'e', 's', 't', 3, 'c', 'o', 'm', 0,
+		0x00, 0x01, 0x00, 0x01,
+	}, [4]byte{1, 2, 3, 4}, 10)
+	// Append OPT pseudo-RR (ARCOUNT=1, TYPE=41, extended flags=0x00008000).
+	binary.BigEndian.PutUint16(pkt[10:12], 1)
+	optStart := len(pkt)
+	pkt = append(pkt, 0x00, 0x00, 41, 0x10, 0x00, 0x00, 0x00, 0x80, 0x00, 0x00, 0x00)
+	decrementDNSTTLs(pkt, 20)
+	if got := extractMinTTL(pkt); got != 0 {
+		t.Fatalf("expected clamped TTL 0, got %v", got)
+	}
+	if flags := binary.BigEndian.Uint32(pkt[optStart+5 : optStart+9]); flags != 0x00008000 {
+		t.Fatalf("OPT pseudo-RR flags corrupted: %#x", flags)
+	}
+}

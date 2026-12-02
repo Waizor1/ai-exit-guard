@@ -52,10 +52,21 @@ sealed class GuardWindow : Form {
         public long VectraUserId {get;set;}
         public string DisplayName {get;set;}
     }
+    sealed class PendingStoreOrder {
+        public string OrderId {get;set;}
+        public string PaymentUrl {get;set;}
+    }
+    sealed class CoreCommandResult {
+        public string Stdout;
+        public string Stderr;
+        public int ExitCode;
+        public bool TimedOut;
+    }
     List<Dictionary<string,object>> storeCatalog=new List<Dictionary<string,object>>();
-    bool storeBusy, storeAuthBusy, storeSyncing, storeSwitchingProto;
+    bool storeBusy, storeAuthBusy, storeSyncing, storeSwitchingProto, storePollInFlight, storeAuthPollInFlight;
     string storeStatusMessage="";
     string storePendingOrderId="";
+    string storePendingPaymentUrl="";
     StoreVectraAuth storeAuth;
     System.Windows.Forms.Timer storePollTimer, storeAuthPollTimer;
     int storePollAttempts, storeAuthPollAttempts;
@@ -242,13 +253,15 @@ sealed class GuardWindow : Form {
         }
         return sb.ToString();
     }
-    bool ReadAutostart(){
-        if(smokeMode)return autostartState;
+    bool ReadAutostartRegistry(){
         try{
             using(var key=Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Run",false)){
                 return key!=null && key.GetValue("AI Exit Guard")!=null;
             }
         }catch{return false;}
+    }
+    bool ReadAutostart(){
+        return autostartState;
     }
     void SetAutostart(bool enable){
         if(smokeMode){autostartState=enable;return;}
@@ -257,8 +270,9 @@ sealed class GuardWindow : Form {
                 if(key==null)return;
                 if(enable)key.SetValue("AI Exit Guard","\""+Application.ExecutablePath+"\"");
                 else key.DeleteValue("AI Exit Guard",false);
+                autostartState=enable;
             }
-        }catch{}
+        }catch{autostartState=ReadAutostartRegistry();}
     }
     readonly Color ink=Color.FromArgb(255,255,255), muted=Color.FromArgb(139,148,158);
     readonly Color surface=Color.FromArgb(13,17,23), card=Color.FromArgb(22,27,34), cardBorder=Color.FromArgb(72,79,88);
@@ -295,6 +309,7 @@ sealed class GuardWindow : Form {
     TableLayoutPanel savedProxiesList;
     readonly string savedPurchasesFile;
     readonly string savedStoreAuthFile;
+    readonly string pendingOrderFile;
     readonly List<StorePurchaseItem> storePurchases=new List<StorePurchaseItem>();
     TableLayoutPanel storeDetailHost;
     Label storePurchasesCount;
@@ -701,12 +716,14 @@ sealed class GuardWindow : Form {
     public GuardWindow(string dataDirectory,bool smoke) {
         SuspendLayout();
         smokeMode=smoke;
+        autostartState=smoke?false:ReadAutostartRegistry();
         ownedDomains=Path.Combine(dataDirectory,"managed-domains");
         protection.Checked=false;
         saved=Path.Combine(dataDirectory,"routes.bin");
         savedLibrary=Path.Combine(dataDirectory,"proxy-library.bin");
         savedPurchasesFile=Path.Combine(dataDirectory,"store-purchases.bin");
         savedStoreAuthFile=Path.Combine(dataDirectory,"store-auth.bin");
+        pendingOrderFile=Path.Combine(dataDirectory,"store-pending-order.json");
         Text="AI Exit Guard"; Font=new Font("Segoe UI",9.5F);
         captionFont=new Font("Segoe UI",8.5F);
         headingFont=new Font("Segoe UI Semibold",10F);
@@ -851,8 +868,8 @@ sealed class GuardWindow : Form {
         var appSettings=Page("Настройки");
         var appSettingsTitle=Copy("Настройки",true);appSettingsTitle.Font=new Font("Segoe UI Semibold",14.5F);appSettingsTitle.Margin=new Padding(2,2,2,6);appSettings.Controls.Add(appSettingsTitle);
         dns.Text="Убрать прежнее правило доменов";dns.AutoSize=true;
-        dns.Visible=!smoke && DomainRulesPresent() && !File.Exists(ownedDomains);
-        dns.Click+=(sender,e)=>{try{SetDomains(false);dns.Visible=false;}catch{State("Windows не сняла правило доменов.",false);}};
+        dns.Visible=!smoke && DomainRulesPresent() && relay==null && !retrying;
+        dns.Click+=(sender,e)=>{try{SetDomains(false);try{if(File.Exists(ownedDomains))File.Delete(ownedDomains);}catch{}dns.Visible=false;SyncWebUi(true);}catch{State("Windows не сняла правило доменов.",false);}};
         appSettings.Controls.Add(dns);
         var patchCard=Card();patchCard.ColumnCount=2;patchCard.ColumnStyles.Clear();
         patchCard.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,100));patchCard.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
@@ -866,7 +883,7 @@ sealed class GuardWindow : Form {
         patchCard.Controls.Add(patchLeft,0,0);
         patchButton=ActionButton("Проверить",(sender,e)=>{});
         patchButton.Anchor=AnchorStyles.Right;patchButton.Enabled=false;
-        patchButton.Click+=(sender,e)=>{if(!patchBusy)RunAntigravity(patchButton.Text=="Восстановить"?"restore":"patch");};
+        patchButton.Click+=(sender,e)=>{if(!patchBusy)RunAntigravity(patchButton.Text=="Восстановить"?"restore":patchButton.Text=="Повторить"?"status":"patch");};
         patchCard.Controls.Add(patchButton,1,0);
         appSettings.Controls.Add(patchCard);
         var updateCard=Card();updateCard.ColumnCount=2;updateCard.ColumnStyles.Clear();
@@ -916,8 +933,9 @@ sealed class GuardWindow : Form {
         LoadStorePurchases();
         LoadStoreAuth();
         LoadSavedProxies();
-        Shown+=(sender,e)=>{if(!smokeMode)RunAppUpdate("check");};
-        pages.SelectedIndexChanged+=(sender,e)=>{if(pages.SelectedIndex==3 && !patchBusy)RunAntigravity("status");};
+        if(!smokeMode)LoadPendingOrder();
+        Shown+=(sender,e)=>{if(!smokeMode){RunAppUpdate("check");RefreshStoreCatalog();}};
+        pages.SelectedIndexChanged+=(sender,e)=>{if(pages.SelectedIndex==3){dns.Visible=!smokeMode && DomainRulesPresent() && relay==null && !retrying;if(!patchBusy)RunAntigravity("status");}};
         ShowIdle("Выключен");
         tray.Visible=true; tray.MouseClick+=(s,e)=>{if(e.Button==MouseButtons.Left)ShowWindow();};
         customAppIcon=CreateAppIcon();
@@ -926,8 +944,9 @@ sealed class GuardWindow : Form {
         var menu=new ContextMenuStrip();menu.Items.Add("Открыть",null,(s,e)=>ShowWindow());
         menu.Items.Add("Активные подключения",(Image)null,(s,e)=>{ShowWindow();openFlows(s,e);});menu.Items.Add("Выход",null,(s,e)=>{quitting=true;Close();});tray.ContextMenuStrip=menu;
         FormClosing+=(s,e)=>{if(!quitting && e.CloseReason==CloseReason.UserClosing){e.Cancel=true;Hide();return;}
+            if(e.CloseReason==CloseReason.WindowsShutDown)return;
             if(ProxyOnly && !ReleaseDomains()){quitting=false;e.Cancel=true;ShowWindow();}};
-        FormClosed+=(s,e)=>{timer.Stop();Stop();if(webView!=null){try{webView.Dispose();}catch{}webView=null;}tray.Dispose();if(customTrayIcon!=null)customTrayIcon.Dispose();if(customAppIcon!=null)customAppIcon.Dispose();detail.Dispose();};
+        FormClosed+=(s,e)=>{timer.Stop();if(storePollTimer!=null){storePollTimer.Stop();storePollTimer.Dispose();storePollTimer=null;}if(storeAuthPollTimer!=null){storeAuthPollTimer.Stop();storeAuthPollTimer.Dispose();storeAuthPollTimer=null;}Stop();if(webView!=null){try{webView.Dispose();}catch{}webView=null;}tray.Dispose();if(customTrayIcon!=null)customTrayIcon.Dispose();if(customAppIcon!=null)customAppIcon.Dispose();detail.Dispose();};
         timer.Interval=350;timer.Tick+=(s,e)=>{Poll();SyncWebUi(false);};timer.Start();
         State("Откройте настройки, чтобы подключить прокси.",false);
         if(File.Exists(saved)) {
@@ -1095,6 +1114,7 @@ sealed class GuardWindow : Form {
                 {"verdictIcon",icon},
                 {"status",status.Text},
                 {"proxyTitle",String.IsNullOrWhiteSpace(urls[0].Text)?"Добавить прокси":"Прокси"},
+                {"hasConfiguredProxy",!String.IsNullOrWhiteSpace(urls[0].Text)},
                 {"proxyBadge",proxyBadge.Text},
                 {"protection",protection.Checked},
                 {"protectionEnabled",protection.Enabled},
@@ -1140,6 +1160,8 @@ sealed class GuardWindow : Form {
                 {"storeBusy",storeBusy},
                 {"storeSwitching",storeSwitchingProto},
                 {"storeStatus",storeStatusMessage},
+                {"storePendingOrderId",storePendingOrderId},
+                {"storePendingPaymentUrl",storePendingPaymentUrl},
                 {"storeAuth",new Dictionary<string,object>{
                     {"signedIn",storeAuth!=null && !String.IsNullOrEmpty(storeAuth.Token)},
                     {"displayName",storeAuth!=null?(storeAuth.DisplayName??""):""},
@@ -1182,10 +1204,28 @@ sealed class GuardWindow : Form {
                 SyncWebUi(true);
                 break;
             }
+            case "open-proxy":{
+                selectedService="";
+                pages.SelectedIndex=1;
+                SyncWebUi(true);
+                break;
+            }
             case "open-proxy-routes":{
                 selectedService="";
                 pages.SelectedIndex=1;
                 ShowRouteOptions(true);
+                SyncWebUi(true);
+                break;
+            }
+            case "open-pending-payment":{
+                if(IsSafeExternalUrl(storePendingPaymentUrl)){
+                    try{Process.Start(new ProcessStartInfo(storePendingPaymentUrl){UseShellExecute=true});}catch{}
+                }
+                break;
+            }
+            case "cancel-store-order":{
+                ClearPendingOrder();
+                storeStatusMessage="";
                 SyncWebUi(true);
                 break;
             }
@@ -1274,7 +1314,7 @@ sealed class GuardWindow : Form {
             case "use-saved":{
                 string id=msg.ContainsKey("id")?Convert.ToString(msg["id"]):"";
                 var item=savedProxies.FirstOrDefault(p=>p.Id==id);
-                if(item!=null){if(relay!=null)Disconnect();schemes[0].Selected=item.Scheme;urls[0].Text=item.Line;SyncWebUi(true);}
+                if(item!=null){if(relay!=null)Disconnect();retrying=false;SetSlotProxy(0,item.Scheme,item.Line);SyncWebUi(true);}
                 break;
             }
             case "copy-saved":{
@@ -1298,7 +1338,7 @@ sealed class GuardWindow : Form {
                 dns.PerformClick();SyncWebUi(true);
                 break;
             case "patch-run":
-                if(!patchBusy && patchButton.Enabled)RunAntigravity(patchButton.Text=="Восстановить"?"restore":"patch");
+                if(!patchBusy && patchButton.Enabled)RunAntigravity(patchButton.Text=="Восстановить"?"restore":patchButton.Text=="Повторить"?"status":"patch");
                 break;
             case "update-check":
                 RunAppUpdate("check");
@@ -1396,18 +1436,12 @@ sealed class GuardWindow : Form {
         SyncWebUi(true);
         string output;
         try{
-            output=await Task.Run(()=>{
-                var psi=new ProcessStartInfo(Path.Combine(AppDomain.CurrentDomain.BaseDirectory,"guard-core.exe"),"antigravity-"+action){
-                    UseShellExecute=false,CreateNoWindow=true,RedirectStandardOutput=true,RedirectStandardError=true,StandardOutputEncoding=Encoding.UTF8};
-                using(var process=Process.Start(psi)){
-                    string text=process.StandardOutput.ReadToEnd();
-                    process.WaitForExit(900000);
-                    return text;
-                }
-            });
+            var res=await Task.Run(()=>RunCoreCommand("antigravity-"+action,null,900000));
+            output=res.Stdout;
         }catch(Exception ex){
             output=json.Serialize(new Dictionary<string,object>{{"state","error"},{"detail",ex.Message},{"rc",1}});
         }
+        if(IsDisposed || Disposing)return;
         string state="error",detail="Не удалось разобрать ответ патчера",version="",summary="";
         int rc=1;
         try{
@@ -1453,11 +1487,65 @@ sealed class GuardWindow : Form {
         }catch{}
         if(storePurchasesCount!=null)storePurchasesCount.Text=storePurchases.Count>0?storePurchases.Count.ToString():"";
     }
+    static void WriteBytesAtomic(string path,byte[] data){
+        string parent=Path.GetDirectoryName(path);
+        if(!String.IsNullOrEmpty(parent))Directory.CreateDirectory(parent);
+        string temp=Path.Combine(parent,Guid.NewGuid().ToString()+".tmp");
+        try{
+            File.WriteAllBytes(temp,data);
+            if(File.Exists(path))File.Replace(temp,path,null);
+            else File.Move(temp,path);
+        }finally{
+            if(File.Exists(temp)){try{File.Delete(temp);}catch{}}
+        }
+    }
+    static bool IsSafeExternalUrl(string url){
+        if(String.IsNullOrWhiteSpace(url))return false;
+        Uri u;
+        if(!Uri.TryCreate(url.Trim(),UriKind.Absolute,out u))return false;
+        if(u.Scheme=="https")return true;
+        if(u.Scheme=="http" && (u.Host=="127.0.0.1" || String.Equals(u.Host,"localhost",StringComparison.OrdinalIgnoreCase)))return true;
+        return false;
+    }
+    static bool IsValidStoreId(string id){
+        if(String.IsNullOrEmpty(id) || id.Length>128)return false;
+        for(int i=0;i<id.Length;i++){
+            char c=id[i];
+            bool ok=(c>='a' && c<='z') || (c>='A' && c<='Z') || (c>='0' && c<='9') || c=='_' || c=='-';
+            if(!ok)return false;
+        }
+        return true;
+    }
+    static void ClearControlsDisposing(Control.ControlCollection controls){
+        if(controls==null || controls.Count==0)return;
+        var items=new Control[controls.Count];
+        controls.CopyTo(items,0);
+        controls.Clear();
+        foreach(var c in items){try{c.Dispose();}catch{}}
+    }
+    void SetSlotProxy(int slot,string scheme,string line){
+        if(slot<0 || slot>=4)return;
+        if(byField[slot].Checked)byField[slot].Checked=false;
+        string normScheme=(scheme??"HTTP").ToUpperInvariant();
+        if(normScheme=="SOCKS5H")normScheme="SOCKS5";
+        if(Array.IndexOf(ProtocolPicker.Choices,normScheme)>=0)schemes[slot].Selected=normScheme;
+        urls[slot].Text=line??"";
+        pins[slot]=null;
+        try{
+            string raw=urls[slot].Text.Trim();
+            if(raw.Length==0){addresses[slot].Clear();logins[slot].Clear();passwords[slot].Clear();}
+            else{
+                var ep=Endpoint(schemes[slot].Selected.ToLowerInvariant()+"://"+raw);
+                addresses[slot].Text=(ep.Host.Contains(":")?"["+ep.Host.Trim('[',']')+"]":ep.Host)+":"+ep.Port;
+                logins[slot].Text=ep.User;
+                passwords[slot].Text=ep.Password;
+            }
+        }catch{addresses[slot].Clear();logins[slot].Clear();passwords[slot].Clear();}
+    }
     void PersistStorePurchases(){
         try{
-            Directory.CreateDirectory(Path.GetDirectoryName(savedPurchasesFile));
             byte[] data=ProtectedData.Protect(Encoding.UTF8.GetBytes(json.Serialize(storePurchases)),null,DataProtectionScope.CurrentUser);
-            File.WriteAllBytes(savedPurchasesFile,data);
+            WriteBytesAtomic(savedPurchasesFile,data);
         }catch{}
         if(storePurchasesCount!=null)storePurchasesCount.Text=storePurchases.Count>0?storePurchases.Count.ToString():"";
     }
@@ -1477,31 +1565,87 @@ sealed class GuardWindow : Form {
                 if(File.Exists(savedStoreAuthFile))File.Delete(savedStoreAuthFile);
                 return;
             }
-            Directory.CreateDirectory(Path.GetDirectoryName(savedStoreAuthFile));
             byte[] data=ProtectedData.Protect(Encoding.UTF8.GetBytes(json.Serialize(storeAuth)),null,DataProtectionScope.CurrentUser);
-            File.WriteAllBytes(savedStoreAuthFile,data);
+            WriteBytesAtomic(savedStoreAuthFile,data);
         }catch{}
     }
-    string RunGuardStoreCli(string arguments,string stdinBody=null,string tokenOverride=null,int timeoutMs=20000){
-        var psi=new ProcessStartInfo(Path.Combine(dir,"guard-core.exe"),arguments){
+    void PersistPendingOrder(){
+        try{
+            if(String.IsNullOrEmpty(storePendingOrderId)){
+                if(File.Exists(pendingOrderFile))File.Delete(pendingOrderFile);
+                return;
+            }
+            var rec=new PendingStoreOrder{OrderId=storePendingOrderId,PaymentUrl=storePendingPaymentUrl??""};
+            WriteBytesAtomic(pendingOrderFile,Encoding.UTF8.GetBytes(json.Serialize(rec)));
+        }catch{}
+    }
+    void LoadPendingOrder(){
+        try{
+            if(!File.Exists(pendingOrderFile))return;
+            var rec=json.Deserialize<PendingStoreOrder>(File.ReadAllText(pendingOrderFile,Encoding.UTF8));
+            if(rec==null || !IsValidStoreId(rec.OrderId)){
+                try{File.Delete(pendingOrderFile);}catch{}
+                return;
+            }
+            storePendingOrderId=rec.OrderId;
+            storePendingPaymentUrl=IsSafeExternalUrl(rec.PaymentUrl)?rec.PaymentUrl:"";
+            storeStatusMessage="Ждём подтверждения оплаты…";
+            StartStorePolling(storePendingOrderId);
+        }catch{}
+    }
+    void ClearPendingOrder(){
+        if(storePollTimer!=null){storePollTimer.Stop();storePollTimer.Dispose();storePollTimer=null;}
+        storePollInFlight=false;
+        storePendingOrderId="";
+        storePendingPaymentUrl="";
+        PersistPendingOrder();
+    }
+    CoreCommandResult RunCoreCommand(string args,string stdinText,int timeoutMs,Dictionary<string,string> envOverrides=null){
+        var psi=new ProcessStartInfo(Path.Combine(dir,"guard-core.exe"),args){
             UseShellExecute=false,CreateNoWindow=true,
-            RedirectStandardInput=(stdinBody!=null),
+            RedirectStandardInput=(stdinText!=null),
             RedirectStandardOutput=true,RedirectStandardError=true,
-            StandardOutputEncoding=Encoding.UTF8
+            StandardOutputEncoding=Encoding.UTF8,
+            StandardErrorEncoding=Encoding.UTF8
         };
-        string tok=tokenOverride ?? (storeAuth!=null?storeAuth.Token:"");
-        if(!String.IsNullOrEmpty(tok))psi.EnvironmentVariables["GUARD_STORE_TOKEN"]=tok;
-        else if(psi.EnvironmentVariables.ContainsKey("GUARD_STORE_TOKEN"))psi.EnvironmentVariables.Remove("GUARD_STORE_TOKEN");
-        using(var p=Process.Start(psi)){
-            if(stdinBody!=null){
-                using(var sw=new StreamWriter(p.StandardInput.BaseStream,new UTF8Encoding(false))){
-                    sw.Write(stdinBody);
+        if(envOverrides!=null){
+            foreach(var kv in envOverrides){
+                if(String.IsNullOrEmpty(kv.Value)){
+                    if(psi.EnvironmentVariables.ContainsKey(kv.Key))psi.EnvironmentVariables.Remove(kv.Key);
+                }else{
+                    psi.EnvironmentVariables[kv.Key]=kv.Value;
                 }
             }
-            string text=p.StandardOutput.ReadToEnd();
-            p.WaitForExit(timeoutMs);
-            return text;
         }
+        using(var p=Process.Start(psi)){
+            var stdoutTask=p.StandardOutput.ReadToEndAsync();
+            var stderrTask=p.StandardError.ReadToEndAsync();
+            if(stdinText!=null){
+                using(var sw=new StreamWriter(p.StandardInput.BaseStream,new UTF8Encoding(false))){
+                    sw.Write(stdinText);
+                }
+            }
+            bool exited=p.WaitForExit(timeoutMs);
+            if(!exited){
+                try{p.Kill();}catch{}
+                try{p.WaitForExit(2000);}catch{}
+            }
+            string stdoutText="";
+            string stderrText="";
+            try{if(stdoutTask.Wait(2000))stdoutText=stdoutTask.Result??"";}catch{}
+            try{if(stderrTask.Wait(2000))stderrText=stderrTask.Result??"";}catch{}
+            return new CoreCommandResult{
+                Stdout=stdoutText,
+                Stderr=stderrText,
+                ExitCode=exited?p.ExitCode:-1,
+                TimedOut=!exited
+            };
+        }
+    }
+    string RunGuardStoreCli(string arguments,string stdinBody=null,string tokenOverride=null,int timeoutMs=20000){
+        string tok=tokenOverride ?? (storeAuth!=null?storeAuth.Token:"");
+        var env=new Dictionary<string,string>{{"GUARD_STORE_TOKEN",tok??""}};
+        return RunCoreCommand(arguments,stdinBody,timeoutMs,env).Stdout;
     }
     static StorePurchaseItem ParseStorePurchaseItem(Dictionary<string,object> it){
         Func<string,string> gs=k=>it.ContainsKey(k) && it[k]!=null?Convert.ToString(it[k]):"";
@@ -1542,13 +1686,14 @@ sealed class GuardWindow : Form {
         storeAuthBusy=true;storeStatusMessage="Открываем вход через Vectra ID…";SyncWebUi(true);
         string output="";
         try{output=await Task.Run(()=>RunGuardStoreCli("store-auth-start"));}catch{}
+        if(IsDisposed || Disposing)return;
         try{
             var lines=output.Split(new[]{'\r','\n'},StringSplitOptions.RemoveEmptyEntries);
             var rep=lines.Length>0?json.Deserialize<Dictionary<string,object>>(lines[lines.Length-1]):null;
             int rc=rep!=null && rep.ContainsKey("rc")?Convert.ToInt32(rep["rc"]):1;
             string sid=rep!=null && rep.ContainsKey("sessionId")?Convert.ToString(rep["sessionId"]):"";
             string url=rep!=null && rep.ContainsKey("authUrl")?Convert.ToString(rep["authUrl"]):"";
-            if(rc!=0 || String.IsNullOrEmpty(sid) || String.IsNullOrEmpty(url)){
+            if(rc!=0 || !IsValidStoreId(sid) || !IsSafeExternalUrl(url)){
                 storeAuthBusy=false;
                 storeStatusMessage=rep!=null && rep.ContainsKey("detail")?Convert.ToString(rep["detail"]):"Не удалось начать вход через Vectra ID.";
                 SyncWebUi(true);
@@ -1563,18 +1708,24 @@ sealed class GuardWindow : Form {
         }
     }
     void StartVectraAuthPolling(string sessionId){
+        if(!IsValidStoreId(sessionId)){storeAuthBusy=false;return;}
         if(storeAuthPollTimer!=null){storeAuthPollTimer.Stop();storeAuthPollTimer.Dispose();storeAuthPollTimer=null;}
+        storeAuthPollInFlight=false;
         storeAuthPollAttempts=0;
         storeAuthPollTimer=new System.Windows.Forms.Timer{Interval=2500};
         storeAuthPollTimer.Tick+=async (s,e)=>{
+            if(storeAuthPollInFlight)return;
             storeAuthPollAttempts++;
-            if(storeAuthPollAttempts>120 || IsDisposed){
+            if(storeAuthPollAttempts>120 || IsDisposed || Disposing){
                 if(storeAuthPollTimer!=null){storeAuthPollTimer.Stop();storeAuthPollTimer.Dispose();storeAuthPollTimer=null;}
-                storeAuthBusy=false;storeStatusMessage="Время входа через Vectra ID истекло.";SyncWebUi(true);
+                storeAuthBusy=false;
+                if(!IsDisposed && !Disposing){storeStatusMessage="Время входа через Vectra ID истекло.";SyncWebUi(true);}
                 return;
             }
+            storeAuthPollInFlight=true;
             try{
                 string output=await Task.Run(()=>RunGuardStoreCli("store-auth-poll "+sessionId));
+                if(IsDisposed || Disposing)return;
                 var lines=output.Split(new[]{'\r','\n'},StringSplitOptions.RemoveEmptyEntries);
                 if(lines.Length==0)return;
                 var rep=json.Deserialize<Dictionary<string,object>>(lines[lines.Length-1]);
@@ -1598,6 +1749,7 @@ sealed class GuardWindow : Form {
                     SyncWebUi(true);
                 }
             }catch{}
+            finally{storeAuthPollInFlight=false;}
         };
         storeAuthPollTimer.Start();
     }
@@ -1617,6 +1769,7 @@ sealed class GuardWindow : Form {
                 return RunGuardStoreCli("store-purchases",null,tok,15000);
             });
         }catch{}
+        if(IsDisposed || Disposing)return;
         storeSyncing=false;
         try{
             var lines=output.Split(new[]{'\r','\n'},StringSplitOptions.RemoveEmptyEntries);
@@ -1669,6 +1822,7 @@ sealed class GuardWindow : Form {
         string body=json.Serialize(new Dictionary<string,object>{{"orderId",orderId},{"protocol",protocol}});
         string output="";
         try{output=await Task.Run(()=>RunGuardStoreCli("store-switch-protocol -",body,null,30000));}catch{}
+        if(IsDisposed || Disposing)return;
         storeSwitchingProto=false;
         try{
             var lines=output.Split(new[]{'\r','\n'},StringSplitOptions.RemoveEmptyEntries);
@@ -1695,6 +1849,7 @@ sealed class GuardWindow : Form {
     async void RefreshStoreCatalog(){
         try{
             string output=await Task.Run(()=>RunGuardStoreCli("store-catalog",null,null,15000));
+            if(IsDisposed || Disposing)return;
             var lines=output.Split(new[]{'\r','\n'},StringSplitOptions.RemoveEmptyEntries);
             if(lines.Length==0)return;
             var rep=json.Deserialize<Dictionary<string,object>>(lines[lines.Length-1]);
@@ -1724,6 +1879,7 @@ sealed class GuardWindow : Form {
         }catch(Exception ex){
             output=json.Serialize(new Dictionary<string,object>{{"state","error"},{"detail",ex.Message},{"rc",1}});
         }
+        if(IsDisposed || Disposing)return;
         storeBusy=false;
         try{
             var lines=output.Split(new[]{'\r','\n'},StringSplitOptions.RemoveEmptyEntries);
@@ -1737,8 +1893,15 @@ sealed class GuardWindow : Form {
                 SyncWebUi(true);
                 return;
             }
+            if(!IsValidStoreId(orderId) || !IsSafeExternalUrl(payUrl)){
+                storeStatusMessage="Некорректная ссылка на оплату.";
+                SyncWebUi(true);
+                return;
+            }
             try{Process.Start(new ProcessStartInfo(payUrl){UseShellExecute=true});}catch{}
             storePendingOrderId=orderId;
+            storePendingPaymentUrl=payUrl;
+            PersistPendingOrder();
             storeStatusMessage="Ждём подтверждения оплаты…";
             SyncWebUi(true);
             StartStorePolling(orderId);
@@ -1748,38 +1911,54 @@ sealed class GuardWindow : Form {
         }
     }
     void StartStorePolling(string orderId){
+        if(!IsValidStoreId(orderId)){ClearPendingOrder();return;}
         if(storePollTimer!=null){storePollTimer.Stop();storePollTimer.Dispose();storePollTimer=null;}
+        storePollInFlight=false;
         storePollAttempts=0;
         storePollTimer=new System.Windows.Forms.Timer{Interval=3000};
         storePollTimer.Tick+=async (s,e)=>{
+            if(storePollInFlight)return;
             storePollAttempts++;
-            if(storePollAttempts>120 || IsDisposed){
-                if(storePollTimer!=null){storePollTimer.Stop();storePollTimer.Dispose();storePollTimer=null;}
-                storeStatusMessage="Время ожидания оплаты истекло.";SyncWebUi(true);
+            if(storePollAttempts>120 || IsDisposed || Disposing){
+                ClearPendingOrder();
+                if(!IsDisposed && !Disposing){storeStatusMessage="Время ожидания оплаты истекло.";SyncWebUi(true);}
                 return;
             }
+            storePollInFlight=true;
             try{
                 string output=await Task.Run(()=>RunGuardStoreCli("store-poll "+orderId,null,null,15000));
+                if(IsDisposed || Disposing)return;
+                if(storePendingOrderId!=orderId)return;
                 var lines=output.Split(new[]{'\r','\n'},StringSplitOptions.RemoveEmptyEntries);
                 if(lines.Length==0)return;
                 var rep=json.Deserialize<Dictionary<string,object>>(lines[lines.Length-1]);
                 if(rep==null)return;
                 string st=rep.ContainsKey("state")?Convert.ToString(rep["state"]):"";
                 if(st=="paid" && rep.ContainsKey("item") && rep["item"] is Dictionary<string,object>){
-                    if(storePollTimer!=null){storePollTimer.Stop();storePollTimer.Dispose();storePollTimer=null;}
+                    ClearPendingOrder();
                     var item=ParseStorePurchaseItem((Dictionary<string,object>)rep["item"]);
                     UpsertStorePurchase(item);
-                    storePendingOrderId="";
-                    storeStatusMessage="Готово! Сохранено в «Мои покупки».";
-                    currentStoreDetail="purchases";
-                    pages.SelectedIndex=5;
-                    SyncWebUi(true);
-                    if(!String.IsNullOrEmpty(item.ProxyLine)){
-                        AddPurchasedProxy(item.Country,item.ProxyLine,item.BindService);
+                    string effBind=item.BindService;
+                    if(String.IsNullOrEmpty(effBind) && String.Equals(item.Kind,"claude_account",StringComparison.OrdinalIgnoreCase))
+                        effBind="Claude";
+                    bool pureProxy=String.Equals(item.Kind,"proxy",StringComparison.OrdinalIgnoreCase) && !String.IsNullOrEmpty(item.ProxyLine);
+                    if(pureProxy){
+                        storeStatusMessage="Готово! Прокси подключён.";
+                        selectedService="";
+                        pages.SelectedIndex=0;
+                        SyncWebUi(true);
+                        AddPurchasedProxy(item.Country,item.ProxyLine,effBind,true);
+                    }else{
+                        storeStatusMessage="Готово! Сохранено в «Мои покупки».";
+                        currentStoreDetail="purchases";
+                        pages.SelectedIndex=5;
+                        SyncWebUi(true);
+                        if(!String.IsNullOrEmpty(item.ProxyLine)){
+                            AddPurchasedProxy(item.Country,item.ProxyLine,effBind,false);
+                        }
                     }
                 }else if(st=="expired" || st=="error"){
-                    if(storePollTimer!=null){storePollTimer.Stop();storePollTimer.Dispose();storePollTimer=null;}
-                    storePendingOrderId="";
+                    ClearPendingOrder();
                     storeStatusMessage=rep.ContainsKey("detail")?Convert.ToString(rep["detail"]):"Заказ не оплачен.";
                     SyncWebUi(true);
                 }else if(rep.ContainsKey("detail") && !String.IsNullOrEmpty(Convert.ToString(rep["detail"]))){
@@ -1787,13 +1966,14 @@ sealed class GuardWindow : Form {
                     SyncWebUi(true);
                 }
             }catch{}
+            finally{storePollInFlight=false;}
         };
         storePollTimer.Start();
     }
     void OpenStoreDetail(string kind){
         currentStoreDetail=kind;
         storeDetailHost.SuspendLayout();
-        storeDetailHost.Controls.Clear();
+        ClearControlsDisposing(storeDetailHost.Controls);
         var backToStore=ActionButton("←  Магазин",(s,e)=>pages.SelectedIndex=4);
         backToStore.Margin=new Padding(0,0,0,8);
         storeDetailHost.Controls.Add(backToStore);
@@ -1884,9 +2064,8 @@ sealed class GuardWindow : Form {
     }
     void PersistSavedProxies(){
         try{
-            Directory.CreateDirectory(Path.GetDirectoryName(savedLibrary));
             byte[] data=ProtectedData.Protect(Encoding.UTF8.GetBytes(json.Serialize(savedProxies)),null,DataProtectionScope.CurrentUser);
-            File.WriteAllBytes(savedLibrary,data);
+            WriteBytesAtomic(savedLibrary,data);
         }catch{}
     }
     void SaveProxyToLibrary(string scheme,string line,string country){
@@ -1902,10 +2081,17 @@ sealed class GuardWindow : Form {
         PersistSavedProxies();
         RenderSavedProxies();
     }
-    public void AddPurchasedProxy(string country,string connectionLine,string bindService=""){
+    public void AddPurchasedProxy(string country,string connectionLine,string bindService="",bool returnHome=false){
         try{
-            var ep=Endpoint(connectionLine);
-            string line=ep.User=="" && ep.Password==""?ep.Host+":"+ep.Port:Uri.EscapeDataString(ep.User)+":"+Uri.EscapeDataString(ep.Password)+"@"+ep.Host+":"+ep.Port;
+            string rawLine=(connectionLine??"").Trim();
+            if(String.IsNullOrEmpty(rawLine))return;
+            if(rawLine.StartsWith("socks5h://",StringComparison.OrdinalIgnoreCase))
+                rawLine="socks5://"+rawLine.Substring("socks5h://".Length);
+            else if(rawLine.IndexOf("://",StringComparison.Ordinal)<0)
+                rawLine="socks5://"+rawLine;
+            var ep=Endpoint(rawLine);
+            string hostPart=ep.Host.Contains(":")?"["+ep.Host.Trim('[',']')+"]":ep.Host;
+            string line=ep.User=="" && ep.Password==""?hostPart+":"+ep.Port:Uri.EscapeDataString(ep.User)+":"+Uri.EscapeDataString(ep.Password)+"@"+hostPart+":"+ep.Port;
             SaveProxyToLibrary(ep.Scheme.ToUpperInvariant(),line,country);
             int slot=0;
             if(!String.IsNullOrEmpty(bindService) && !String.IsNullOrWhiteSpace(urls[0].Text)){
@@ -1913,11 +2099,12 @@ sealed class GuardWindow : Form {
                     if(String.Equals(names[i],bindService,StringComparison.OrdinalIgnoreCase)){slot=i;break;}
                 }
             }
-            schemes[slot].Selected=ep.Scheme.ToUpperInvariant();
-            urls[slot].Text=line;
+            if(relay!=null)Disconnect();
+            retrying=false;
+            SetSlotProxy(slot,ep.Scheme.ToUpperInvariant(),line);
             pins[slot]="";
             if(slot>0)ShowRouteOptions(true);
-            if(relay!=null)Disconnect();
+            if(returnHome){selectedService="";pages.SelectedIndex=0;}
             Connect();
         }catch{}
     }
@@ -1930,7 +2117,7 @@ sealed class GuardWindow : Form {
     void RenderSavedProxies(){
         if(savedProxiesList==null)return;
         savedProxiesList.SuspendLayout();
-        savedProxiesList.Controls.Clear();
+        ClearControlsDisposing(savedProxiesList.Controls);
         foreach(var entry in savedProxies){
             var item=entry;
             var row=new TableLayoutPanel{AutoSize=true,Dock=DockStyle.Fill,ColumnCount=4,Margin=new Padding(0,2,0,2)};
@@ -1941,7 +2128,9 @@ sealed class GuardWindow : Form {
             var title=Copy(SavedProxyTitle(item),false);title.ForeColor=ink;title.Margin=new Padding(2,6,4,2);
             var use=ActionButton("Выбрать",(s,e)=>{
                 if(relay!=null)Disconnect();
-                schemes[0].Selected=item.Scheme;urls[0].Text=item.Line;
+                retrying=false;
+                SetSlotProxy(0,item.Scheme,item.Line);
+                SyncWebUi(true);
             });
             var copy=ActionButton("Копировать",(s,e)=>{
                 try{
@@ -1962,20 +2151,15 @@ sealed class GuardWindow : Form {
         updateBusy=true;updateButton.Enabled=false;updateBannerButton.Enabled=false;
         updateState.Text=action=="install"?"Скачиваем обновление…":"Проверяем обновления…";
         updateState.ForeColor=muted;
+        SyncWebUi(true);
         string output;
         try{
-            output=await Task.Run(()=>{
-                var psi=new ProcessStartInfo(Path.Combine(dir,"guard-core.exe"),"app-update-"+action+" "+Application.ProductVersion){
-                    UseShellExecute=false,CreateNoWindow=true,RedirectStandardOutput=true,RedirectStandardError=true,StandardOutputEncoding=Encoding.UTF8};
-                using(var process=Process.Start(psi)){
-                    string text=process.StandardOutput.ReadToEnd();
-                    process.WaitForExit(300000);
-                    return text;
-                }
-            });
+            var res=await Task.Run(()=>RunCoreCommand("app-update-"+action+" "+Application.ProductVersion,null,300000));
+            output=res.Stdout;
         }catch(Exception ex){
             output=json.Serialize(new Dictionary<string,object>{{"state","error"},{"detail",ex.Message}});
         }
+        if(IsDisposed || Disposing)return;
         string state="error",latest="",detail="Не удалось проверить обновления";
         try{
             var report=json.Deserialize<Dictionary<string,object>>(output);
@@ -1994,17 +2178,22 @@ sealed class GuardWindow : Form {
         }else if(state=="installing"){
             updateState.Text=String.IsNullOrEmpty(detail)?"Устанавливаем обновление…":detail;
             updateState.ForeColor=Color.FromArgb(32,201,151);
+            SyncWebUi(true);
             quitting=true;Close();
+            return;
         }else if(state=="current"){
             availableVersion="";
             updateState.Text="Установлена последняя версия ("+Application.ProductVersion+")";updateState.ForeColor=muted;
             updateButton.Text="Проверить";updateButton.BackColor=btnFill;updateButton.Enabled=true;
             updateBanner.Visible=false;
         }else{
+            availableVersion="";
             updateState.Text=String.IsNullOrEmpty(detail)?"Не удалось проверить обновления":detail;
             updateState.ForeColor=Color.FromArgb(255,107,107);
-            updateButton.Text="Проверить";updateButton.Enabled=true;updateBannerButton.Enabled=true;
+            updateButton.Text="Проверить";updateButton.BackColor=btnFill;updateButton.Enabled=true;
+            updateBanner.Visible=false;updateBannerButton.Enabled=true;
         }
+        SyncWebUi(true);
     }
     void ShowRouteOptions(bool show){
         optionalRoutes.Visible=show;routeOptions.Text=show?"Отдельные прокси  ▾":"Отдельные прокси  ▸";
@@ -2052,6 +2241,8 @@ sealed class GuardWindow : Form {
         public int Port;
     }
     ProxyEndpoint Endpoint(string text) {
+        if(text!=null && text.StartsWith("socks5h://",StringComparison.OrdinalIgnoreCase))
+            text="socks5://"+text.Substring("socks5h://".Length);
         Uri u;
         int split=text.IndexOf("://",StringComparison.Ordinal);
         if(split<1)throw new FormatException();
@@ -2070,17 +2261,12 @@ sealed class GuardWindow : Form {
     async Task<string> MeasureExit(object endpoint,int index){
         var request=json.Deserialize<Dictionary<string,object>>(json.Serialize(endpoint));
         if(index>0)request["CheckService"]=names[index];
-        var info=new ProcessStartInfo(Path.Combine(dir,"guard-core.exe"),"proxy-check"){
-            UseShellExecute=false,CreateNoWindow=true,RedirectStandardInput=true,RedirectStandardOutput=true,
-            StandardOutputEncoding=Encoding.UTF8};
-        using(var p=Process.Start(info)){
-            p.StandardInput.WriteLine(json.Serialize(request));p.StandardInput.Close();
-            string value=(await p.StandardOutput.ReadToEndAsync()).Trim();
-            p.WaitForExit();
-            System.Net.IPAddress ip;
-            if(p.ExitCode!=0 || !System.Net.IPAddress.TryParse(value,out ip))throw new IOException();
-            return ip.ToString();
-        }
+        string body=json.Serialize(request)+"\n";
+        var res=await Task.Run(()=>RunCoreCommand("proxy-check",body,30000));
+        string value=(res.Stdout??"").Trim();
+        System.Net.IPAddress ip;
+        if(res.TimedOut || res.ExitCode!=0 || !System.Net.IPAddress.TryParse(value,out ip))throw new IOException();
+        return ip.ToString();
     }
     async void Connect() {
         if(checkingProxy || relay!=null)return;
@@ -2118,8 +2304,8 @@ sealed class GuardWindow : Form {
             finally{if(File.Exists(temp))File.Delete(temp);}
             SaveProxyToLibrary(schemes[0].Selected,urls[0].Text.Trim(),"");
             pages.SelectedIndex=0;inputFeedback.Visible=false;ShowIdle("Подключаем…");Inputs(false);start.Text="Отключить прокси";State(ProxyOnly?"Запускаем прокси…":"Проверяем адреса перед подключением.",false);
-        }catch(FormatException){State("Проверьте строку прокси. Пример: логин:пароль@адрес:порт.",false);}
-         catch{Stop();State("Не удалось запустить Guard или сохранить настройки.",false);}
+        }catch(FormatException){retrying=false;State("Проверьте строку прокси. Пример: логин:пароль@адрес:порт.",false);}
+         catch{retrying=false;Stop();State("Не удалось запустить Guard или сохранить настройки.",false);}
         finally{
             checkingProxy=false;
             if(!IsDisposed && !Disposing){start.Enabled=true;Inputs(relay==null && !retrying);}
@@ -2139,11 +2325,12 @@ sealed class GuardWindow : Form {
         if(smokeMode)return;
         if(DomainLock.Enabled()){
             if(!File.Exists(ownedDomains) && ClientLock.LegacyNames().Count>0)SetDomains(true,true);
+            dns.Visible=false;
             return;
         }
         // Record ownership before UAC so a crash after applying the rule is recoverable.
         File.WriteAllText(ownedDomains,"1");
-        try{SetDomains(true,true);}
+        try{SetDomains(true,true);dns.Visible=false;}
         catch{if(!DomainLock.Enabled())File.Delete(ownedDomains);throw;}
     }
     bool ReleaseDomains(){
@@ -2239,20 +2426,9 @@ sealed class GuardWindow : Form {
             }
             string inputJson=json.Serialize(payload);
             string subCmd=action=="send"?"diag-send":"diag-collect";
-            string output=await Task.Run(()=>{
-                var psi=new ProcessStartInfo(Path.Combine(dir,"guard-core.exe"),subCmd){
-                    UseShellExecute=false,CreateNoWindow=true,
-                    RedirectStandardInput=true,RedirectStandardOutput=true,RedirectStandardError=true,
-                    StandardOutputEncoding=Encoding.UTF8};
-                using(var process=Process.Start(psi)){
-                    using(var sw=new StreamWriter(process.StandardInput.BaseStream,new UTF8Encoding(false))){
-                        sw.Write(inputJson);
-                    }
-                    string text=process.StandardOutput.ReadToEnd();
-                    if(!process.WaitForExit(25000)){try{process.Kill();}catch{}}
-                    return text;
-                }
-            });
+            var diagRes=await Task.Run(()=>RunCoreCommand(subCmd,inputJson,25000));
+            if(IsDisposed || Disposing)return;
+            string output=diagRes.Stdout;
             string state="error",reportId="",detail="Не удалось собрать диагностику.",reportJson="";
             try{
                 var res=json.Deserialize<Dictionary<string,object>>(output);
@@ -2305,6 +2481,7 @@ sealed class GuardWindow : Form {
             try{relay.StandardInput.Close();if(!relay.WaitForExit(1200))relay.Kill();}catch(InvalidOperationException){}
             relay.Dispose();relay=null;
         }
+        if(!smokeMode && !quitting && !IsDisposed)dns.Visible=DomainRulesPresent() && !retrying;
         connections.Update(null,false);lastResult.Text="Адрес ещё не проверен";relayReady=false;checkAddress.Enabled=true;checkAddress.Text="Проверить адрес";next=null;leases=null;ShowIdle("Выключен");Inputs(true);start.Text="Подключить прокси";State("Откройте настройки, чтобы подключить прокси.",false);
     }
     void RelayEnded(){
@@ -2312,7 +2489,7 @@ sealed class GuardWindow : Form {
         if(relayReady && (DateTime.UtcNow-readySince).TotalSeconds>90)retryDelay=1;
         Stop();
         if(!recover){State("Прокси не запустился. Проверьте, свободен ли его порт.",false);return;}
-        retrying=true;retryAt=DateTime.UtcNow.AddSeconds(retryDelay);
+        retrying=true;dns.Visible=false;retryAt=DateTime.UtcNow.AddSeconds(retryDelay);
         State("Повторим подключение через "+retryDelay+" с.",false);
         retryDelay=Math.Min(60,retryDelay*2);
         Inputs(false);start.Text="Отключить прокси";
@@ -2513,16 +2690,32 @@ sealed class GuardWindow : Form {
                 DomainLock.Apply(args[0]!="--domains-off");return 0;
             }catch(Exception ex){if(Environment.GetEnvironmentVariable("GITHUB_ACTIONS")!="true")MessageBox.Show(ex.Message,"Защита доменов");return 1;}
         }
-        bool smoke=args.Length==1 && args[0]=="--smoke-test";
+        bool smoke=args.Length==1 && (args[0]=="--smoke-test" || args[0]=="--smoke");
+        System.Threading.Mutex singleInstance=null;
+        if(!smoke){
+            bool createdNew=false;
+            singleInstance=new System.Threading.Mutex(true,@"Local\AIExitGuardSingleInstance",out createdNew);
+            if(!createdNew){
+                singleInstance.Dispose();
+                return 0;
+            }
+        }
         string data=smoke?Path.Combine(Path.GetTempPath(),Guid.NewGuid().ToString()):Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"AI Exit Guard");
         int result=smoke?10:0;
-        Application.EnableVisualStyles();Application.SetCompatibleTextRenderingDefault(false);
-        using(var form=new GuardWindow(data,smoke)){
-            if(smoke)form.Shown+=(s,e)=>form.BeginInvoke(new Action(async ()=>{
-                try{result=await form.ExerciseFormAsync();}catch{result=17;}
-                form.quitting=true;form.Close();
-            }));
-            Application.Run(form);
+        try{
+            Application.EnableVisualStyles();Application.SetCompatibleTextRenderingDefault(false);
+            using(var form=new GuardWindow(data,smoke)){
+                if(smoke)form.Shown+=(s,e)=>form.BeginInvoke(new Action(async ()=>{
+                    try{result=await form.ExerciseFormAsync();}catch{result=17;}
+                    form.quitting=true;form.Close();
+                }));
+                Application.Run(form);
+            }
+        }finally{
+            if(singleInstance!=null){
+                try{singleInstance.ReleaseMutex();}catch{}
+                singleInstance.Dispose();
+            }
         }
         if(smoke && Directory.Exists(data)){try{Directory.Delete(data,true);}catch{}}
         return result;

@@ -7,6 +7,7 @@ struct StoreProduct: Codable, Identifiable {
     let subtitle: String
     let available: Bool
     let priceLabel: String?
+    let pricesRub: [String: Int]?
     let countries: [String]?
     let amountsUsd: [Int]?
     let months: [Int]?
@@ -187,13 +188,13 @@ final class StoreModel: ObservableObject {
     @Published var screen: String? = nil
     @Published var products: [StoreProduct] = [
         StoreProduct(id: "proxy", title: "Чистый прокси", subtitle: "Статический IP без скачков и банов",
-                     available: false, priceLabel: nil,
+                     available: false, priceLabel: nil, pricesRub: nil,
                      countries: ["Нидерланды", "Германия", "США", "Финляндия", "Великобритания", "Сингапур", "Япония"],
                      amountsUsd: nil, months: [1, 3], bundleLabel: nil),
         StoreProduct(id: "vectra_card", title: "Карта Vectra Pay", subtitle: "Для оплаты Claude, ChatGPT и Cursor",
-                     available: false, priceLabel: nil, countries: nil, amountsUsd: [20, 100, 200], months: nil, bundleLabel: nil),
+                     available: false, priceLabel: nil, pricesRub: nil, countries: nil, amountsUsd: [20, 100, 200], months: nil, bundleLabel: nil),
         StoreProduct(id: "claude_account", title: "Аккаунт Claude", subtitle: "Верифицированный · можно сразу с IP",
-                     available: false, priceLabel: nil, countries: nil, amountsUsd: nil, months: nil, bundleLabel: "Добавить личный IP")
+                     available: false, priceLabel: nil, pricesRub: nil, countries: nil, amountsUsd: nil, months: nil, bundleLabel: "Добавить личный IP")
     ]
     @Published var purchases: [StorePurchased] = []
     @Published var auth: StoreVectraAuth? = nil
@@ -210,18 +211,66 @@ final class StoreModel: ObservableObject {
     @Published var statusMessage = ""
     @Published var copiedKey = ""
     @Published var revealedPasswordId = ""
+    @Published var pendingOrderId = ""
+    @Published var pendingPaymentUrl = ""
+    var onOrderPaid: ((StorePurchased) -> Void)?
     private var pollTimer: Timer?
+    private var pollInFlight = false
     private var authPollTimer: Timer?
+    private var openedDirectly = false
     private static let pendingOrderKey = "guardStorePendingOrderId"
+    private static let pendingPaymentUrlKey = "guardStorePendingPaymentUrl"
+    private static let pendingBindServiceKey = "guardStorePendingBindService"
+    private static let rubFormatter: NumberFormatter = {
+        let nf = NumberFormatter()
+        nf.numberStyle = .decimal
+        nf.groupingSeparator = " "
+        nf.maximumFractionDigits = 0
+        return nf
+    }()
 
     init() {
         purchases = StoreVault.load()
         auth = StoreVault.loadAuth()
+        pendingOrderId = UserDefaults.standard.string(forKey: Self.pendingOrderKey) ?? ""
+        pendingPaymentUrl = UserDefaults.standard.string(forKey: Self.pendingPaymentUrlKey) ?? ""
     }
 
     var isOpen: Bool { screen != nil }
+    var isAwaitingPayment: Bool { !pendingOrderId.isEmpty }
 
-    private func runGuardCLI(_ args: [String], token: String? = nil) -> Data? {
+    static func validatedWebURL(_ raw: String) -> URL? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let url = URL(string: trimmed),
+              let scheme = url.scheme?.lowercased(),
+              let host = url.host?.lowercased(), !host.isEmpty else { return nil }
+        if scheme == "https" { return url }
+        if scheme == "http" && (host == "localhost" || host == "127.0.0.1") { return url }
+        return nil
+    }
+
+    func openPendingPayment() {
+        guard let url = Self.validatedWebURL(pendingPaymentUrl) else { return }
+        NSWorkspace.shared.open(url)
+    }
+
+    func formatRub(_ amount: Int) -> String {
+        let formatted = Self.rubFormatter.string(from: NSNumber(value: amount)) ?? "\(amount)"
+        return "\(formatted) ₽"
+    }
+
+    func priceLabel(for productId: String, variantKey: String? = nil) -> String? {
+        guard let prod = product(productId) else { return nil }
+        if let key = variantKey, let amount = prod.pricesRub?[key], amount > 0 {
+            return formatRub(amount)
+        }
+        if let label = prod.priceLabel, !label.isEmpty {
+            return label
+        }
+        return nil
+    }
+
+    private func runGuardCLI(_ args: [String], stdin: Data? = nil, token: String? = nil) -> Data? {
         let p = Process()
         p.executableURL = Bundle.main.resourceURL?.appendingPathComponent("guard")
         p.arguments = args
@@ -234,8 +283,18 @@ final class StoreModel: ObservableObject {
         p.environment = env
         let out = Pipe()
         p.standardOutput = out
-        p.standardError = Pipe()
+        p.standardError = FileHandle.nullDevice
+        var inPipe: Pipe? = nil
+        if stdin != nil {
+            let pipe = Pipe()
+            p.standardInput = pipe
+            inPipe = pipe
+        }
         guard (try? p.run()) != nil else { return nil }
+        if let stdin, let inPipe {
+            try? inPipe.fileHandleForWriting.write(contentsOf: stdin)
+            try? inPipe.fileHandleForWriting.close()
+        }
         let data = out.fileHandleForReading.readDataToEndOfFile()
         p.waitUntilExit()
         guard let line = data.split(separator: 10).last else { return nil }
@@ -243,33 +302,63 @@ final class StoreModel: ObservableObject {
     }
 
     func open(_ target: String = "list", onPaid: ((StorePurchased) -> Void)? = nil) {
-        statusMessage = ""
+        if !isAwaitingPayment {
+            statusMessage = ""
+        }
+        openedDirectly = (screen == nil && target != "list")
         screen = target
         refreshCatalog()
         if auth != nil {
             syncVectraPurchases(silent: true)
         }
-        if let savedOrderId = UserDefaults.standard.string(forKey: Self.pendingOrderKey),
-           !savedOrderId.isEmpty, pollTimer == nil {
+        resumePendingOrderIfNeeded(onPaid: onPaid)
+    }
+
+    func resumePendingOrderIfNeeded(onPaid: ((StorePurchased) -> Void)? = nil) {
+        let savedOrderId = UserDefaults.standard.string(forKey: Self.pendingOrderKey) ?? ""
+        guard !savedOrderId.isEmpty else { return }
+        if pendingOrderId != savedOrderId {
+            pendingOrderId = savedOrderId
+        }
+        if pendingPaymentUrl.isEmpty,
+           let savedUrl = UserDefaults.standard.string(forKey: Self.pendingPaymentUrlKey) {
+            pendingPaymentUrl = savedUrl
+        }
+        if pollTimer == nil {
             statusMessage = "Проверяем незавершённую оплату…"
-            startPolling(orderId: savedOrderId) { item in
-                onPaid?(item)
-            }
+            startPolling(orderId: savedOrderId, onPaid: onPaid)
         }
     }
 
-    func goBack() {
+    func cancelPendingOrder() {
         pollTimer?.invalidate()
         pollTimer = nil
+        pollInFlight = false
+        pendingOrderId = ""
+        pendingPaymentUrl = ""
+        UserDefaults.standard.removeObject(forKey: Self.pendingOrderKey)
+        UserDefaults.standard.removeObject(forKey: Self.pendingPaymentUrlKey)
+        UserDefaults.standard.removeObject(forKey: Self.pendingBindServiceKey)
+        statusMessage = ""
+    }
+
+    func goBack() {
         authPollTimer?.invalidate()
         authPollTimer = nil
         authBusy = false
-        statusMessage = ""
+        revealedPasswordId = ""
+        if !isAwaitingPayment {
+            statusMessage = ""
+        }
         guard let current = screen else { return }
         if current == "list" {
+            openedDirectly = false
             screen = nil
         } else if current.hasPrefix("item:") {
             screen = "purchases"
+        } else if openedDirectly {
+            openedDirectly = false
+            screen = nil
         } else {
             screen = "list"
         }
@@ -280,8 +369,13 @@ final class StoreModel: ObservableObject {
     }
 
     func copyText(_ text: String, key: String) {
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(text, forType: .string)
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        let item = NSPasteboardItem()
+        item.setString(text, forType: .string)
+        item.setData(Data(), forType: NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType"))
+        item.setData(Data(), forType: NSPasteboard.PasteboardType("org.nspasteboard.TransientType"))
+        pb.writeObjects([item])
         copiedKey = key
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.3) { [weak self] in
             if self?.copiedKey == key { self?.copiedKey = "" }
@@ -329,7 +423,7 @@ final class StoreModel: ObservableObject {
             DispatchQueue.main.async {
                 guard let rep, (rep.rc ?? 1) == 0,
                       let sid = rep.sessionId, let urlStr = rep.authUrl,
-                      let url = URL(string: urlStr) else {
+                      let url = Self.validatedWebURL(urlStr) else {
                     self.authBusy = false
                     self.statusMessage = rep?.detail ?? "Не удалось открыть вход через Vectra ID."
                     return
@@ -394,9 +488,8 @@ final class StoreModel: ObservableObject {
         DispatchQueue.global(qos: .utility).async { [weak self] in
             guard let self else { return }
             if !localOrderIds.isEmpty,
-               let claimData = try? JSONSerialization.data(withJSONObject: ["orderIds": localOrderIds]),
-               let claimStr = String(data: claimData, encoding: .utf8) {
-                _ = self.runGuardCLI(["store-claim", claimStr], token: currentAuth.token)
+               let claimData = try? JSONSerialization.data(withJSONObject: ["orderIds": localOrderIds]) {
+                _ = self.runGuardCLI(["store-claim", "-"], stdin: claimData, token: currentAuth.token)
             }
             let raw = self.runGuardCLI(["store-purchases"], token: currentAuth.token)
             let rep = raw.flatMap { try? JSONDecoder().decode(StorePurchasesReport.self, from: $0) }
@@ -444,14 +537,13 @@ final class StoreModel: ObservableObject {
         switchingProtocol = true
         statusMessage = "Переключаем протокол на \(targetProtocol.uppercased())…"
         let payload: [String: String] = ["orderId": oid, "protocol": targetProtocol]
-        guard let jsonData = try? JSONSerialization.data(withJSONObject: payload),
-              let jsonStr = String(data: jsonData, encoding: .utf8) else {
+        guard let jsonData = try? JSONSerialization.data(withJSONObject: payload) else {
             switchingProtocol = false
             return
         }
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self else { return }
-            let raw = self.runGuardCLI(["store-switch-protocol", jsonStr])
+            let raw = self.runGuardCLI(["store-switch-protocol", "-"], stdin: jsonData)
             let rep = raw.flatMap { try? JSONDecoder().decode(StoreOrderReport.self, from: $0) }
             DispatchQueue.main.async {
                 self.switchingProtocol = false
@@ -483,59 +575,101 @@ final class StoreModel: ObservableObject {
         }
     }
 
-    func createOrder(_ payload: [String: Any], onPaid: @escaping (StorePurchased) -> Void) {
+    func createOrder(_ payload: [String: Any], onPaid: ((StorePurchased) -> Void)? = nil) {
         guard !busy,
-              let jsonData = try? JSONSerialization.data(withJSONObject: payload),
-              let jsonStr = String(data: jsonData, encoding: .utf8) else { return }
+              let jsonData = try? JSONSerialization.data(withJSONObject: payload) else { return }
+        let requestedBind = payload["bindService"] as? String
         busy = true
         statusMessage = "Создаём заказ…"
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self else { return }
-            let raw = self.runGuardCLI(["store-order", jsonStr])
+            let raw = self.runGuardCLI(["store-order", "-"], stdin: jsonData)
             let report = raw.flatMap { try? JSONDecoder().decode(StoreOrderReport.self, from: $0) }
             DispatchQueue.main.async {
                 self.busy = false
                 guard let report, (report.rc ?? 1) == 0, let orderId = report.orderId,
-                      let urlStr = report.paymentUrl, let url = URL(string: urlStr) else {
+                      let urlStr = report.paymentUrl, let url = Self.validatedWebURL(urlStr) else {
                     self.statusMessage = report?.detail ?? "Сервис оплаты скоро заработает."
                     return
                 }
-                NSWorkspace.shared.open(url)
+                self.pendingOrderId = orderId
+                self.pendingPaymentUrl = url.absoluteString
                 UserDefaults.standard.set(orderId, forKey: Self.pendingOrderKey)
+                UserDefaults.standard.set(url.absoluteString, forKey: Self.pendingPaymentUrlKey)
+                if let requestedBind, !requestedBind.isEmpty {
+                    UserDefaults.standard.set(requestedBind, forKey: Self.pendingBindServiceKey)
+                } else {
+                    UserDefaults.standard.removeObject(forKey: Self.pendingBindServiceKey)
+                }
+                NSWorkspace.shared.open(url)
                 self.statusMessage = "Ждём подтверждения оплаты…"
                 self.startPolling(orderId: orderId, onPaid: onPaid)
             }
         }
     }
 
-    private func startPolling(orderId: String, onPaid: @escaping (StorePurchased) -> Void) {
+    private func resolvePendingBindService(_ item: StorePurchased) -> StorePurchased {
+        let savedBind = UserDefaults.standard.string(forKey: Self.pendingBindServiceKey)
+        guard (item.bindService == nil || item.bindService?.isEmpty == true),
+              let savedBind, !savedBind.isEmpty else {
+            return item
+        }
+        return StorePurchased(
+            id: item.id, kind: item.kind, title: item.title, country: item.country,
+            expiresAt: item.expiresAt, proxyLine: item.proxyLine, cardNumber: item.cardNumber,
+            cardExp: item.cardExp, cardCvc: item.cardCvc, billingAddress: item.billingAddress,
+            amountUsd: item.amountUsd, accountEmail: item.accountEmail, accountPass: item.accountPass,
+            bindService: savedBind, orderId: item.orderId, renewable: item.renewable
+        )
+    }
+
+    private func clearPendingOrderState() {
         pollTimer?.invalidate()
+        pollTimer = nil
+        pollInFlight = false
+        pendingOrderId = ""
+        pendingPaymentUrl = ""
+        UserDefaults.standard.removeObject(forKey: Self.pendingOrderKey)
+        UserDefaults.standard.removeObject(forKey: Self.pendingPaymentUrlKey)
+        UserDefaults.standard.removeObject(forKey: Self.pendingBindServiceKey)
+    }
+
+    private func startPolling(orderId: String, onPaid: ((StorePurchased) -> Void)? = nil) {
+        pollTimer?.invalidate()
+        pollInFlight = false
         var attempts = 0
-        pollTimer = Timer.scheduledTimer(withTimeInterval: 3, repeats: true) { [weak self] timer in
+        let timer = Timer(timeInterval: 3, repeats: true) { [weak self] timer in
             guard let self else { timer.invalidate(); return }
+            guard !self.pollInFlight else { return }
             attempts += 1
             if attempts > 120 {
-                timer.invalidate()
-                self.pollTimer = nil
+                self.clearPendingOrderState()
                 self.statusMessage = "Время ожидания оплаты истекло."
                 return
             }
+            self.pollInFlight = true
             DispatchQueue.global(qos: .utility).async {
-                guard let raw = self.runGuardCLI(["store-poll", orderId]),
-                      let rep = try? JSONDecoder().decode(StoreOrderReport.self, from: raw) else { return }
+                let raw = self.runGuardCLI(["store-poll", orderId])
+                let rep = raw.flatMap { try? JSONDecoder().decode(StoreOrderReport.self, from: $0) }
                 DispatchQueue.main.async {
-                    if rep.state == "paid", let item = rep.item {
-                        timer.invalidate()
-                        self.pollTimer = nil
-                        UserDefaults.standard.removeObject(forKey: Self.pendingOrderKey)
+                    self.pollInFlight = false
+                    guard self.pendingOrderId == orderId else { return }
+                    guard let rep else { return }
+                    if rep.state == "paid", let rawItem = rep.item {
+                        let item = self.resolvePendingBindService(rawItem)
+                        self.clearPendingOrderState()
                         self.upsertPurchase(item)
                         self.statusMessage = "Готово! Сохранено в «Мои покупки»."
-                        self.screen = "item:" + item.id
-                        onPaid(item)
+                        if item.kind == "proxy" {
+                            self.openedDirectly = false
+                            self.screen = nil
+                        } else {
+                            self.screen = "item:" + item.id
+                        }
+                        self.onOrderPaid?(item)
+                        onPaid?(item)
                     } else if rep.state == "expired" || rep.state == "error" {
-                        timer.invalidate()
-                        self.pollTimer = nil
-                        UserDefaults.standard.removeObject(forKey: Self.pendingOrderKey)
+                        self.clearPendingOrderState()
                         self.statusMessage = rep.detail ?? "Заказ не оплачен."
                     } else if let detail = rep.detail, !detail.isEmpty {
                         self.statusMessage = detail
@@ -543,6 +677,8 @@ final class StoreModel: ObservableObject {
                 }
             }
         }
+        RunLoop.main.add(timer, forMode: .common)
+        pollTimer = timer
     }
 }
 
@@ -638,8 +774,12 @@ struct StoreView: View {
                         }
                         VStack(alignment: .leading, spacing: 6) {
                             VectraSectionLabel("Срок")
+                            let showSixMonths = prod?.months?.contains(6) == true || prod?.pricesRub?["6"] != nil
+                            let monthOptions: [(String, Int)] = showSixMonths
+                                ? [("1 месяц", 1), ("3 месяца", 3), ("6 месяцев", 6)]
+                                : [("1 месяц", 1), ("3 месяца", 3)]
                             VectraSegmentedControl(
-                                options: [("1 месяц", 1), ("3 месяца", 3)],
+                                options: monthOptions,
                                 selection: $store.selectedMonths
                             )
                         }
@@ -653,7 +793,7 @@ struct StoreView: View {
                     }
                 }
                 .vectraAppear(index: 1, trigger: screenKey)
-                let priceHint = prod?.priceLabel.map { " · \($0)" } ?? ""
+                let priceHint = store.priceLabel(for: "proxy", variantKey: "\(store.selectedMonths)").map { " · \($0)" } ?? ""
                 orderButton(available: prod?.available == true,
                             title: prod?.available == true ? "Оплатить\(priceHint)" : "Оплатить · Скоро") {
                     store.createOrder([
@@ -661,11 +801,7 @@ struct StoreView: View {
                         "country": store.selectedCountry,
                         "months": store.selectedMonths,
                         "protocol": store.selectedProtocol
-                    ]) { item in
-                        if let line = item.proxyLine, !line.isEmpty {
-                            proxy.addPurchasedProxy(country: item.country ?? store.selectedCountry, line: line, bindService: item.bindService)
-                        }
-                    }
+                    ])
                 }
                 .vectraAppear(index: 2, trigger: screenKey)
                 Text("После оплаты прокси сам добавится в Guard и подключится.")
@@ -700,10 +836,10 @@ struct StoreView: View {
                     }
                 }
                 .vectraAppear(index: 1, trigger: screenKey)
-                let priceHint = prod?.priceLabel.map { " · \($0)" } ?? ""
+                let priceHint = store.priceLabel(for: "vectra_card", variantKey: "\(store.selectedAmount)").map { " · \($0)" } ?? ""
                 orderButton(available: prod?.available == true,
                             title: prod?.available == true ? "Выпустить карту\(priceHint)" : "Выпустить карту · Скоро") {
-                    store.createOrder(["productId": "vectra_card", "amountUsd": store.selectedAmount]) { _ in }
+                    store.createOrder(["productId": "vectra_card", "amountUsd": store.selectedAmount])
                 }
                 .vectraAppear(index: 2, trigger: screenKey)
                 Text("После оплаты карта появится в «Мои покупки» с копированием в 1 клик.")
@@ -743,14 +879,11 @@ struct StoreView: View {
                     }
                 }
                 .vectraAppear(index: 1, trigger: screenKey)
-                let priceHint = prod?.priceLabel.map { " · \($0)" } ?? ""
+                let claudeKey = store.includePersonalIP ? "withProxy" : "base"
+                let priceHint = store.priceLabel(for: "claude_account", variantKey: claudeKey).map { " · \($0)" } ?? ""
                 orderButton(available: prod?.available == true,
                             title: prod?.available == true ? "Оплатить\(priceHint)" : "Оплатить · Скоро") {
-                    store.createOrder(["productId": "claude_account", "withProxy": store.includePersonalIP]) { item in
-                        if let line = item.proxyLine, !line.isEmpty {
-                            proxy.addPurchasedProxy(country: item.country ?? "US", line: line, bindService: item.bindService ?? "Claude")
-                        }
-                    }
+                    store.createOrder(["productId": "claude_account", "withProxy": store.includePersonalIP])
                 }
                 .vectraAppear(index: 2, trigger: screenKey)
                 Text("Логин, пароль и почта сохранятся в «Мои покупки».")
@@ -834,8 +967,11 @@ struct StoreView: View {
                             VectraDivider()
                         }
                         if let exp = item.cardExp, !exp.isEmpty {
-                            let cvc = item.cardCvc ?? ""
-                            copyRow(label: "Срок и CVC", value: cvc.isEmpty ? exp : "\(exp) · \(cvc)", key: "exp")
+                            copyRow(label: "Срок действия", value: exp, key: "exp")
+                            VectraDivider()
+                        }
+                        if let cvc = item.cardCvc, !cvc.isEmpty {
+                            copyRow(label: "CVC", value: cvc, key: "cvc")
                             VectraDivider()
                         }
                         if let addr = item.billingAddress, !addr.isEmpty {
@@ -905,11 +1041,7 @@ struct StoreView: View {
                                         "productId": "proxy_renew",
                                         "renewOrderId": oid,
                                         "months": 1
-                                    ]) { renewed in
-                                        if let line = renewed.proxyLine, !line.isEmpty {
-                                            proxy.addPurchasedProxy(country: renewed.country ?? item.country ?? "", line: line, bindService: renewed.bindService)
-                                        }
-                                    }
+                                    ])
                                 }
                                 .buttonStyle(VectraTonalButtonStyle(compact: false, positive: false))
                                 .disabled(store.busy)
@@ -920,11 +1052,7 @@ struct StoreView: View {
                                         "productId": "proxy_renew",
                                         "renewOrderId": oid,
                                         "months": 3
-                                    ]) { renewed in
-                                        if let line = renewed.proxyLine, !line.isEmpty {
-                                            proxy.addPurchasedProxy(country: renewed.country ?? item.country ?? "", line: line, bindService: renewed.bindService)
-                                        }
-                                    }
+                                    ])
                                 }
                                 .buttonStyle(VectraTonalButtonStyle(compact: false, positive: false))
                                 .disabled(store.busy)
@@ -961,16 +1089,23 @@ struct StoreView: View {
                     .foregroundStyle(VectraTheme.cyanLight)
                     .fixedSize(horizontal: false, vertical: true)
             }
-        }
-        .onAppear {
-            if let savedId = UserDefaults.standard.string(forKey: "guardStorePendingOrderId"),
-               !savedId.isEmpty {
-                store.open(store.screen ?? "list") { item in
-                    if let line = item.proxyLine, !line.isEmpty {
-                        proxy.addPurchasedProxy(country: item.country ?? "", line: line, bindService: item.bindService)
+            if store.isAwaitingPayment {
+                HStack(spacing: 6) {
+                    if StoreModel.validatedWebURL(store.pendingPaymentUrl) != nil {
+                        Button("Открыть оплату") {
+                            store.openPendingPayment()
+                        }
+                        .buttonStyle(VectraTonalButtonStyle(compact: true, fullWidth: true))
                     }
+                    Button("Отменить") {
+                        store.cancelPendingOrder()
+                    }
+                    .buttonStyle(VectraNeutralButtonStyle(compact: true))
                 }
             }
+        }
+        .onAppear {
+            store.resumePendingOrderIfNeeded()
         }
     }
 

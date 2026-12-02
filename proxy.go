@@ -3,6 +3,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/tls"
 	"encoding/base64"
@@ -67,7 +68,64 @@ func (s proxySpec) endpoint() string { return net.JoinHostPort(s.Host, strconv.I
 func (s proxySpec) valid() bool {
 	return (s.Scheme == "http" || s.Scheme == "https" || s.Scheme == "socks5") && s.Host != "" && !strings.ContainsAny(s.Host, " /@?#\r\n\t") && s.Port > 0 && s.Port <= 65535 && !(s.Host == "127.0.0.1" && s.Port == 39178) && len(s.User) <= 255 && len(s.Password) <= 255 && (s.Password == "" || s.User != "")
 }
+func validHostname(host string) bool {
+	if host == "" {
+		return false
+	}
+	host = strings.TrimSuffix(host, ".")
+	if host == "" || len(host) > 253 {
+		return false
+	}
+	labelLen := 0
+	for i := 0; i < len(host); i++ {
+		c := host[i]
+		if c == '.' {
+			if labelLen == 0 || host[i-1] == '-' {
+				return false
+			}
+			labelLen = 0
+			continue
+		}
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-') {
+			return false
+		}
+		if labelLen == 0 && c == '-' {
+			return false
+		}
+		labelLen++
+		if labelLen > 63 {
+			return false
+		}
+	}
+	return labelLen > 0 && host[len(host)-1] != '-'
+}
+
+type bufferedConn struct {
+	net.Conn
+	r io.Reader
+}
+
+func (c *bufferedConn) Read(p []byte) (int, error) {
+	return c.r.Read(p)
+}
+
+func (c *bufferedConn) CloseWrite() error {
+	if wc, ok := c.Conn.(interface{ CloseWrite() error }); ok {
+		return wc.CloseWrite()
+	}
+	return nil
+}
+
+func closeWrite(c net.Conn) {
+	if wc, ok := c.(interface{ CloseWrite() error }); ok {
+		_ = wc.CloseWrite()
+	}
+}
+
 func aiHost(host string) bool {
+	if !validHostname(host) {
+		return false
+	}
 	host = strings.ToLower(strings.TrimSuffix(host, "."))
 	if host == geminiAPI || slices.Contains(explicitGoogleHosts, host) {
 		return true
@@ -107,6 +165,9 @@ const (
 )
 
 func (s proxySpec) tunnel(ctx context.Context, host string) (net.Conn, error) {
+	if !validHostname(host) {
+		return nil, errors.New("invalid host")
+	}
 	dial := net.Dialer{Timeout: upstreamDialTimeout}
 	c, e := dial.DialContext(ctx, "tcp", s.endpoint())
 	if e != nil {
@@ -131,15 +192,25 @@ func (s proxySpec) tunnel(ctx context.Context, host string) (net.Conn, error) {
 				req.Header.Set("Proxy-Authorization", "Basic "+base64.StdEncoding.EncodeToString([]byte(s.User+":"+s.Password)))
 			}
 			if e = req.Write(c); e == nil {
+				br := bufio.NewReader(io.LimitReader(c, 65536))
 				var response *http.Response
-				response, e = http.ReadResponse(bufio.NewReader(io.LimitReader(c, 65536)), &req)
-				if e == nil && response.StatusCode != 200 {
-					if response.StatusCode == http.StatusGatewayTimeout {
-						e = errGatewayTimeout
-					} else if response.StatusCode == 407 {
-						e = errProxyAuth
-					} else {
-						e = errors.New("proxy refused tunnel")
+				response, e = http.ReadResponse(br, &req)
+				if e == nil {
+					defer response.Body.Close()
+					if response.StatusCode != 200 {
+						if response.StatusCode == http.StatusGatewayTimeout {
+							e = errGatewayTimeout
+						} else if response.StatusCode == 407 {
+							e = errProxyAuth
+						} else {
+							e = errors.New("proxy refused tunnel")
+						}
+					} else if n := br.Buffered(); n > 0 {
+						var extra []byte
+						extra, e = br.Peek(n)
+						if e == nil {
+							c = &bufferedConn{Conn: c, r: io.MultiReader(bytes.NewReader(bytes.Clone(extra)), c)}
+						}
 					}
 				}
 			}
@@ -219,7 +290,7 @@ func (s proxySpec) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	host, port, e := net.SplitHostPort(r.Host)
-	if r.Method != "CONNECT" || e != nil || port != "443" || len(host) > 253 || (!aiHost(host) && !isIdentityHost(host)) {
+	if r.Method != "CONNECT" || e != nil || port != "443" || !validHostname(host) || (!aiHost(host) && !isIdentityHost(host)) {
 		http.Error(w, "Destination outside AI route", 403)
 		return
 	}
@@ -276,9 +347,16 @@ func (s proxySpec) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	done := make(chan struct{})
-	go func() { io.Copy(peer, buffer); peer.Close(); close(done) }()
-	io.Copy(client, peer)
-	client.Close()
+	go func() {
+		_, _ = io.Copy(peer, buffer)
+		closeWrite(peer)
+		close(done)
+	}()
+	_, peerErr := io.Copy(client, peer)
+	closeWrite(client)
+	if peerErr != nil {
+		client.Close()
+	}
 	<-done
 }
 

@@ -145,3 +145,103 @@ func TestPACScopesSharedGoogleToItsClient(t *testing.T) {
 		}
 	}
 }
+
+func TestValidHostnameRejectsInjection(t *testing.T) {
+	bad := []string{
+		"",
+		".",
+		".openai.com",
+		"api..openai.com",
+		"api.openai.com..",
+		"-api.openai.com",
+		"api-.openai.com",
+		"evil\r\nHost: attacker.com\r\n\r\n.openai.com",
+		"evil\n.claude.ai",
+		"evil\r.claude.ai",
+		"foo bar.openai.com",
+		"foo\t.openai.com",
+		"foo:443.openai.com",
+		"foo/bar.openai.com",
+		"foo@bar.openai.com",
+		strings.Repeat("a", 64) + ".openai.com",
+		strings.Repeat("a.", 128) + "openai.com",
+	}
+	spec := proxySpec{Scheme: "http", Host: "127.0.0.1", Port: 1}
+	for _, h := range bad {
+		if validHostname(h) {
+			t.Errorf("validHostname(%q) = true, want false", h)
+		}
+		if aiHost(h) {
+			t.Errorf("aiHost(%q) = true, want false", h)
+		}
+		if ingressAllowed(h) {
+			t.Errorf("ingressAllowed(%q) = true, want false", h)
+		}
+		if _, err := spec.tunnel(context.Background(), h); err == nil {
+			t.Errorf("tunnel(%q) unexpectedly succeeded", h)
+		}
+	}
+}
+
+func TestTunnelPreservesBufferedBytesAndHalfClose(t *testing.T) {
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		_ = c.SetDeadline(time.Now().Add(4 * time.Second))
+		br := bufio.NewReader(c)
+		if _, err := http.ReadRequest(br); err != nil {
+			return
+		}
+		// Coalesce CONNECT response and initial tunnel payload in one write.
+		_, _ = io.WriteString(c, "HTTP/1.1 200 Connection Established\r\n\r\nearly-bytes\n")
+		// Wait for client's half-close EOF before replying with final payload.
+		reqData, err := io.ReadAll(br)
+		if err == nil && string(reqData) == "client-payload" {
+			_, _ = io.WriteString(c, "after-half-close\n")
+		}
+	}()
+	h, p, _ := net.SplitHostPort(ln.Addr().String())
+	port, _ := strconv.Atoi(p)
+	spec := proxySpec{Scheme: "http", Host: h, Port: port}
+	spec.gate = &relayGate{}
+	spec.gate.set(time.Now().Add(time.Minute))
+	defer spec.gate.set(time.Time{})
+
+	local := httptest.NewServer(spec)
+	defer local.Close()
+
+	rawConn, err := net.DialTimeout("tcp4", strings.TrimPrefix(local.URL, "http://"), 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rawConn.Close()
+	_ = rawConn.SetDeadline(time.Now().Add(4 * time.Second))
+	_, _ = io.WriteString(rawConn, "CONNECT api.openai.com:443 HTTP/1.1\r\nHost: api.openai.com:443\r\n\r\n")
+	br := bufio.NewReader(rawConn)
+	resp, err := http.ReadResponse(br, &http.Request{Method: "CONNECT"})
+	if err != nil || resp.StatusCode != 200 {
+		t.Fatalf("connect failed: %v %v", resp, err)
+	}
+	resp.Body.Close()
+
+	_, _ = io.WriteString(rawConn, "client-payload")
+	if err := rawConn.(*net.TCPConn).CloseWrite(); err != nil {
+		t.Fatal(err)
+	}
+	got, err := io.ReadAll(br)
+	if err != nil {
+		t.Fatalf("read after half-close failed: %v", err)
+	}
+	want := "early-bytes\nafter-half-close\n"
+	if string(got) != want {
+		t.Fatalf("got %q, want %q", string(got), want)
+	}
+}

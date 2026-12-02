@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"strings"
 	"testing"
@@ -137,14 +138,23 @@ func TestDesktopVerdict(t *testing.T) {
 	if cfg.refusal(offline, countries, now) == "" {
 		t.Fatal("unverified region accepted")
 	}
-	for _, c := range []struct {
-		r   result
-		pin string
-		at  time.Time
-	}{{r, "192.0.2.4", now}, {r, r.IP, now.AddDate(0, 0, 91)}} {
-		if (desktopConfig{Expected: c.pin}).refusal(c.r, countries, c.at) == "" {
-			t.Fatal("unexpected open")
+	// Region policy must never brick users after 90 days or under clock skew,
+	// while country and IP-pin checks remain active at all times.
+	for _, at := range []time.Time{now.AddDate(0, 0, 91), now.AddDate(2, 0, 0), now.AddDate(-1, 0, 0)} {
+		if reason := (desktopConfig{Expected: r.IP}).refusal(r, countries, at); reason != "" {
+			t.Fatalf("unexpected refusal at %v: %s", at, reason)
 		}
+		if !(desktopConfig{Expected: r.IP}).temporaryReading(result{IP: r.IP, TraceCountry: "DE"}, "ChatGPT", countries, at) {
+			t.Fatalf("unexpected temporaryReading rejection at %v", at)
+		}
+		blocked := r
+		blocked.TraceCountry = "RU"
+		if (desktopConfig{Expected: r.IP}).refusal(blocked, countries, at) == "" {
+			t.Fatalf("country check bypassed at %v", at)
+		}
+	}
+	if (desktopConfig{Expected: "192.0.2.4"}).refusal(r, countries, now) == "" {
+		t.Fatal("unexpected open for mismatched pin")
 	}
 	for _, mutate := range []func(*result){func(r *result) { r.Risk = nil }, func(r *result) { r.AssessmentIP = "" }, func(r *result) { r.TraceCountry = "RU" }, func(r *result) { r.InfoChecked = false }, func(r *result) { r.Status = "red" }} {
 		v := r
@@ -235,6 +245,41 @@ func TestDesktopAdvisoryDistinguishesConfirmedRisk(t *testing.T) {
 		modify(&r)
 		if !cfg.highRisk(r, countries) {
 			t.Fatalf("positive evidence not shown as high risk: %+v", r)
+		}
+	}
+}
+
+func TestRefreshDesktopSkipsPausedCommonWithoutError(t *testing.T) {
+	var countries map[string]string
+	if err := json.Unmarshal(regionData, &countries); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel() // Ensure no external network calls are made.
+	cfg := desktopConfig{
+		proxyPlan: proxyPlan{
+			Common:       proxySpec{Scheme: "http", Host: "127.0.0.1", Port: 1},
+			CommonPaused: true,
+		},
+		Expected:       "192.0.2.1",
+		DetailedStatus: true,
+	}
+	relay := &serviceRelay{}
+	relay.configure(cfg.proxyPlan)
+	defer relay.close()
+	state := map[string]desktopRoute{}
+	var out bytes.Buffer
+	refreshDesktop(ctx, cfg, relay, countries, state, &out)
+	for _, svc := range services {
+		route, ok := state[svc]
+		if !ok {
+			t.Fatalf("missing state for paused service %s", svc)
+		}
+		if route.Until != 0 || route.HighRisk {
+			t.Fatalf("paused service %s should be closed without high risk: %+v", svc, route)
+		}
+		if strings.Contains(route.Reason, "Не удалось проверить выход") {
+			t.Fatalf("paused service %s reported exit check failure: %q", svc, route.Reason)
 		}
 	}
 }

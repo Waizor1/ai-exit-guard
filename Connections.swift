@@ -1,3 +1,5 @@
+import Combine
+import Darwin
 import SwiftUI
 
 struct ConnectionRow:Decodable, Identifiable {
@@ -37,10 +39,37 @@ final class ConnectionList:ObservableObject {
                 var env=ProcessInfo.processInfo.environment
                 env["AI_GUARD_ACTIVITY_SOCKET"]=socket
                 p.environment=env;p.standardOutput=output;p.standardError=FileHandle.nullDevice
+                let done=DispatchSemaphore(value:0)
+                p.terminationHandler={ _ in done.signal() }
                 if (try? p.run()) != nil {
-                    let data=output.fileHandleForReading.readDataToEndOfFile()
-                    p.waitUntilExit()
-                    if p.terminationStatus==0 {snapshot=try? JSONDecoder().decode(ConnectionSnapshot.self,from:data)}
+                    let readGroup=DispatchGroup()
+                    let dataLock=NSLock()
+                    var collected=Data()
+                    readGroup.enter()
+                    DispatchQueue.global(qos:.utility).async {
+                        let d=output.fileHandleForReading.readDataToEndOfFile()
+                        try? output.fileHandleForReading.close()
+                        dataLock.lock()
+                        collected=d
+                        dataLock.unlock()
+                        readGroup.leave()
+                    }
+                    var timedOut=false
+                    if done.wait(timeout:.now()+20) == .timedOut {
+                        timedOut=true
+                        if p.isRunning {
+                            p.terminate()
+                            if done.wait(timeout:.now()+1) == .timedOut && p.isRunning {
+                                Darwin.kill(p.processIdentifier,SIGKILL)
+                                _ = done.wait(timeout:.now()+1)
+                            }
+                        }
+                    }
+                    _ = readGroup.wait(timeout:.now()+2)
+                    dataLock.lock()
+                    let data=collected
+                    dataLock.unlock()
+                    if !timedOut && p.terminationStatus==0 {snapshot=try? JSONDecoder().decode(ConnectionSnapshot.self,from:data)}
                 }
             }
             let captured=snapshot
@@ -133,6 +162,7 @@ struct ConnectionsPanel: View {
     @ObservedObject var list: ConnectionList
     @ObservedObject var proxy: ProxyClient
     let height: CGFloat
+    private let refreshTimer = Timer.publish(every: 5, on: .main, in: .common).autoconnect()
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
         VStack(alignment: .leading, spacing: 10) {
@@ -179,7 +209,7 @@ struct ConnectionsPanel: View {
             )
             .overlay(shape.strokeBorder(VectraConnPalette.border, lineWidth: 1))
         }.onAppear { list.refresh(socket: proxy.activitySocket) }
-        .onReceive(Timer.publish(every: 5, on: .main, in: .common).autoconnect()) { _ in
+        .onReceive(refreshTimer) { _ in
             list.refresh(socket: proxy.activitySocket)
         }
     }

@@ -165,7 +165,6 @@ enum RegionPolicy {
     static let reviewed = Date(timeIntervalSince1970: 1795305600) // 2026-11-22 UTC
     static func issue(host:String, country:String?, now:Date) -> Finding? {
         guard let country, isKnown(country) else {return .regionUnknown}
-        guard (0..<90*86400).contains(now.timeIntervalSince(reviewed)) else {return .policyExpired}
         if country == "UA" {return .regionUncertain}
         if host == "accounts.google.com" {return google.contains(country) ? nil : .unsupportedCountry}
         if host == "claude.ai" || host == "api.anthropic.com" {

@@ -34,8 +34,6 @@ func (c desktopConfig) pin(service string) string {
 	return c.Expected
 }
 
-var desktopRegionReviewed = time.Unix(1795305600, 0)
-
 // Each Windows status is also the lease decision. Only a successful reading
 // has an empty reason; the UI cannot independently relax a closed route.
 type desktopRoute struct {
@@ -81,11 +79,8 @@ func (c desktopConfig) highRisk(r result, countries map[string]string) bool {
 }
 
 func (c desktopConfig) refusal(r result, countries map[string]string, now time.Time) string {
-	reviewed := desktopRegionReviewed
 	service := serviceForHost(r.Host)
 	switch {
-	case now.Before(reviewed) || !now.Before(reviewed.AddDate(0, 0, 90)):
-		return "Обновите Guard: срок проверки списка стран истёк."
 	case r.IP == "":
 		if strings.Contains(r.Detail, "логин или пароль") || strings.Contains(r.Detail, "авторизации SOCKS") {
 			return "Не подошёл логин или пароль прокси. Проверьте настройки прокси."
@@ -132,10 +127,6 @@ func (c desktopConfig) refusal(r result, countries map[string]string, now time.T
 // A failed lookup is not evidence that an already approved IP changed.
 // Keep only the remainder of an existing lease. Never grant one on missing data.
 func (c desktopConfig) temporaryReading(r result, service string, countries map[string]string, now time.Time) bool {
-	reviewed := desktopRegionReviewed
-	if now.Before(reviewed) || !now.Before(reviewed.AddDate(0, 0, 90)) {
-		return false
-	}
 	if (r.IP != "" && r.IP != c.pin(service)) || (r.AssessmentIP != "" && r.AssessmentIP != c.pin(service)) {
 		return false
 	}
@@ -184,6 +175,13 @@ func refreshDesktop(ctx context.Context, c desktopConfig, relay *serviceRelay, c
 	})
 
 	for _, service := range services {
+		if _, active := c.activeEndpoint(service); !active {
+			if !c.ProxyOnly {
+				relay.control(service + " 0")
+			}
+			state[service] = desktopRoute{Reason: "Общий прокси на паузе."}
+			continue
+		}
 		var group []string
 		if service == "Antigravity" {
 			group = []string{googleHost}

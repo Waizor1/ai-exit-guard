@@ -1,6 +1,7 @@
 import AppKit
 import CryptoKit
 import IOKit
+import Security
 import SwiftUI
 import SystemConfiguration
 
@@ -131,6 +132,7 @@ enum SystemRoute {
         conn.resume()
         defer { conn.invalidate() }
         let sem = DispatchSemaphore(value: 0)
+        let lock = NSLock()
         var handled = false
         var ok = false
         var errMsg = ""
@@ -139,13 +141,18 @@ enum SystemRoute {
         } as? GuardRuleControl
         guard let proxy else { return (false, false, "") }
         proxy.setSystemProxy(enable) { success, message in
+            lock.lock()
             handled = true
             ok = success
             errMsg = message
+            lock.unlock()
             sem.signal()
         }
         _ = sem.wait(timeout: .now() + 8)
-        return (handled, ok, errMsg)
+        lock.lock()
+        let result = (handled, ok, errMsg)
+        lock.unlock()
+        return result
     }
     static func change(enable:Bool)throws {
         let helper = changeViaHelper(enable: enable)
@@ -193,6 +200,8 @@ enum SystemRoute {
 }
 
 enum LocalVault {
+    private static let keychainService = "local.aiexitguard.vault.master"
+    private static let keychainLock = NSLock()
     private static let hardwareID: String = {
         let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOPlatformExpertDevice"))
         if service != 0 {
@@ -212,21 +221,83 @@ enum LocalVault {
         return dir
     }
 
-    private static func key(for name: String) -> SymmetricKey {
+    private static func legacyKey(for name: String) -> SymmetricKey {
         let material = Data("local.aiexitguard.vault.v1|\(hardwareID)|\(NSUserName())|\(name)".utf8)
         return SymmetricKey(data: SHA256.hash(data: material))
+    }
+
+    private static func keychainKey(for name: String, createIfMissing: Bool) -> SymmetricKey? {
+        keychainLock.lock()
+        defer { keychainLock.unlock() }
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: keychainService,
+            kSecAttrAccount as String: name,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne
+        ]
+        var item: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &item)
+        if status == errSecSuccess, let keyData = item as? Data, keyData.count == 32 {
+            return SymmetricKey(data: keyData)
+        }
+        guard status == errSecItemNotFound, createIfMissing else { return nil }
+        let generated = SymmetricKey(size: .bits256)
+        let keyData = generated.withUnsafeBytes { Data($0) }
+        let addQuery: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: keychainService,
+            kSecAttrAccount as String: name,
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+            kSecValueData as String: keyData
+        ]
+        let addStatus = SecItemAdd(addQuery as CFDictionary, nil)
+        if addStatus == errSecSuccess {
+            return generated
+        }
+        if addStatus == errSecDuplicateItem {
+            var retryItem: CFTypeRef?
+            if SecItemCopyMatching(query as CFDictionary, &retryItem) == errSecSuccess,
+               let existing = retryItem as? Data, existing.count == 32 {
+                return SymmetricKey(data: existing)
+            }
+        }
+        return nil
     }
 
     private static func fileURL(for name: String) throws -> URL {
         try folder().appendingPathComponent("\(name).vault")
     }
 
+    private static func writeAtomicRestricted(_ data: Data, to url: URL) throws {
+        let dir = url.deletingLastPathComponent()
+        let tempURL = dir.appendingPathComponent(".\(url.lastPathComponent).\(UUID().uuidString).tmp")
+        guard FileManager.default.createFile(
+            atPath: tempURL.path,
+            contents: data,
+            attributes: [.posixPermissions: 0o600]
+        ) else {
+            throw ProxyIssue("Не удалось записать файл хранилища.")
+        }
+        do {
+            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: tempURL.path)
+            if Darwin.rename(tempURL.path, url.path) != 0 {
+                let code = errno
+                try? FileManager.default.removeItem(at: tempURL)
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(code))
+            }
+        } catch {
+            try? FileManager.default.removeItem(at: tempURL)
+            throw error
+        }
+    }
+
     static func save(_ data: Data, name: String) throws {
-        let sealed = try AES.GCM.seal(data, using: key(for: name))
+        let key = keychainKey(for: name, createIfMissing: true) ?? legacyKey(for: name)
+        let sealed = try AES.GCM.seal(data, using: key)
         guard let combined = sealed.combined else { throw ProxyIssue("Не удалось зашифровать данные.") }
         let url = try fileURL(for: name)
-        try combined.write(to: url, options: .atomic)
-        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        try writeAtomicRestricted(combined, to: url)
     }
 
     static func read(name: String) throws -> Data? {
@@ -234,7 +305,17 @@ enum LocalVault {
         guard FileManager.default.fileExists(atPath: url.path) else { return nil }
         let combined = try Data(contentsOf: url)
         let box = try AES.GCM.SealedBox(combined: combined)
-        return try AES.GCM.open(box, using: key(for: name))
+        if let kcKey = keychainKey(for: name, createIfMissing: false),
+           let plaintext = try? AES.GCM.open(box, using: kcKey) {
+            return plaintext
+        }
+        let plaintext = try AES.GCM.open(box, using: legacyKey(for: name))
+        if let kcKey = keychainKey(for: name, createIfMissing: true),
+           let sealed = try? AES.GCM.seal(plaintext, using: kcKey),
+           let migrated = sealed.combined {
+            try? writeAtomicRestricted(migrated, to: url)
+        }
+        return plaintext
     }
 
     static func clear(name: String) {
@@ -334,10 +415,11 @@ final class ProxyClient:ObservableObject {
     }
     private func measure(_ ep:ProxyEndpoint,service:String,pin:String)throws -> ProxyMeasurement {
         struct Request:Encodable {let Endpoint:ProxyEndpoint,Service:String,Expected:String}
-        let (proc,_,out)=try start("proxy-profile-check",JSONEncoder().encode(Request(Endpoint:ep,Service:service,Expected:pin)))
-        let data=out.fileHandleForReading.readDataToEndOfFile();proc.waitUntilExit()
-        guard proc.terminationStatus==0 else{throw ProxyIssue("Прокси не ответил на проверку.")}
-        return try JSONDecoder().decode(ProxyMeasurement.self,from:data)
+        let res = try runCommand("proxy-profile-check", JSONEncoder().encode(Request(Endpoint:ep,Service:service,Expected:pin)))
+        guard !res.timedOut, res.status==0 else {
+            throw ProxyIssue(res.timedOut ? "Превышено время проверки прокси." : "Прокси не ответил на проверку.")
+        }
+        return try JSONDecoder().decode(ProxyMeasurement.self,from:res.data)
     }
     func checkLibrary(){
         guard !measuring,!library.entries.isEmpty else{return}
@@ -363,7 +445,7 @@ final class ProxyClient:ObservableObject {
         }
     }
     func selectSaved(_ entry:SavedProxy){
-        do {try activate(entry.plan,pin:entry.ip,id:entry.id)}catch{message=error.localizedDescription}
+        do {try activate(entry.plan,pin:entry.ip.isEmpty ? nil : entry.ip,id:entry.id)}catch{message=error.localizedDescription}
     }
     @Published var replacing=false
     @Published private(set) var routeWarning=""
@@ -459,16 +541,22 @@ final class ProxyClient:ObservableObject {
             let ep=try ProxyEndpoint(line,scheme:scheme)
             var request=try JSONSerialization.jsonObject(with:JSONEncoder().encode(ep)) as! [String:Any]
             request["CheckService"]=service
-            let (proc,_,output)=try start("proxy-check",JSONSerialization.data(withJSONObject:request))
+            let payload=try JSONSerialization.data(withJSONObject:request)
             busy=true;profileMessage="Проверяем адрес для "+service+"…"
             DispatchQueue.global(qos:.utility).async {
-                let answer=String(data:output.fileHandleForReading.readDataToEndOfFile(),encoding:.utf8)?.trimmingCharacters(in:.whitespacesAndNewlines) ?? ""
-                proc.waitUntilExit()
-                DispatchQueue.main.async {
-                    self.busy=false
-                    guard self.ready,proc.terminationStatus==0,!answer.isEmpty else{self.profileMessage=answer.isEmpty ? "Не удалось проверить прокси.":answer;return}
-                    var next=current;next.Profiles[service]=IndividualProxy(Endpoint:ep,Expected:answer)
-                    self.apply(next,service:service)
+                do {
+                    let res = try self.runCommand("proxy-check", payload)
+                    let answer=String(data:res.data,encoding:.utf8)?.trimmingCharacters(in:.whitespacesAndNewlines) ?? ""
+                    DispatchQueue.main.async {
+                        self.busy=false
+                        guard !res.timedOut else { self.profileMessage="Превышено время проверки прокси."; return }
+                        guard self.ready,res.status==0,!answer.isEmpty else{self.profileMessage=answer.isEmpty ? "Не удалось проверить прокси.":answer;return}
+                        var next=current;next.Profiles[service]=IndividualProxy(Endpoint:ep,Expected:answer)
+                        self.apply(next,service:service)
+                    }
+                } catch {
+                    let reason=error.localizedDescription
+                    DispatchQueue.main.async { self.busy=false; self.profileMessage=reason }
                 }
             }
         }catch{profileMessage=error.localizedDescription}
@@ -520,9 +608,50 @@ final class ProxyClient:ObservableObject {
             var env=ProcessInfo.processInfo.environment;env["AI_GUARD_ACTIVITY_SOCKET"]=path;p.environment=env
         }
         p.standardInput=input;p.standardOutput=output;p.standardError=FileHandle.nullDevice
-        try p.run();input.fileHandleForWriting.write(payload+Data([10]))
+        try p.run();try input.fileHandleForWriting.write(contentsOf:payload+Data([10]))
         if mode != "proxy-serve"{try? input.fileHandleForWriting.close()}
         return (p,input,output)
+    }
+    private func runCommand(_ mode:String,_ payload:Data,timeout:TimeInterval=20)throws ->(data:Data,status:Int32,timedOut:Bool) {
+        let p=Process(),input=Pipe(),output=Pipe()
+        p.executableURL=Bundle.main.resourceURL!.appendingPathComponent("guard")
+        p.arguments=[mode]
+        p.standardInput=input
+        p.standardOutput=output
+        p.standardError=FileHandle.nullDevice
+        let done=DispatchSemaphore(value:0)
+        p.terminationHandler={ _ in done.signal() }
+        try p.run()
+        let readGroup=DispatchGroup()
+        let dataLock=NSLock()
+        var collected=Data()
+        readGroup.enter()
+        DispatchQueue.global(qos:.utility).async {
+            let chunk=output.fileHandleForReading.readDataToEndOfFile()
+            try? output.fileHandleForReading.close()
+            dataLock.lock()
+            collected=chunk
+            dataLock.unlock()
+            readGroup.leave()
+        }
+        try? input.fileHandleForWriting.write(contentsOf:payload+Data([10]))
+        try? input.fileHandleForWriting.close()
+        var timedOut=false
+        if done.wait(timeout:.now()+timeout) == .timedOut {
+            timedOut=true
+            if p.isRunning {
+                p.terminate()
+                if done.wait(timeout:.now()+1) == .timedOut && p.isRunning {
+                    Darwin.kill(p.processIdentifier,SIGKILL)
+                    _ = done.wait(timeout:.now()+1)
+                }
+            }
+        }
+        _ = readGroup.wait(timeout:.now()+2)
+        dataLock.lock()
+        let finalData=collected
+        dataLock.unlock()
+        return (finalData, timedOut ? -1 : p.terminationStatus, timedOut)
     }
     func relay(_ data:Data)throws {
         plan=try? JSONDecoder().decode(ProxyPlan.self,from:data); leases.removeAll()
@@ -587,7 +716,19 @@ final class ProxyClient:ObservableObject {
         task.executableURL=Bundle.main.resourceURL!.appendingPathComponent("guard")
         task.arguments=[connected ? (update ? "filter-refresh" : "filter-resume") : "filter-pause"]
         task.standardOutput=FileHandle.nullDevice;task.standardError=FileHandle.nullDevice
-        try task.run();task.waitUntilExit()
+        let done=DispatchSemaphore(value:0)
+        task.terminationHandler={ _ in done.signal() }
+        try task.run()
+        if done.wait(timeout:.now()+20) == .timedOut {
+            if task.isRunning {
+                task.terminate()
+                if done.wait(timeout:.now()+1) == .timedOut && task.isRunning {
+                    Darwin.kill(task.processIdentifier,SIGKILL)
+                    _ = done.wait(timeout:.now()+1)
+                }
+            }
+            throw ProxyIssue("Превышено время переключения системного фильтра Guard.")
+        }
         guard task.terminationStatus==0 else {throw ProxyIssue("Не удалось переключить системный фильтр Guard.")}
         if update {defaults.set(build,forKey:"filterProfileBuild")}
     }
@@ -632,10 +773,10 @@ final class ProxyClient:ObservableObject {
                 do {
                     if profile.CommonPaused != true {
                         if profile.Profiles.isEmpty {
-                            let (p,_,out)=try self.start("proxy-check",JSONEncoder().encode(profile.Common))
-                            let value=String(data:out.fileHandleForReading.readDataToEndOfFile(),encoding:.utf8)?.trimmingCharacters(in:.whitespacesAndNewlines) ?? ""
-                            p.waitUntilExit()
-                            guard p.terminationStatus==0,!value.isEmpty else{throw ProxyIssue(value.isEmpty ? "Проверка не завершилась." : value)}
+                            let res=try self.runCommand("proxy-check",JSONEncoder().encode(profile.Common))
+                            let value=String(data:res.data,encoding:.utf8)?.trimmingCharacters(in:.whitespacesAndNewlines) ?? ""
+                            guard !res.timedOut else { throw ProxyIssue("Превышено время проверки прокси.") }
+                            guard res.status==0,!value.isEmpty else{throw ProxyIssue(value.isEmpty ? "Проверка не завершилась." : value)}
                             measured=value
                         } else {
                             for service in Self.services where profile.Profiles[service]==nil {
@@ -657,7 +798,7 @@ final class ProxyClient:ObservableObject {
                 let result=measured
                 DispatchQueue.main.async {
                     do {
-                        if let pin,pin != result {
+                        if let pin, !pin.isEmpty, pin != result {
                             self.busy=false;self.message="Выходной IP изменился. Для подключения нового адреса настройте прокси заново.";return
                         }
                         if switching {
@@ -689,7 +830,17 @@ final class ProxyClient:ObservableObject {
                             self.message=self.ready ? "Прокси подключён." : "Восстанавливаем подключение…"
                             self.routeChanged?()
                         }
-                    } catch {self.busy=false;if !switching {self.stop();self.plan=nil;self.expected=""};self.message=error.localizedDescription}
+                    } catch {
+                        self.busy=false
+                        if !switching {
+                            self.stop()
+                            self.plan=nil
+                            self.expected=""
+                            self.paused=false
+                            self.defaults.removeObject(forKey:"proxyPaused")
+                        }
+                        self.message=error.localizedDescription
+                    }
                 }
             }
         } catch {message=error.localizedDescription}
@@ -765,30 +916,62 @@ final class ProxyClient:ObservableObject {
             let wasCurrent = (book.current == entry.id)
             book.entries.removeAll { $0.id == entry.id }
             if wasCurrent { book.current = book.entries.first?.id }
-            if book.entries.isEmpty { ProxyVault.clear() }
-            else { try ProxyVault.save(try JSONEncoder().encode(book)) }
+            if book.entries.isEmpty {
+                ProxyVault.clear()
+                defaults.removeObject(forKey: "proxyExpected")
+            } else {
+                try ProxyVault.save(try JSONEncoder().encode(book))
+            }
             library = book
             observations.removeValue(forKey: entry.id)
-            if ready && wasCurrent { disconnectAll() }
+            if ready && wasCurrent {
+                disconnectAll()
+            } else if book.entries.isEmpty && !ready {
+                defaults.removeObject(forKey: "proxyPaused")
+                paused = false
+                expected = ""
+                plan = nil
+            }
         } catch { message = error.localizedDescription }
     }
     func copySaved(_ entry:SavedProxy) {
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(entry.connectionLine, forType: .string)
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        let item = NSPasteboardItem()
+        item.setString(entry.connectionLine, forType: .string)
+        item.setData(Data(), forType: NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType"))
+        item.setData(Data(), forType: NSPasteboard.PasteboardType("org.nspasteboard.TransientType"))
+        pb.writeObjects([item])
     }
     func addPurchasedProxy(country:String, line:String, scheme:String="socks5", bindService:String?=nil) {
         guard !busy else { return }
+        let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lower = trimmed.lowercased()
+        let detectedScheme: String
+        if lower.hasPrefix("https://") {
+            detectedScheme = "https"
+        } else if lower.hasPrefix("http://") {
+            detectedScheme = "http"
+        } else if lower.hasPrefix("socks5://") || lower.hasPrefix("socks5h://") {
+            detectedScheme = "socks5"
+        } else {
+            detectedScheme = scheme
+        }
         if let svc = bindService, !svc.isEmpty, Self.services.contains(svc), ready, plan != nil {
-            useIndividual(svc, line: line, scheme: scheme)
+            useIndividual(svc, line: trimmed, scheme: detectedScheme)
             return
         }
         do {
-            let ep = try ProxyEndpoint(line, scheme: scheme)
+            let ep = try ProxyEndpoint(trimmed, scheme: detectedScheme)
             var book = try loadLibrary()
             let next = ProxyPlan(Common: ep, Profiles: [:])
             book.select(next, ip: "", id: nil, country: country)
             try ProxyVault.save(try JSONEncoder().encode(book))
             library = book
+            if !ready {
+                paused = false
+                defaults.removeObject(forKey: "proxyPaused")
+            }
             if let entry = book.entries.last { selectSaved(entry) }
         } catch { message = error.localizedDescription }
     }

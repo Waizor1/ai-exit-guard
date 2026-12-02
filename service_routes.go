@@ -195,7 +195,7 @@ func (r *serviceRelay) control(line string) string {
 		r.mu.Lock()
 		defer r.mu.Unlock()
 		enabled := line == "mode proxy-only"
-		if enabled == r.proxyOnly {
+		if enabled == r.proxyOnly && !hasDeadlines {
 			return "READY"
 		}
 		r.proxyOnly = enabled

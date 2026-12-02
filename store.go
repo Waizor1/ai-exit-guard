@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
 	"time"
@@ -25,15 +26,16 @@ type storeCatalogReport struct {
 }
 
 type storeProduct struct {
-	ID          string   `json:"id"` // "proxy" | "vectra_card" | "claude_account"
-	Title       string   `json:"title"`
-	Subtitle    string   `json:"subtitle"`
-	Available   bool     `json:"available"`
-	PriceLabel  string   `json:"priceLabel,omitempty"`
-	Countries   []string `json:"countries,omitempty"`
-	AmountsUSD  []int    `json:"amountsUsd,omitempty"`
-	Months      []int    `json:"months,omitempty"`
-	BundleLabel string   `json:"bundleLabel,omitempty"`
+	ID          string           `json:"id"` // "proxy" | "vectra_card" | "claude_account"
+	Title       string           `json:"title"`
+	Subtitle    string           `json:"subtitle"`
+	Available   bool             `json:"available"`
+	PriceLabel  string           `json:"priceLabel,omitempty"`
+	PricesRub   map[string]int64 `json:"pricesRub,omitempty"`
+	Countries   []string         `json:"countries,omitempty"`
+	AmountsUSD  []int            `json:"amountsUsd,omitempty"`
+	Months      []int            `json:"months,omitempty"`
+	BundleLabel string           `json:"bundleLabel,omitempty"`
 }
 
 type storeOrderReport struct {
@@ -105,8 +107,24 @@ type storeClaimReport struct {
 	Rc      int    `json:"rc"`
 }
 
+func isValidStoreBaseURL(raw string) bool {
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" {
+		return false
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "https":
+		return true
+	case "http":
+		host := strings.ToLower(u.Hostname())
+		return host == "127.0.0.1" || host == "localhost"
+	default:
+		return false
+	}
+}
+
 func storeBaseURLs() []string {
-	if custom := strings.TrimSpace(os.Getenv("AI_GUARD_STORE_URL")); custom != "" {
+	if custom := strings.TrimSpace(os.Getenv("AI_GUARD_STORE_URL")); custom != "" && isValidStoreBaseURL(custom) {
 		return []string{strings.TrimRight(custom, "/")}
 	}
 	return []string{primaryStoreBaseURL, fallbackStoreBaseURL}
@@ -232,19 +250,29 @@ func storeCreateOrder(ctx context.Context, payload []byte) storeOrderReport {
 		return storeOrderReport{State: "soon", Detail: "Сервис оплаты скоро заработает.", Rc: 1}
 	}
 	if status == http.StatusNotFound || status == http.StatusServiceUnavailable {
-		var rep storeOrderReport
-		if json.Unmarshal(body, &rep) == nil && rep.Detail != "" {
-			rep.Rc = 1
-			return rep
+		var errBody struct {
+			State  string `json:"state"`
+			Detail string `json:"detail"`
+		}
+		if json.Unmarshal(body, &errBody) == nil {
+			if detail := strings.TrimSpace(errBody.Detail); detail != "" {
+				st := strings.TrimSpace(errBody.State)
+				if st == "" {
+					st = "soon"
+				}
+				return storeOrderReport{State: st, Detail: detail, Rc: 1}
+			}
 		}
 		return storeOrderReport{State: "soon", Detail: "Сервис оплаты скоро заработает.", Rc: 1}
 	}
 	if status != http.StatusOK && status != http.StatusCreated {
-		var rep storeOrderReport
-		if json.Unmarshal(body, &rep) == nil && rep.Detail != "" {
-			rep.State = "error"
-			rep.Rc = 1
-			return rep
+		var errBody struct {
+			Detail string `json:"detail"`
+		}
+		if json.Unmarshal(body, &errBody) == nil {
+			if detail := strings.TrimSpace(errBody.Detail); detail != "" {
+				return storeOrderReport{State: "error", Detail: detail, Rc: 1}
+			}
 		}
 		return storeOrderReport{State: "error", Detail: fmt.Sprintf("Сервер ответил HTTP %d", status), Rc: 1}
 	}

@@ -15,10 +15,17 @@ import (
 	"unicode/utf16"
 )
 
+func windowsSystemRoot() string {
+	if sysRoot := os.Getenv("SystemRoot"); sysRoot != "" {
+		return sysRoot
+	}
+	return `C:\Windows`
+}
+
 func runPowerShellJSON(ctx context.Context, script string, timeout time.Duration, into any) error {
 	c, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	ps := filepath.Join(os.Getenv("SystemRoot"), "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
+	ps := filepath.Join(windowsSystemRoot(), "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
 	full := "$ErrorActionPreference='SilentlyContinue'; [Console]::OutputEncoding=[Text.UTF8Encoding]::new($false); " + script
 	u16 := utf16.Encode([]rune(full))
 	raw := make([]byte, len(u16)*2)
@@ -39,11 +46,7 @@ func runPowerShellJSON(ctx context.Context, script string, timeout time.Duration
 }
 
 func inspectWindowsHosts() *diagHostsInfo {
-	sysRoot := os.Getenv("SystemRoot")
-	if sysRoot == "" {
-		sysRoot = `C:\Windows`
-	}
-	path := filepath.Join(sysRoot, "System32", "drivers", "etc", "hosts")
+	path := filepath.Join(windowsSystemRoot(), "System32", "drivers", "etc", "hosts")
 	info := &diagHostsInfo{Path: path}
 	fi, err := os.Lstat(path)
 	if err != nil {
@@ -336,7 +339,7 @@ ConvertTo-Json -InputObject $res -Depth 6 -Compress
 	// Best-effort WinHTTP proxy check
 	c, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
-	netsh := filepath.Join(os.Getenv("SystemRoot"), "System32", "netsh.exe")
+	netsh := filepath.Join(windowsSystemRoot(), "System32", "netsh.exe")
 	if out, err := exec.CommandContext(c, netsh, "winhttp", "show", "proxy").Output(); err == nil {
 		var lines []string
 		for _, l := range strings.Split(string(out), "\n") {

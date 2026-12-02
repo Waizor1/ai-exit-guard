@@ -143,38 +143,59 @@ type diagCommandResult struct {
 	Rc         int    `json:"rc"`
 }
 
-var credsInURLPattern = regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]*://)([^/\s@]+)@`)
+var (
+	credsInURLPattern     = regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]*://)([^\s/?#]+)@`)
+	sensitiveTokenPattern = regexp.MustCompile(`(?i)((?:^|[?&;/\s])(?:[a-z0-9_-]*[_-])?(?:key|token|auth|pass|password|secret)=)([^&#;\s/]*)`)
+)
+
+func redactSensitiveTokens(s string) string {
+	return sensitiveTokenPattern.ReplaceAllString(s, `${1}redacted`)
+}
+
+func sanitizeSingleProxyEntry(s string) string {
+	if s == "" {
+		return ""
+	}
+	prefix := ""
+	val := s
+	if eq := strings.IndexByte(s, '='); eq >= 0 {
+		before := s[:eq]
+		if !strings.ContainsAny(before, "/?#") && !sensitiveTokenPattern.MatchString(s[:eq+1]) {
+			prefix = s[:eq+1]
+			val = s[eq+1:]
+		}
+	}
+	if u, err := url.Parse(val); err == nil && u.Scheme != "" && u.Host != "" {
+		if u.User != nil {
+			u.User = url.User("redacted")
+		}
+		return prefix + redactSensitiveTokens(u.String())
+	}
+	val = credsInURLPattern.ReplaceAllString(val, `${1}redacted@`)
+	authEnd := strings.IndexAny(val, "/?#")
+	if authEnd < 0 {
+		authEnd = len(val)
+	}
+	if at := strings.LastIndex(val[:authEnd], "@"); at >= 0 {
+		start := strings.LastIndexAny(val[:at], " \t") + 1
+		val = val[:start] + "redacted@" + val[at+1:]
+	}
+	return prefix + redactSensitiveTokens(val)
+}
 
 func sanitizeProxyValue(raw string) string {
 	s := strings.TrimSpace(raw)
 	if s == "" {
 		return ""
 	}
-	if u, err := url.Parse(s); err == nil && u.Host != "" {
-		if u.User != nil {
-			u.User = url.User("redacted")
-		}
-		return u.String()
-	}
-	// Strip credentials in scheme-less forms like user:pass@host:port or http=user:pass@host:port
-	s = credsInURLPattern.ReplaceAllString(s, `${1}redacted@`)
-	if idx := strings.Index(s, "@"); idx >= 0 {
-		// Handle semicolon-delimited WinINet entries like http=user:pass@1.2.3.4:8080;https=...
+	if strings.Contains(s, ";") {
 		parts := strings.Split(s, ";")
 		for i, part := range parts {
-			if eq := strings.Index(part, "="); eq >= 0 {
-				prefix := part[:eq+1]
-				val := part[eq+1:]
-				if at := strings.LastIndex(val, "@"); at >= 0 {
-					parts[i] = prefix + "redacted@" + val[at+1:]
-				}
-			} else if at := strings.LastIndex(part, "@"); at >= 0 {
-				parts[i] = "redacted@" + part[at+1:]
-			}
+			parts[i] = sanitizeSingleProxyEntry(part)
 		}
 		return strings.Join(parts, ";")
 	}
-	return s
+	return sanitizeSingleProxyEntry(s)
 }
 
 func truncateText(s string, maxRunes int) string {

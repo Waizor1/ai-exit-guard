@@ -117,13 +117,13 @@ func mcpDNSReply(b []byte, end int, code byte) []byte {
 	return resp
 }
 
-func readMCPFrame(r io.Reader) ([]byte, error) {
+func readDNSFrame(r io.Reader, limit int) ([]byte, error) {
 	var size [2]byte
 	if _, err := io.ReadFull(r, size[:]); err != nil {
 		return nil, err
 	}
-	n := binary.BigEndian.Uint16(size[:])
-	if n < 12 || n > mcpDNSLimit {
+	n := int(binary.BigEndian.Uint16(size[:]))
+	if n < 12 || n > limit {
 		return nil, io.ErrUnexpectedEOF
 	}
 	b := make([]byte, n)
@@ -131,7 +131,14 @@ func readMCPFrame(r io.Reader) ([]byte, error) {
 	return b, err
 }
 
+func readMCPFrame(r io.Reader) ([]byte, error) {
+	return readDNSFrame(r, mcpDNSLimit)
+}
+
 func writeMCPFrame(c net.Conn, b []byte) error {
+	if len(b) > 65535 {
+		return io.ErrShortWrite
+	}
 	frame := binary.BigEndian.AppendUint16(nil, uint16(len(b)))
 	_, err := c.Write(append(frame, b...))
 	return err
@@ -288,16 +295,19 @@ func (a *mcpAnswers) serve(ctx context.Context, udp *net.UDPConn, tcp *net.TCPLi
 			}
 			if !c.RemoteAddr().(*net.TCPAddr).IP.IsLoopback() || !start(func() {
 				defer c.Close()
-				if c.SetDeadline(time.Now().Add(mcpDNSTimeout)) != nil {
-					return
-				}
 				for ctx.Err() == nil {
+					if c.SetDeadline(time.Now().Add(mcpDNSTimeout)) != nil {
+						return
+					}
 					b, err := readMCPFrame(c)
 					if err != nil {
 						return
 					}
 					resp := a.answer(ctx, "tcp", local, b)
-					if resp == nil || writeMCPFrame(c, resp) != nil {
+					if resp == nil {
+						return
+					}
+					if c.SetDeadline(time.Now().Add(mcpDNSTimeout)) != nil || writeMCPFrame(c, resp) != nil {
 						return
 					}
 				}

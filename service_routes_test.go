@@ -280,3 +280,35 @@ func TestDiagnosticsSkipPausedCommon(t *testing.T) {
 		t.Fatalf("expected only the active individual route, got %v", rows)
 	}
 }
+
+func TestModeGuardedDeadlinesUpdateWhenAlreadyGuarded(t *testing.T) {
+	relay := &serviceRelay{}
+	relay.configure(proxyPlan{Common: proxySpec{Scheme: "http", Host: "127.0.0.1", Port: 1}})
+	defer relay.close()
+
+	future := time.Now().Add(time.Minute).Unix()
+	payload1, _ := json.Marshal(map[string]int64{"Claude": future, "ChatGPT": 0, "Antigravity": future})
+	if got := relay.control("mode guarded " + string(payload1)); got != "READY" {
+		t.Fatalf("mode guarded payload1 = %q", got)
+	}
+	if relay.routes["Claude"].gate.current() == nil {
+		t.Fatal("Claude gate not opened when already in guarded mode")
+	}
+	if relay.routes["ChatGPT"].gate.current() != nil {
+		t.Fatal("ChatGPT gate unexpectedly opened")
+	}
+	if relay.routes["Antigravity"].gate.current() == nil {
+		t.Fatal("Antigravity gate not opened when already in guarded mode")
+	}
+
+	payload2, _ := json.Marshal(map[string]int64{"Claude": 0, "ChatGPT": future, "Antigravity": 0})
+	if got := relay.control("mode guarded " + string(payload2)); got != "READY" {
+		t.Fatalf("mode guarded payload2 = %q", got)
+	}
+	if relay.routes["Claude"].gate.current() != nil {
+		t.Fatal("Claude gate not closed on second guarded deadline update")
+	}
+	if relay.routes["ChatGPT"].gate.current() == nil {
+		t.Fatal("ChatGPT gate not opened on second guarded deadline update")
+	}
+}

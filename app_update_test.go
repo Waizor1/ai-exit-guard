@@ -1,6 +1,16 @@
 package main
 
-import "testing"
+import (
+	"archive/zip"
+	"bytes"
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
 
 func TestCompareAppVersions(t *testing.T) {
 	cases := []struct {
@@ -39,9 +49,130 @@ func TestSelectReleaseAsset(t *testing.T) {
 }
 
 func TestParseSHA256Sums(t *testing.T) {
-	body := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  AI-Exit-Guard-1.15.0.dmg\n" +
-		"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb *AI-Exit-Guard-Windows-x64.zip\n"
+	body := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  AI-Exit-Guard-1.15.0.dmg\r\n" +
+		"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb *AI-Exit-Guard-Windows-x64.zip\n" +
+		"CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC  AI Exit Guard 1.15.0.dmg\n" +
+		"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd *AI Exit Guard App Update.zip\n" +
+		"zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz  bad-hex.dmg\n"
 	if got := parseSHA256Sums(body, "AI-Exit-Guard-Windows-x64.zip"); got != "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" {
 		t.Fatalf("got %q", got)
+	}
+	if got := parseSHA256Sums(body, "AI Exit Guard 1.15.0.dmg"); got != "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc" {
+		t.Fatalf("filename with spaces failed: got %q", got)
+	}
+	if got := parseSHA256Sums(body, "AI Exit Guard App Update.zip"); got != "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd" {
+		t.Fatalf("binary-mode filename with spaces failed: got %q", got)
+	}
+	if got := parseSHA256Sums(body, "bad-hex.dmg"); got != "" {
+		t.Fatalf("non-hex hash accepted: %q", got)
+	}
+}
+
+func TestAppUpdateVerifySumsFailClosed(t *testing.T) {
+	const validHash = "1111111111111111111111111111111111111111111111111111111111111111"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/ok":
+			_, _ = w.Write([]byte(validHash + "  AI Exit Guard.dmg\n"))
+		case "/missing":
+			_, _ = w.Write([]byte(validHash + "  Other File.dmg\n"))
+		case "/status500":
+			w.WriteHeader(http.StatusInternalServerError)
+		}
+	}))
+	defer srv.Close()
+
+	ctx := context.Background()
+	if err := appUpdateVerifySums(ctx, srv.URL+"/ok", "AI Exit Guard.dmg", validHash); err != nil {
+		t.Fatalf("expected valid hash to pass: %v", err)
+	}
+	if err := appUpdateVerifySums(ctx, srv.URL+"/ok", "AI Exit Guard.dmg", "2222222222222222222222222222222222222222222222222222222222222222"); err == nil {
+		t.Fatal("expected mismatched hash to fail")
+	}
+	if err := appUpdateVerifySums(ctx, srv.URL+"/missing", "AI Exit Guard.dmg", validHash); err == nil {
+		t.Fatal("expected missing filename in SHA256SUMS.txt to fail closed")
+	}
+	if err := appUpdateVerifySums(ctx, srv.URL+"/status500", "AI Exit Guard.dmg", validHash); err == nil {
+		t.Fatal("expected non-200 SHA256SUMS.txt response to fail closed")
+	}
+	if err := appUpdateVerifySums(ctx, "http://127.0.0.1:1/unreachable", "AI Exit Guard.dmg", validHash); err == nil {
+		t.Fatal("expected unreachable SHA256SUMS.txt to fail closed")
+	}
+}
+
+func TestSelectBestReleaseSkipsPrereleaseAndDraft(t *testing.T) {
+	releases := []githubRelease{
+		{
+			TagName:    "v2.0.0-rc1",
+			Prerelease: true,
+			Assets:     []githubAsset{{Name: "AI Exit Guard.dmg", BrowserDownloadURL: "https://example.test/rc.dmg"}},
+		},
+		{
+			TagName: "v2.0.0",
+			Draft:   true,
+			Assets:  []githubAsset{{Name: "AI Exit Guard.dmg", BrowserDownloadURL: "https://example.test/draft.dmg"}},
+		},
+		{
+			TagName: "v1.15.0",
+			Assets:  []githubAsset{{Name: "AI Exit Guard.dmg", BrowserDownloadURL: "https://example.test/stable.dmg"}},
+		},
+	}
+	best, asset, _ := selectBestRelease(releases, "darwin")
+	if best == nil || best.TagName != "v1.15.0" || asset.BrowserDownloadURL != "https://example.test/stable.dmg" {
+		t.Fatalf("unexpected best release: %+v %+v", best, asset)
+	}
+}
+
+func TestExtractZipSafeCapsTotalSize(t *testing.T) {
+	tmp := t.TempDir()
+	zipPath := filepath.Join(tmp, "bomb.zip")
+	f, err := os.Create(zipPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	zw := zip.NewWriter(f)
+	for _, name := range []string{"a.bin", "b.bin", "c.bin"} {
+		w, err := zw.Create(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w.Write(bytes.Repeat([]byte("A"), 4096)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := extractZipSafeWithLimit(zipPath, filepath.Join(tmp, "out-fail"), 8192, 10000); err == nil {
+		t.Fatal("expected total uncompressed limit to reject archive")
+	}
+	if err := extractZipSafeWithLimit(zipPath, filepath.Join(tmp, "out-ok"), 8192, 16384); err != nil {
+		t.Fatalf("expected archive within limit to extract: %v", err)
+	}
+}
+
+func TestBuildWindowsUpdateScript(t *testing.T) {
+	script, err := buildWindowsUpdateScript(`C:\Temp\100% safe\files`, `C:\Program Files\AI Exit Guard`)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	for _, want := range []string{
+		"setlocal DisableDelayedExpansion",
+		`set "SRC=C:\Temp\100%% safe\files"`,
+		`set "DST=C:\Program Files\AI Exit Guard"`,
+		"for /L %%I in (1,1,15)",
+		"AI Exit Guard.exe",
+		"guard-core.exe",
+	} {
+		if !strings.Contains(script, want) {
+			t.Errorf("script missing %q:\n%s", want, script)
+		}
+	}
+	if _, err := buildWindowsUpdateScript("C:\\bad\r\npath", `C:\dst`); err == nil {
+		t.Fatal("expected newline in path to be rejected")
 	}
 }

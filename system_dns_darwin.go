@@ -19,6 +19,7 @@ import (
 
 const (
 	systemDNSLimit       = 4096
+	systemDNSTCPLimit    = 65535
 	systemDNSProbePeriod = 25 * time.Second
 	systemDNSQueryBudget = 5 * time.Second
 	systemDNSCacheMax    = 2048
@@ -56,8 +57,9 @@ type dotCacheKey struct {
 }
 
 type dotCacheEntry struct {
-	resp    []byte
-	expires time.Time
+	resp     []byte
+	storedAt time.Time
+	expires  time.Time
 }
 
 type dotResolver struct {
@@ -168,7 +170,7 @@ func exchangeDoTConn(ctx context.Context, c net.Conn, query []byte) ([]byte, err
 	if err := writeMCPFrame(c, query); err != nil {
 		return nil, err
 	}
-	resp, err := readMCPFrame(c)
+	resp, err := readDNSFrame(c, systemDNSTCPLimit)
 	if err != nil {
 		return nil, err
 	}
@@ -232,12 +234,20 @@ func (r *dotResolver) lookupCache(key dotCacheKey, txid []byte) []byte {
 	if !ok {
 		return nil
 	}
-	if !time.Now().Before(entry.expires) {
+	now := time.Now()
+	if !now.Before(entry.expires) {
 		delete(r.cache, key)
 		return nil
 	}
 	out := slices.Clone(entry.resp)
 	out[0], out[1] = txid[0], txid[1]
+	if elapsed := now.Sub(entry.storedAt) / time.Second; elapsed > 0 {
+		dec := ^uint32(0)
+		if uint64(elapsed) < uint64(dec) {
+			dec = uint32(elapsed)
+		}
+		decrementDNSTTLs(out, dec)
+	}
 	return out
 }
 
@@ -268,7 +278,48 @@ func (r *dotResolver) storeCache(key dotCacheKey, resp []byte) {
 			clear(r.cache)
 		}
 	}
-	r.cache[key] = dotCacheEntry{resp: slices.Clone(resp), expires: now.Add(ttl)}
+	r.cache[key] = dotCacheEntry{resp: slices.Clone(resp), storedAt: now, expires: now.Add(ttl)}
+}
+
+func decrementDNSTTLs(b []byte, elapsed uint32) {
+	if elapsed == 0 || len(b) < 12 {
+		return
+	}
+	qd := int(binary.BigEndian.Uint16(b[4:6]))
+	an := int(binary.BigEndian.Uint16(b[6:8]))
+	ns := int(binary.BigEndian.Uint16(b[8:10]))
+	ar := int(binary.BigEndian.Uint16(b[10:12]))
+	off := 12
+	for range qd {
+		var ok bool
+		off, ok = skipDNSName(b, off)
+		if !ok || off+4 > len(b) {
+			return
+		}
+		off += 4
+	}
+	for range an + ns + ar {
+		var ok bool
+		off, ok = skipDNSName(b, off)
+		if !ok || off+10 > len(b) {
+			return
+		}
+		rrType := binary.BigEndian.Uint16(b[off : off+2])
+		rdlen := int(binary.BigEndian.Uint16(b[off+8 : off+10]))
+		if off+10+rdlen > len(b) {
+			return
+		}
+		if rrType != 41 { // preserve EDNS0 OPT extended RCODE/flags
+			ttl := binary.BigEndian.Uint32(b[off+4 : off+8])
+			if ttl > elapsed {
+				ttl -= elapsed
+			} else {
+				ttl = 0
+			}
+			binary.BigEndian.PutUint32(b[off+4:off+8], ttl)
+		}
+		off += 10 + rdlen
+	}
 }
 
 func skipDNSName(b []byte, off int) (int, bool) {
@@ -340,7 +391,9 @@ func (r *dotResolver) answer(ctx context.Context, network string, query []byte) 
 		return mcpDNSReply(query, q.end, 5)
 	}
 	limit := systemDNSLimit
-	if network == "udp" {
+	if network == "tcp" {
+		limit = systemDNSTCPLimit
+	} else if network == "udp" {
 		if hasQ {
 			if l, ok := mcpQueryLimit(query, q); ok {
 				limit = l
@@ -426,16 +479,19 @@ func (r *dotResolver) serve(ctx context.Context, udp *net.UDPConn, tcp *net.TCPL
 			}
 			if !c.RemoteAddr().(*net.TCPAddr).IP.IsLoopback() || !start(func() {
 				defer c.Close()
-				if c.SetDeadline(time.Now().Add(systemDNSQueryBudget)) != nil {
-					return
-				}
 				for ctx.Err() == nil {
+					if c.SetDeadline(time.Now().Add(systemDNSQueryBudget)) != nil {
+						return
+					}
 					b, err := readMCPFrame(c)
 					if err != nil {
 						return
 					}
 					resp := r.answer(ctx, "tcp", b)
-					if resp == nil || writeMCPFrame(c, resp) != nil {
+					if resp == nil {
+						return
+					}
+					if c.SetDeadline(time.Now().Add(systemDNSQueryBudget)) != nil || writeMCPFrame(c, resp) != nil {
 						return
 					}
 				}
