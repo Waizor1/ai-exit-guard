@@ -10,4 +10,5 @@
 <key>CFBundleShortVersionString</key><string>1.17.0</string>
 <key>LSMinimumSystemVersion</key><string>13.0</string>
 <key>LSUIElement</key><true/>
+<key>ATSApplicationFontsPath</key><string>Fonts</string>
 </dict></plist>

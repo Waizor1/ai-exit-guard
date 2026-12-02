@@ -43,7 +43,14 @@ sealed class GuardWindow : Form {
         public string BillingAddress {get;set;}
         public string AccountEmail {get;set;}
         public string AccountPass {get;set;}
+        public string BindService {get;set;}
     }
+    List<Dictionary<string,object>> storeCatalog=new List<Dictionary<string,object>>();
+    bool storeBusy;
+    string storeStatusMessage="";
+    string storePendingOrderId="";
+    System.Windows.Forms.Timer storePollTimer;
+    int storePollAttempts;
     readonly string[] names = {"Общий", "Claude", "ChatGPT", "Antigravity"};
     readonly TextBox[] urls = new TextBox[4];
     readonly ProtocolPicker[] schemes = new ProtocolPicker[4];
@@ -264,6 +271,12 @@ sealed class GuardWindow : Form {
     Button updateBannerButton;
     bool updateBusy;
     string availableVersion="";
+    bool diagBusy;
+    string diagState="idle";
+    string diagReportId="";
+    string diagDetail="";
+    string lastDiagJson="";
+    TaskCompletionSource<string> pendingRelayDiag;
     readonly string savedLibrary;
     readonly List<SavedProxyItem> savedProxies=new List<SavedProxyItem>();
     RoundedCard savedProxiesCard;
@@ -854,6 +867,17 @@ sealed class GuardWindow : Form {
         updateButton.Anchor=AnchorStyles.Right;
         updateCard.Controls.Add(updateButton,1,0);
         appSettings.Controls.Add(updateCard);
+        var diagCard=Card();diagCard.ColumnCount=2;diagCard.ColumnStyles.Clear();
+        diagCard.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,100));diagCard.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        var diagLeft=new TableLayoutPanel{AutoSize=true,Dock=DockStyle.Fill,ColumnCount=1,Margin=Padding.Empty,BackColor=Color.Transparent};
+        diagLeft.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,100));
+        diagLeft.Controls.Add(Copy("Сообщить о проблеме",true));
+        diagLeft.Controls.Add(Copy("Отправляет диагностику сети и Guard без паролей и переписок",false));
+        diagCard.Controls.Add(diagLeft,0,0);
+        var diagBtn=ActionButton("Отправить",(s,e)=>RunDiagnostics("send","",""));
+        diagBtn.Anchor=AnchorStyles.Right;
+        diagCard.Controls.Add(diagBtn,1,0);
+        appSettings.Controls.Add(diagCard);
         var quitBtn=ActionButton("Завершить AI Exit Guard",(s,e)=>{quitting=true;Close();});
         quitBtn.Margin=new Padding(0,8,0,0);
         appSettings.Controls.Add(quitBtn);
@@ -1006,8 +1030,12 @@ sealed class GuardWindow : Form {
             var purchaseList=new List<object>();
             foreach(var pr in storePurchases){
                 purchaseList.Add(new Dictionary<string,object>{
-                    {"id",pr.Id??""},{"title",pr.Title??"Покупка"},
-                    {"cardNumber",pr.CardNumber??""},{"proxyLine",pr.ProxyLine??""}
+                    {"id",pr.Id??""},{"kind",pr.Kind??""},{"title",pr.Title??"Покупка"},
+                    {"country",pr.Country??""},{"expiresAt",pr.ExpiresAt??""},
+                    {"cardNumber",pr.CardNumber??""},{"cardExp",pr.CardExp??""},
+                    {"cardCvc",pr.CardCvc??""},{"billingAddress",pr.BillingAddress??""},
+                    {"accountEmail",pr.AccountEmail??""},{"accountPass",pr.AccountPass??""},
+                    {"proxyLine",pr.ProxyLine??""},{"bindService",pr.BindService??""}
                 });
             }
             string patchTone="muted";
@@ -1057,7 +1085,17 @@ sealed class GuardWindow : Form {
                     {"button",updateButton.Text},
                     {"busy",updateBusy}
                 }},
-                {"purchases",purchaseList}
+                {"diag",new Dictionary<string,object>{
+                    {"busy",diagBusy},
+                    {"state",diagState},
+                    {"reportId",diagReportId},
+                    {"detail",diagDetail},
+                    {"hasReport",!String.IsNullOrEmpty(lastDiagJson)}
+                }},
+                {"purchases",purchaseList},
+                {"storeProducts",storeCatalog},
+                {"storeBusy",storeBusy},
+                {"storeStatus",storeStatusMessage}
             };
             string text=json.Serialize(payload);
             if(!force && text==lastWebPayload)return;
@@ -1083,7 +1121,7 @@ sealed class GuardWindow : Form {
                 if(p=="proxy")pages.SelectedIndex=1;
                 else if(p=="connections"){pages.SelectedIndex=2;nextFlows=DateTime.MinValue;}
                 else if(p=="settings")pages.SelectedIndex=3;
-                else if(p=="store")pages.SelectedIndex=4;
+                else if(p=="store"){pages.SelectedIndex=4;RefreshStoreCatalog();}
                 else pages.SelectedIndex=0;
                 SyncWebUi(true);
                 break;
@@ -1109,8 +1147,24 @@ sealed class GuardWindow : Form {
             case "open-store":{
                 string kind=msg.ContainsKey("kind")?Convert.ToString(msg["kind"]):"proxy";
                 currentStoreDetail=kind;
+                RefreshStoreCatalog();
                 OpenStoreDetail(kind);
                 SyncWebUi(true);
+                break;
+            }
+            case "store-order":{
+                var orderReq=new Dictionary<string,object>();
+                foreach(var kv in msg){
+                    if(kv.Key!="type")orderReq[kv.Key]=kv.Value;
+                }
+                CreateStoreOrder(orderReq);
+                break;
+            }
+            case "connect-purchased":{
+                string line=msg.ContainsKey("proxyLine")?Convert.ToString(msg["proxyLine"]):"";
+                string country=msg.ContainsKey("country")?Convert.ToString(msg["country"]):"";
+                string bindSvc=msg.ContainsKey("bindService")?Convert.ToString(msg["bindService"]):"";
+                if(!String.IsNullOrEmpty(line))AddPurchasedProxy(country,line,bindSvc);
                 break;
             }
             case "toggle-protection":
@@ -1192,6 +1246,21 @@ sealed class GuardWindow : Form {
                 break;
             case "copy-report":
                 try{Clipboard.SetText(BuildDiagnosticReport());}catch{}
+                break;
+            case "diag-send":
+                RunDiagnostics("send",
+                    msg.ContainsKey("note")?Convert.ToString(msg["note"]):"",
+                    msg.ContainsKey("contact")?Convert.ToString(msg["contact"]):"");
+                break;
+            case "diag-copy":
+                RunDiagnostics("copy",
+                    msg.ContainsKey("note")?Convert.ToString(msg["note"]):"",
+                    msg.ContainsKey("contact")?Convert.ToString(msg["contact"]):"");
+                break;
+            case "diag-save":
+                RunDiagnostics("save",
+                    msg.ContainsKey("note")?Convert.ToString(msg["note"]):"",
+                    msg.ContainsKey("contact")?Convert.ToString(msg["contact"]):"");
                 break;
             case "quit":
                 quitting=true;Close();
@@ -1285,6 +1354,151 @@ sealed class GuardWindow : Form {
             }
         }catch{}
         if(storePurchasesCount!=null)storePurchasesCount.Text=storePurchases.Count>0?storePurchases.Count.ToString():"";
+    }
+    void PersistStorePurchases(){
+        try{
+            Directory.CreateDirectory(Path.GetDirectoryName(savedPurchasesFile));
+            byte[] data=ProtectedData.Protect(Encoding.UTF8.GetBytes(json.Serialize(storePurchases)),null,DataProtectionScope.CurrentUser);
+            File.WriteAllBytes(savedPurchasesFile,data);
+        }catch{}
+        if(storePurchasesCount!=null)storePurchasesCount.Text=storePurchases.Count>0?storePurchases.Count.ToString():"";
+    }
+    async void RefreshStoreCatalog(){
+        try{
+            string output=await Task.Run(()=>{
+                var psi=new ProcessStartInfo(Path.Combine(dir,"guard-core.exe"),"store-catalog"){
+                    UseShellExecute=false,CreateNoWindow=true,RedirectStandardOutput=true,RedirectStandardError=true,StandardOutputEncoding=Encoding.UTF8};
+                using(var p=Process.Start(psi)){
+                    string text=p.StandardOutput.ReadToEnd();
+                    p.WaitForExit(15000);
+                    return text;
+                }
+            });
+            var lines=output.Split(new[]{'\r','\n'},StringSplitOptions.RemoveEmptyEntries);
+            if(lines.Length==0)return;
+            var rep=json.Deserialize<Dictionary<string,object>>(lines[lines.Length-1]);
+            if(rep!=null && rep.ContainsKey("products")){
+                var arr=rep["products"] as System.Collections.ArrayList;
+                if(arr!=null && arr.Count>0){
+                    var list=new List<Dictionary<string,object>>();
+                    foreach(var el in arr){
+                        var d=el as Dictionary<string,object>;
+                        if(d!=null)list.Add(d);
+                    }
+                    if(list.Count>0){
+                        storeCatalog=list;
+                        SyncWebUi(true);
+                    }
+                }
+            }
+        }catch{}
+    }
+    async void CreateStoreOrder(Dictionary<string,object> payload){
+        if(storeBusy)return;
+        storeBusy=true;storeStatusMessage="Создаём заказ…";SyncWebUi(true);
+        string body=json.Serialize(payload);
+        string output="";
+        try{
+            output=await Task.Run(()=>{
+                var psi=new ProcessStartInfo(Path.Combine(dir,"guard-core.exe"),"store-order -"){
+                    UseShellExecute=false,CreateNoWindow=true,RedirectStandardInput=true,RedirectStandardOutput=true,RedirectStandardError=true,
+                    StandardOutputEncoding=Encoding.UTF8};
+                using(var p=Process.Start(psi)){
+                    using(var sw=new StreamWriter(p.StandardInput.BaseStream,new UTF8Encoding(false))){
+                        sw.Write(body);
+                    }
+                    string text=p.StandardOutput.ReadToEnd();
+                    p.WaitForExit(20000);
+                    return text;
+                }
+            });
+        }catch(Exception ex){
+            output=json.Serialize(new Dictionary<string,object>{{"state","error"},{"detail",ex.Message},{"rc",1}});
+        }
+        storeBusy=false;
+        try{
+            var lines=output.Split(new[]{'\r','\n'},StringSplitOptions.RemoveEmptyEntries);
+            var rep=lines.Length>0?json.Deserialize<Dictionary<string,object>>(lines[lines.Length-1]):null;
+            int rc=rep!=null && rep.ContainsKey("rc")?Convert.ToInt32(rep["rc"]):1;
+            string orderId=rep!=null && rep.ContainsKey("orderId")?Convert.ToString(rep["orderId"]):"";
+            string payUrl=rep!=null && rep.ContainsKey("paymentUrl")?Convert.ToString(rep["paymentUrl"]):"";
+            if(rc!=0 || String.IsNullOrEmpty(orderId) || String.IsNullOrEmpty(payUrl)){
+                storeStatusMessage=rep!=null && rep.ContainsKey("detail") && !String.IsNullOrEmpty(Convert.ToString(rep["detail"]))
+                    ?Convert.ToString(rep["detail"]):"Сервис оплаты скоро заработает.";
+                SyncWebUi(true);
+                return;
+            }
+            try{Process.Start(new ProcessStartInfo(payUrl){UseShellExecute=true});}catch{}
+            storePendingOrderId=orderId;
+            storeStatusMessage="Ждём подтверждения оплаты…";
+            SyncWebUi(true);
+            StartStorePolling(orderId);
+        }catch{
+            storeStatusMessage="Не удалось открыть оплату.";
+            SyncWebUi(true);
+        }
+    }
+    void StartStorePolling(string orderId){
+        if(storePollTimer!=null){storePollTimer.Stop();storePollTimer.Dispose();storePollTimer=null;}
+        storePollAttempts=0;
+        storePollTimer=new System.Windows.Forms.Timer{Interval=3000};
+        storePollTimer.Tick+=async (s,e)=>{
+            storePollAttempts++;
+            if(storePollAttempts>120 || IsDisposed){
+                if(storePollTimer!=null){storePollTimer.Stop();storePollTimer.Dispose();storePollTimer=null;}
+                storeStatusMessage="Время ожидания оплаты истекло.";SyncWebUi(true);
+                return;
+            }
+            try{
+                string output=await Task.Run(()=>{
+                    var psi=new ProcessStartInfo(Path.Combine(dir,"guard-core.exe"),"store-poll "+orderId){
+                        UseShellExecute=false,CreateNoWindow=true,RedirectStandardOutput=true,RedirectStandardError=true,StandardOutputEncoding=Encoding.UTF8};
+                    using(var p=Process.Start(psi)){
+                        string text=p.StandardOutput.ReadToEnd();
+                        p.WaitForExit(15000);
+                        return text;
+                    }
+                });
+                var lines=output.Split(new[]{'\r','\n'},StringSplitOptions.RemoveEmptyEntries);
+                if(lines.Length==0)return;
+                var rep=json.Deserialize<Dictionary<string,object>>(lines[lines.Length-1]);
+                if(rep==null)return;
+                string st=rep.ContainsKey("state")?Convert.ToString(rep["state"]):"";
+                if(st=="paid" && rep.ContainsKey("item") && rep["item"] is Dictionary<string,object>){
+                    if(storePollTimer!=null){storePollTimer.Stop();storePollTimer.Dispose();storePollTimer=null;}
+                    var it=(Dictionary<string,object>)rep["item"];
+                    Func<string,string> gs=k=>it.ContainsKey(k) && it[k]!=null?Convert.ToString(it[k]):"";
+                    var item=new StorePurchaseItem{
+                        Id=gs("id"),Kind=gs("kind"),Title=gs("title"),Country=gs("country"),
+                        ExpiresAt=gs("expiresAt"),ProxyLine=gs("proxyLine"),
+                        CardNumber=gs("cardNumber"),CardExp=gs("cardExp"),CardCvc=gs("cardCvc"),
+                        BillingAddress=gs("billingAddress"),AccountEmail=gs("accountEmail"),
+                        AccountPass=gs("accountPass"),BindService=gs("bindService")
+                    };
+                    if(!storePurchases.Any(x=>x.Id==item.Id)){
+                        storePurchases.Insert(0,item);
+                        PersistStorePurchases();
+                    }
+                    storePendingOrderId="";
+                    storeStatusMessage="Готово! Сохранено в «Мои покупки».";
+                    currentStoreDetail="purchases";
+                    pages.SelectedIndex=5;
+                    SyncWebUi(true);
+                    if(!String.IsNullOrEmpty(item.ProxyLine)){
+                        AddPurchasedProxy(item.Country,item.ProxyLine,item.BindService);
+                    }
+                }else if(st=="expired" || st=="error"){
+                    if(storePollTimer!=null){storePollTimer.Stop();storePollTimer.Dispose();storePollTimer=null;}
+                    storePendingOrderId="";
+                    storeStatusMessage=rep.ContainsKey("detail")?Convert.ToString(rep["detail"]):"Заказ не оплачен.";
+                    SyncWebUi(true);
+                }else if(rep.ContainsKey("detail") && !String.IsNullOrEmpty(Convert.ToString(rep["detail"]))){
+                    storeStatusMessage=Convert.ToString(rep["detail"]);
+                    SyncWebUi(true);
+                }
+            }catch{}
+        };
+        storePollTimer.Start();
     }
     void OpenStoreDetail(string kind){
         currentStoreDetail=kind;
@@ -1398,13 +1612,21 @@ sealed class GuardWindow : Form {
         PersistSavedProxies();
         RenderSavedProxies();
     }
-    public void AddPurchasedProxy(string country,string connectionLine){
+    public void AddPurchasedProxy(string country,string connectionLine,string bindService=""){
         try{
             var ep=Endpoint(connectionLine);
             string line=ep.User=="" && ep.Password==""?ep.Host+":"+ep.Port:Uri.EscapeDataString(ep.User)+":"+Uri.EscapeDataString(ep.Password)+"@"+ep.Host+":"+ep.Port;
             SaveProxyToLibrary(ep.Scheme.ToUpperInvariant(),line,country);
-            schemes[0].Selected=ep.Scheme.ToUpperInvariant();
-            urls[0].Text=line;
+            int slot=0;
+            if(!String.IsNullOrEmpty(bindService) && !String.IsNullOrWhiteSpace(urls[0].Text)){
+                for(int i=1;i<names.Length;i++){
+                    if(String.Equals(names[i],bindService,StringComparison.OrdinalIgnoreCase)){slot=i;break;}
+                }
+            }
+            schemes[slot].Selected=ep.Scheme.ToUpperInvariant();
+            urls[slot].Text=line;
+            pins[slot]="";
+            if(slot>0)ShowRouteOptions(true);
             if(relay!=null)Disconnect();
             Connect();
         }catch{}
@@ -1648,7 +1870,147 @@ sealed class GuardWindow : Form {
         try{File.WriteAllText(Path.Combine(Path.GetDirectoryName(saved),"paused"),"1");}
         catch{State("Прокси отключён. Не удалось сохранить выбор для следующего запуска.",false);}
     }
+    async Task<string> CaptureRelayDiagAsync(){
+        if(!relayReady || relay==null || relay.HasExited)return null;
+        var tcs=new TaskCompletionSource<string>();
+        pendingRelayDiag=tcs;
+        try{
+            relay.StandardInput.WriteLine("diag");
+            relay.StandardInput.Flush();
+        }catch{
+            pendingRelayDiag=null;
+            return null;
+        }
+        var done=await Task.WhenAny(tcs.Task,Task.Delay(2500));
+        if(pendingRelayDiag==tcs)pendingRelayDiag=null;
+        return done==tcs.Task?tcs.Task.Result:null;
+    }
+    Dictionary<string,object> BuildUiDiagState(){
+        var svcDiag=new List<object>();
+        for(int i=0;i<3;i++){
+            string svcName=names[i+1];
+            Reading r=null;
+            if(leases!=null)leases.TryGetValue(svcName,out r);
+            svcDiag.Add(new Dictionary<string,object>{
+                {"name",svcName},
+                {"status",outcomes[i].Text},
+                {"routeKind",String.IsNullOrWhiteSpace(urls[i+1].Text)?"common":"individual"},
+                {"reason",r!=null?(r.Reason??""):""},
+                {"ip",r!=null?(r.IP??""):""},
+                {"country",r!=null?(r.Country??""):""},
+                {"traceCountry",r!=null?(r.TraceCountry??""):""},
+                {"trust",r!=null?(r.Trust??""):""},
+                {"risk",r!=null?(r.Risk??""):""},
+                {"detail",r!=null?(r.Detail??""):""},
+                {"riskDetail",r!=null?(r.RiskDetail??""):""},
+                {"infoDetail",r!=null?(r.InfoDetail??""):""}
+            });
+        }
+        return new Dictionary<string,object>{
+            {"mode",ProxyOnly?"proxy-only":"guarded"},
+            {"proxyBadge",proxyBadge.Text},
+            {"relayActive",relay!=null},
+            {"relayReady",relayReady},
+            {"retrying",retrying},
+            {"verdict",verdict.Text},
+            {"status",status.Text},
+            {"lastResult",lastResult.Text},
+            {"autostart",ReadAutostart()},
+            {"vpnAdapterHint",HasActiveVpn()},
+            {"domainRulesPresent",DomainRulesPresent()},
+            {"ownedDomainsFile",File.Exists(ownedDomains)},
+            {"patchStatus",patchState.Text},
+            {"patchError",patchError.Visible?patchError.Text:""},
+            {"dnsNote",connections!=null?connections.NoteText:""},
+            {"flows",connections!=null?connections.SnapshotRows():new List<Dictionary<string,string>>()},
+            {"services",svcDiag},
+            {"webInitError",webInitError}
+        };
+    }
+    async void RunDiagnostics(string action,string userNote,string contact){
+        if(diagBusy)return;
+        diagBusy=true;
+        if(action=="send"){
+            diagState="sending";
+            diagReportId="";
+            diagDetail="";
+        }
+        SyncWebUi(true);
+        try{
+            string relayDiagRaw=await CaptureRelayDiagAsync();
+            var payload=new Dictionary<string,object>{
+                {"appVersion",Application.ProductVersion},
+                {"userNote",userNote??""},
+                {"contact",contact??""},
+                {"uiState",BuildUiDiagState()}
+            };
+            if(!String.IsNullOrEmpty(relayDiagRaw)){
+                try{payload["relayDiag"]=json.DeserializeObject(relayDiagRaw);}catch{}
+            }
+            string inputJson=json.Serialize(payload);
+            string subCmd=action=="send"?"diag-send":"diag-collect";
+            string output=await Task.Run(()=>{
+                var psi=new ProcessStartInfo(Path.Combine(dir,"guard-core.exe"),subCmd){
+                    UseShellExecute=false,CreateNoWindow=true,
+                    RedirectStandardInput=true,RedirectStandardOutput=true,RedirectStandardError=true,
+                    StandardOutputEncoding=Encoding.UTF8};
+                using(var process=Process.Start(psi)){
+                    using(var sw=new StreamWriter(process.StandardInput.BaseStream,new UTF8Encoding(false))){
+                        sw.Write(inputJson);
+                    }
+                    string text=process.StandardOutput.ReadToEnd();
+                    if(!process.WaitForExit(25000)){try{process.Kill();}catch{}}
+                    return text;
+                }
+            });
+            string state="error",reportId="",detail="Не удалось собрать диагностику.",reportJson="";
+            try{
+                var res=json.Deserialize<Dictionary<string,object>>(output);
+                if(res!=null){
+                    state=res.ContainsKey("state")?Convert.ToString(res["state"]):"error";
+                    reportId=res.ContainsKey("reportId")?Convert.ToString(res["reportId"]):"";
+                    detail=res.ContainsKey("detail")?Convert.ToString(res["detail"]):"";
+                    reportJson=res.ContainsKey("reportJson")?Convert.ToString(res["reportJson"]):"";
+                }
+            }catch{}
+            if(!String.IsNullOrEmpty(reportJson))lastDiagJson=reportJson;
+            if(action=="send"){
+                if(state=="sent" && !String.IsNullOrEmpty(reportId)){
+                    diagState="sent";diagReportId=reportId;diagDetail="";
+                }else{
+                    diagState="error";diagReportId="";
+                    diagDetail=String.IsNullOrEmpty(detail)?"Не удалось отправить отчёт. Сохраните или скопируйте файл вручную.":detail;
+                }
+            }else if(action=="copy"){
+                string toCopy=!String.IsNullOrEmpty(reportJson)?reportJson:BuildDiagnosticReport();
+                try{Clipboard.SetText(toCopy);}catch{}
+                if(diagState!="sent")diagDetail="Отчёт скопирован в буфер обмена.";
+            }else if(action=="save"){
+                string toSave=!String.IsNullOrEmpty(reportJson)?reportJson:BuildDiagnosticReport();
+                using(var dlg=new SaveFileDialog{
+                    Title="Сохранить диагностику AI Exit Guard",
+                    Filter="JSON (*.json)|*.json|Text (*.txt)|*.txt",
+                    FileName="ai-exit-guard-diag-"+DateTime.Now.ToString("yyyyMMdd-HHmmss")+".json"
+                }){
+                    if(dlg.ShowDialog(this)==DialogResult.OK){
+                        File.WriteAllText(dlg.FileName,toSave,new UTF8Encoding(false));
+                        if(diagState!="sent")diagDetail="Отчёт сохранён в файл.";
+                    }
+                }
+            }
+        }catch(Exception ex){
+            if(action=="send"){
+                diagState="error";diagReportId="";diagDetail=ex.Message;
+            }
+        }finally{
+            diagBusy=false;
+            if(!IsDisposed && !Disposing)SyncWebUi(true);
+        }
+    }
     void Stop(){
+        var pending=pendingRelayDiag;
+        pendingRelayDiag=null;
+        if(pending!=null)pending.TrySetResult(null);
         if(relay!=null){
             try{relay.StandardInput.Close();if(!relay.WaitForExit(1200))relay.Kill();}catch(InvalidOperationException){}
             relay.Dispose();relay=null;
@@ -1683,7 +2045,7 @@ sealed class GuardWindow : Form {
         }
         try{
             if(relay.HasExited){RelayEnded();return;}
-            if(next!=null && next.IsCompleted){
+            for(int drained=0;drained<16 && next!=null && next.IsCompleted;drained++){
                 string line=next.Result;if(line==null){RelayEnded();return;}
                 next=relay.StandardOutput.ReadLineAsync();
                 if(line=="READY"){
@@ -1699,14 +2061,20 @@ sealed class GuardWindow : Form {
                         State("Адрес можно проверить вручную.",false);
                         for(int i=0;i<outcomes.Length;i++)outcomes[i].Text=String.IsNullOrWhiteSpace(urls[i+1].Text)?"Общий прокси":"Свой прокси";
                     }else {ShowIdle("Проверяем…");State("Ожидаем результаты по трём сервисам.",false);}
-                    return;
+                    continue;
                 }
                 if(line.StartsWith("FLOWS ",StringComparison.Ordinal)){
                     try{connections.Update(json.Deserialize<ConnectionPane.Flow[]>(line.Substring(6)),true);}
                     catch(ArgumentException){connections.Update(null,relayReady);}
-                    return;
+                    continue;
                 }
-                if(line=="CHECKED"){checkAddress.Enabled=true;checkAddress.Text="Проверить адрес";return;}
+                if(line.StartsWith("DIAG ",StringComparison.Ordinal)){
+                    var tcs=pendingRelayDiag;
+                    pendingRelayDiag=null;
+                    if(tcs!=null)tcs.TrySetResult(line.Substring(5));
+                    continue;
+                }
+                if(line=="CHECKED"){checkAddress.Enabled=true;checkAddress.Text="Проверить адрес";continue;}
                 leases=json.Deserialize<Dictionary<string,Reading>>(line);
                 lastResult.Text="Результат в "+DateTime.Now.ToString("HH:mm");
                 if(!ProxyOnly){checkAddress.Enabled=relayReady;checkAddress.Text="Проверить адрес";}

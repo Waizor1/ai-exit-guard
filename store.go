@@ -204,7 +204,13 @@ func storeCommand(ctx context.Context, action, arg string) int {
 	case "catalog":
 		out = storeFetchCatalog(ctx)
 	case "order":
-		out = storeCreateOrder(ctx, []byte(arg))
+		payload := []byte(arg)
+		if strings.TrimSpace(arg) == "-" {
+			if stdinBytes, err := io.ReadAll(io.LimitReader(os.Stdin, 1<<20)); err == nil {
+				payload = stdinBytes
+			}
+		}
+		out = storeCreateOrder(ctx, payload)
 	case "poll":
 		out = storePollOrder(ctx, arg)
 	default:

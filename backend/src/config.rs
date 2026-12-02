@@ -1,0 +1,323 @@
+use anyhow::{bail, Context, Result};
+use std::collections::HashSet;
+use std::env;
+use std::net::IpAddr;
+
+#[derive(Debug, Clone)]
+pub struct Config {
+    pub bind_addr: String,
+    pub database_url: String,
+    pub public_base_url: String,
+    pub dry_run: bool,
+
+    // Security & encryption
+    pub payload_secret: String,
+    pub payload_secret_old: Vec<String>,
+    pub admin_token: String,
+    pub internal_token: String,
+
+    // FX (Rapira)
+    pub rapira_url: String,
+    pub fx_refresh_secs: u64,
+    pub fx_max_age_secs: i64,
+    pub fx_max_jump_pct: f64,
+    pub fx_buffer_pct: f64,
+
+    // Pricing defaults & floors
+    pub proxy_price_1m_rub: i64,
+    pub proxy_price_3m_rub: i64,
+    pub proxy_price_6m_rub: i64,
+    pub proxy_min_margin_pct: f64,
+    pub card_markup_pct: f64,
+    pub card_issue_fee_usd: f64,
+    pub claude_account_rub: i64,
+    pub claude_account_cost_usd: f64,
+    pub claude_ip_bundle_rub: i64,
+    pub claude_default_country: String,
+    pub order_ttl_secs: i64,
+
+    // Suppliers
+    pub proxy_cheap: Option<ProxyCheapConfig>,
+    pub cyberyozh: Option<CyberYozhConfig>,
+    pub supplier_low_balance_usd: f64,
+
+    // Payment gateways
+    pub antilopay: Option<AntilopayConfig>,
+    pub platega: Option<PlategaConfig>,
+    pub rollypay: Option<RollyPayConfig>,
+
+    // Optional Telegram admin alerts
+    pub telegram_api_base: String,
+    pub telegram_bot_token: Option<String>,
+    pub telegram_admin_chat_id: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ProxyCheapConfig {
+    pub base_url: String,
+    pub api_key: String,
+    pub api_secret: String,
+    pub plan_id: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct CyberYozhConfig {
+    pub base_url: String,
+    pub api_key: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct AntilopayConfig {
+    pub base_url: String,
+    pub project_id: String,
+    pub secret_id: String,
+    pub private_key: String,
+    pub callback_public_key: String,
+    pub allowed_callback_ips: HashSet<IpAddr>,
+    pub min_charge_rub: i64,
+    pub product_name: String,
+    pub fallback_email: String,
+    pub gateway_cost_pct: f64,
+}
+
+#[derive(Debug, Clone)]
+pub struct PlategaConfig {
+    pub base_url: String,
+    pub merchant_id: String,
+    pub secret: String,
+    pub payment_method: Option<i32>,
+    pub min_charge_rub: i64,
+    pub gateway_cost_pct: f64,
+}
+
+#[derive(Debug, Clone)]
+pub struct RollyPayConfig {
+    pub base_url: String,
+    pub api_key: String,
+    pub signing_secret: String,
+    pub terminal_id: Option<String>,
+    pub min_charge_rub: i64,
+    pub gateway_cost_pct: f64,
+}
+
+impl Config {
+    pub fn from_env() -> Result<Self> {
+        let bind_addr = env_str("GUARD_BIND_ADDR", "0.0.0.0:33090");
+        let database_url = env_str("GUARD_DATABASE_URL", "sqlite:///data/guard-store.db?mode=rwc");
+        let public_base_url = env_str("GUARD_PUBLIC_BASE_URL", "https://api-app.vectra-pro.net")
+            .trim_end_matches('/')
+            .to_string();
+        let dry_run = env_bool("GUARD_DRY_RUN", false);
+
+        let payload_secret = env::var("GUARD_PAYLOAD_SECRET").unwrap_or_default();
+        if payload_secret.len() < 32 {
+            bail!("GUARD_PAYLOAD_SECRET must be set and at least 32 characters long");
+        }
+        let payload_secret_old = env::var("GUARD_PAYLOAD_SECRET_OLD")
+            .unwrap_or_default()
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| s.len() >= 32)
+            .collect();
+
+        let admin_token = env::var("GUARD_ADMIN_TOKEN").unwrap_or_default();
+        let internal_token = env::var("GUARD_INTERNAL_TOKEN").unwrap_or_default();
+
+        let proxy_cheap = match (
+            env_opt("PROXY_CHEAP_API_KEY"),
+            env_opt("PROXY_CHEAP_API_SECRET"),
+        ) {
+            (Some(api_key), Some(api_secret)) => Some(ProxyCheapConfig {
+                base_url: env_str("PROXY_CHEAP_BASE_URL", "https://api.proxy-cheap.com")
+                    .trim_end_matches('/')
+                    .to_string(),
+                api_key,
+                api_secret,
+                plan_id: env_str("PROXY_CHEAP_PLAN_ID", "standard"),
+            }),
+            _ => None,
+        };
+
+        let cyberyozh = env_opt("CYBERYOZH_API_KEY").map(|api_key| CyberYozhConfig {
+            base_url: env_str("CYBERYOZH_BASE_URL", "https://app.cyberyozh.com")
+                .trim_end_matches('/')
+                .to_string(),
+            api_key,
+        });
+
+        let antilopay = if env_bool("GUARD_ANTILOPAY_ENABLED", true) {
+            match (
+                env_opt("ANTILOPAY_PROJECT_ID"),
+                env_opt("ANTILOPAY_SECRET_ID"),
+                env_opt("ANTILOPAY_PRIVATE_KEY"),
+                env_opt("ANTILOPAY_CALLBACK_PUBLIC_KEY"),
+            ) {
+                (Some(project_id), Some(secret_id), Some(private_key), Some(callback_public_key)) => {
+                    let raw_ips = env_str(
+                        "ANTILOPAY_ALLOWED_CALLBACK_IPS",
+                        "81.177.221.226,87.228.9.243",
+                    );
+                    let mut allowed_callback_ips = HashSet::new();
+                    for part in raw_ips.split(',') {
+                        let p = part.trim();
+                        if !p.is_empty() {
+                            if let Ok(ip) = p.parse::<IpAddr>() {
+                                allowed_callback_ips.insert(ip);
+                            }
+                        }
+                    }
+                    Some(AntilopayConfig {
+                        base_url: env_str("ANTILOPAY_BASE_URL", "https://lk.antilopay.com/api/v1")
+                            .trim_end_matches('/')
+                            .to_string(),
+                        project_id,
+                        secret_id,
+                        private_key,
+                        callback_public_key,
+                        allowed_callback_ips,
+                        min_charge_rub: env_i64("ANTILOPAY_MIN_CHARGE_RUB", 50)?,
+                        product_name: env_str("ANTILOPAY_PRODUCT_NAME", "Цифровые услуги Vectra"),
+                        fallback_email: env_str(
+                            "ANTILOPAY_FALLBACK_EMAIL",
+                            "noemail@vectra-pro.net",
+                        ),
+                        // Buyer pays 2.7% on top; merchant receives 100% of retail in RUB.
+                        gateway_cost_pct: env_f64("ANTILOPAY_GATEWAY_COST_PCT", 0.0)?,
+                    })
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+
+        let platega = if env_bool("GUARD_PLATEGA_ENABLED", true) {
+            match (env_opt("PLATEGA_MERCHANT_ID"), env_opt("PLATEGA_SECRET")) {
+                (Some(merchant_id), Some(secret)) => Some(PlategaConfig {
+                    base_url: env_str("PLATEGA_BASE_URL", "https://app.platega.io")
+                        .trim_end_matches('/')
+                        .to_string(),
+                    merchant_id,
+                    secret,
+                    payment_method: env_opt("PLATEGA_PAYMENT_METHOD")
+                        .and_then(|v| v.parse::<i32>().ok()),
+                    min_charge_rub: env_i64("PLATEGA_MIN_CHARGE_RUB", 100)?,
+                    // Measured all-in fee + FX spread vs Rapira (~6.5%), conservative default 8%.
+                    gateway_cost_pct: env_f64("PLATEGA_GATEWAY_COST_PCT", 8.0)?,
+                }),
+                _ => None,
+            }
+        } else {
+            None
+        };
+
+        let rollypay = if env_bool("GUARD_ROLLYPAY_ENABLED", true) {
+            match (
+                env_opt("ROLLYPAY_API_KEY"),
+                env_opt("ROLLYPAY_SIGNING_SECRET"),
+            ) {
+                (Some(api_key), Some(signing_secret)) => Some(RollyPayConfig {
+                    base_url: env_str("ROLLYPAY_BASE_URL", "https://rollypay.io")
+                        .trim_end_matches('/')
+                        .to_string(),
+                    api_key,
+                    signing_secret,
+                    terminal_id: env_opt("ROLLYPAY_TERMINAL_ID"),
+                    min_charge_rub: env_i64("ROLLYPAY_MIN_CHARGE_RUB", 100)?,
+                    // Client-paid commission rail; small buffer for settlement rounding.
+                    gateway_cost_pct: env_f64("ROLLYPAY_GATEWAY_COST_PCT", 1.0)?,
+                }),
+                _ => None,
+            }
+        } else {
+            None
+        };
+
+        Ok(Self {
+            bind_addr,
+            database_url,
+            public_base_url,
+            dry_run,
+            payload_secret,
+            payload_secret_old,
+            admin_token,
+            internal_token,
+            rapira_url: env_str("RAPIRA_RATES_URL", "https://api.rapira.net/open/market/rates"),
+            fx_refresh_secs: env_u64("GUARD_FX_REFRESH_SECS", 300)?,
+            fx_max_age_secs: env_i64("GUARD_FX_MAX_AGE_SECS", 48 * 3600)?,
+            fx_max_jump_pct: env_f64("GUARD_FX_MAX_JUMP_PCT", 25.0)?,
+            fx_buffer_pct: env_f64("GUARD_FX_BUFFER_PCT", 2.0)?,
+            proxy_price_1m_rub: env_i64("GUARD_PROXY_PRICE_1M_RUB", 490)?,
+            proxy_price_3m_rub: env_i64("GUARD_PROXY_PRICE_3M_RUB", 1290)?,
+            proxy_price_6m_rub: env_i64("GUARD_PROXY_PRICE_6M_RUB", 2490)?,
+            proxy_min_margin_pct: env_f64("GUARD_PROXY_MIN_MARGIN_PCT", 15.0)?,
+            card_markup_pct: env_f64("GUARD_CARD_MARKUP_PCT", 12.0)?,
+            card_issue_fee_usd: env_f64("GUARD_CARD_ISSUE_FEE_USD", 3.0)?,
+            claude_account_rub: env_i64("GUARD_CLAUDE_ACCOUNT_RUB", 1490)?,
+            claude_account_cost_usd: env_f64("GUARD_CLAUDE_ACCOUNT_COST_USD", 6.0)?,
+            claude_ip_bundle_rub: env_i64("GUARD_CLAUDE_IP_BUNDLE_RUB", 400)?,
+            claude_default_country: env_str("GUARD_CLAUDE_DEFAULT_COUNTRY", "US")
+                .to_uppercase(),
+            order_ttl_secs: env_i64("GUARD_ORDER_TTL_SECS", 1800)?,
+            proxy_cheap,
+            cyberyozh,
+            supplier_low_balance_usd: env_f64("GUARD_SUPPLIER_LOW_BALANCE_USD", 25.0)?,
+            antilopay,
+            platega,
+            rollypay,
+            telegram_api_base: env_str("GUARD_TELEGRAM_API_BASE", "https://api.telegram.org")
+                .trim_end_matches('/')
+                .to_string(),
+            telegram_bot_token: env_opt("GUARD_TELEGRAM_BOT_TOKEN"),
+            telegram_admin_chat_id: env_opt("GUARD_TELEGRAM_ADMIN_CHAT_ID"),
+        })
+    }
+
+    pub fn has_any_payment_gateway(&self) -> bool {
+        self.antilopay.is_some() || self.platega.is_some() || self.rollypay.is_some()
+    }
+}
+
+fn env_str(key: &str, default: &str) -> String {
+    env::var(key)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| default.to_string())
+}
+
+fn env_opt(key: &str) -> Option<String> {
+    env::var(key)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn env_bool(key: &str, default: bool) -> bool {
+    match env_opt(key).as_deref() {
+        Some("1") | Some("true") | Some("TRUE") | Some("yes") | Some("on") => true,
+        Some("0") | Some("false") | Some("FALSE") | Some("no") | Some("off") => false,
+        _ => default,
+    }
+}
+
+fn env_i64(key: &str, default: i64) -> Result<i64> {
+    match env_opt(key) {
+        Some(v) => v.parse::<i64>().with_context(|| format!("invalid {key}")),
+        None => Ok(default),
+    }
+}
+
+fn env_u64(key: &str, default: u64) -> Result<u64> {
+    match env_opt(key) {
+        Some(v) => v.parse::<u64>().with_context(|| format!("invalid {key}")),
+        None => Ok(default),
+    }
+}
+
+fn env_f64(key: &str, default: f64) -> Result<f64> {
+    match env_opt(key) {
+        Some(v) => v.parse::<f64>().with_context(|| format!("invalid {key}")),
+        None => Ok(default),
+    }
+}

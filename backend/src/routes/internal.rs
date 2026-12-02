@@ -1,0 +1,375 @@
+//! Internal Supplier RPC consumed by Vectra Pay (`store_api` / `store_worker`).
+//!
+//! Protected by Bearer `GUARD_INTERNAL_TOKEN`. All Proxy-Cheap + CyberYozh supplier logic,
+//! 76-country RU/EN/ZH localization, ISP priority, and idempotency live here in Rust so
+//! Vectra Pay gets «Чистые прокси» cleanly without duplicating supplier clients in Python.
+
+use crate::countries;
+use crate::crypto::ct_eq;
+use crate::fulfill::AppState;
+use crate::suppliers::ProxyCredentials;
+use axum::{
+    extract::{Path, State},
+    http::{HeaderMap, StatusCode},
+    response::IntoResponse,
+    Json,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use tracing::{info, warn};
+
+fn check_internal_auth(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
+    if state.cfg.internal_token.is_empty() {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"error": "GUARD_INTERNAL_TOKEN is not configured"})),
+        ));
+    }
+    let auth = headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let token = auth.strip_prefix("Bearer ").unwrap_or("");
+    if !ct_eq(token, &state.cfg.internal_token) {
+        return Err((
+            StatusCode::UNAUTHORIZED,
+            Json(json!({"error": "unauthorized"})),
+        ));
+    }
+    Ok(())
+}
+
+#[derive(Debug, Serialize)]
+pub struct InternalCountryEntry {
+    pub iso2: String,
+    pub name_ru: String,
+    pub name_en: String,
+    pub name_zh: String,
+    pub stock: i64,
+    pub supplier: String,
+    pub cost_usd_1m: f64,
+    pub cost_usd_3m: f64,
+    pub months_supported: Vec<u32>,
+    pub priority: bool,
+}
+
+pub async fn proxy_catalog(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    if let Err(resp) = check_internal_auth(&state, &headers) {
+        return resp;
+    }
+    let mut snap = state.suppliers.snapshot().await;
+    if snap.countries.is_empty() && state.suppliers.is_configured() {
+        if let Ok(fresh) = state.suppliers.refresh_catalog().await {
+            snap = fresh;
+        }
+    }
+    let items: Vec<InternalCountryEntry> = snap
+        .countries
+        .iter()
+        .map(|c| InternalCountryEntry {
+            iso2: c.iso2.clone(),
+            name_ru: countries::display_ru(&c.iso2),
+            name_en: countries::display_en(&c.iso2),
+            name_zh: countries::display_zh(&c.iso2),
+            stock: c.stock,
+            supplier: c.supplier.clone(),
+            cost_usd_1m: c.estimated_1m_usd,
+            cost_usd_3m: (c.estimated_1m_usd * 3.0 * 100.0).round() / 100.0,
+            months_supported: if c.months_supported.contains(&3) {
+                vec![1, 3]
+            } else {
+                vec![1]
+            },
+            priority: countries::PRIORITY_COUNTRIES.contains(&c.iso2.as_str()),
+        })
+        .collect();
+
+    (
+        StatusCode::OK,
+        Json(json!({
+            "countries": items,
+            "updated_at": snap.updated_at.map(|t| t.to_rfc3339())
+        })),
+    )
+}
+
+pub async fn proxy_balance(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    if let Err(resp) = check_internal_auth(&state, &headers) {
+        return resp;
+    }
+    let (pc, cy) = state
+        .suppliers
+        .total_live_balance_usd()
+        .await
+        .unwrap_or((None, None));
+    let total = pc.unwrap_or(0.0) + cy.unwrap_or(0.0);
+    (
+        StatusCode::OK,
+        Json(json!({
+            "balance_usd": total,
+            "proxy_cheap_usd": pc,
+            "cyberyozh_usd": cy,
+            "dry_run": state.cfg.dry_run
+        })),
+    )
+}
+
+#[derive(Debug, Deserialize)]
+pub struct InternalQuoteRequest {
+    pub country: String,
+    #[serde(default = "default_one")]
+    pub months: u32,
+}
+
+fn default_one() -> u32 {
+    1
+}
+
+pub async fn proxy_quote(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<InternalQuoteRequest>,
+) -> impl IntoResponse {
+    if let Err(resp) = check_internal_auth(&state, &headers) {
+        return resp;
+    }
+    let Some(iso2) = countries::resolve_to_iso2(&req.country) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "invalid_country"})),
+        );
+    };
+    let reserved = state.db.reserved_proxy_usd().await.unwrap_or(0.0);
+    match state
+        .suppliers
+        .live_quote_and_check_balance(&iso2, req.months, reserved)
+        .await
+    {
+        Ok(q) => (
+            StatusCode::OK,
+            Json(json!({
+                "country": q.country,
+                "name_ru": countries::display_ru(&q.country),
+                "name_en": countries::display_en(&q.country),
+                "name_zh": countries::display_zh(&q.country),
+                "months": q.months,
+                "cost_usd": q.cost_usd,
+                "supplier": q.supplier,
+                "isp_label": q.isp_label
+            })),
+        ),
+        Err(e) => (
+            StatusCode::CONFLICT,
+            Json(json!({"error": "out_of_stock", "detail": e.to_string()})),
+        ),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct InternalCreateOrderRequest {
+    pub reference: String,
+    pub country: String,
+    #[serde(default = "default_one")]
+    pub months: u32,
+}
+
+/// Idempotent proxy fulfillment for Vectra Pay (`reference` = `DigitalOrder.idem_key`).
+/// Replaying the same `reference` NEVER double-buys from Proxy-Cheap/CyberYozh!
+pub async fn proxy_create_order(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<InternalCreateOrderRequest>,
+) -> impl IntoResponse {
+    if let Err(resp) = check_internal_auth(&state, &headers) {
+        return resp;
+    }
+    let reference = req.reference.trim();
+    if reference.is_empty() || reference.len() > 128 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "invalid_reference"})),
+        );
+    }
+    let Some(iso2) = countries::resolve_to_iso2(&req.country) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "invalid_country"})),
+        );
+    };
+
+    // Atomic idempotency claim on `reference`.
+    let inserted = match state
+        .db
+        .insert_internal_proxy_submitting(reference, &iso2, i64::from(req.months), 0.0)
+        .await
+    {
+        Ok(v) => v,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error": e.to_string()})),
+            );
+        }
+    };
+
+    if !inserted {
+        // Already submitted earlier — return current state without placing a second supplier order.
+        return render_existing_internal_order(&state, reference).await;
+    }
+
+    match state
+        .suppliers
+        .purchase_and_wait(&iso2, req.months, None)
+        .await
+    {
+        Ok((created, maybe_creds)) => {
+            let (status, enc) = if let Some(creds) = &maybe_creds {
+                match serde_json::to_string(creds)
+                    .ok()
+                    .and_then(|s| state.cipher.encrypt_str(&s).ok())
+                {
+                    Some(e) => ("completed", Some(e)),
+                    None => ("pending", None),
+                }
+            } else {
+                ("pending", None)
+            };
+
+            let _ = state
+                .db
+                .update_internal_proxy_order(
+                    reference,
+                    &created.supplier,
+                    &created.supplier_order_id,
+                    created.total_price_usd,
+                    status,
+                    enc.as_deref(),
+                    None,
+                )
+                .await;
+
+            info!(
+                reference,
+                supplier = %created.supplier,
+                supplier_order_id = %created.supplier_order_id,
+                status,
+                "fulfilled internal Vectra Pay proxy order"
+            );
+
+            (
+                StatusCode::OK,
+                Json(json!({
+                    "reference": reference,
+                    "supplier": created.supplier,
+                    "supplier_order_id": created.supplier_order_id,
+                    "cost_usd": created.total_price_usd,
+                    "status": status,
+                    "proxy": maybe_creds
+                })),
+            )
+        }
+        Err(e) => {
+            let msg = e.to_string();
+            warn!(reference, error = %msg, "internal Vectra Pay proxy order failed");
+            let _ = state
+                .db
+                .update_internal_proxy_order(reference, "", "", 0.0, "failed", None, Some(&msg))
+                .await;
+            (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({
+                    "reference": reference,
+                    "status": "failed",
+                    "error": msg
+                })),
+            )
+        }
+    }
+}
+
+pub async fn proxy_get_order(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id_or_ref): Path<String>,
+) -> impl IntoResponse {
+    if let Err(resp) = check_internal_auth(&state, &headers) {
+        return resp;
+    }
+    render_existing_internal_order(&state, &id_or_ref).await
+}
+
+async fn render_existing_internal_order(
+    state: &AppState,
+    id_or_ref: &str,
+) -> (StatusCode, Json<serde_json::Value>) {
+    let Some(mut row) = state
+        .db
+        .find_internal_proxy_by_supplier_oid(id_or_ref)
+        .await
+        .ok()
+        .flatten()
+    else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": "order_not_found"})),
+        );
+    };
+
+    // If still pending at supplier, poll live once to see if ACTIVE now.
+    if row.status == "pending" && !row.supplier_order_id.is_empty() {
+        if let Ok(Some(creds)) = state
+            .suppliers
+            .fetch_existing_order_proxy(&row.supplier_name, &row.supplier_order_id, &row.country)
+            .await
+        {
+            if let Ok(s) = serde_json::to_string(&creds) {
+                if let Ok(enc) = state.cipher.encrypt_str(&s) {
+                    let _ = state
+                        .db
+                        .update_internal_proxy_order(
+                            &row.reference,
+                            &row.supplier_name,
+                            &row.supplier_order_id,
+                            row.cost_usd,
+                            "completed",
+                            Some(&enc),
+                            None,
+                        )
+                        .await;
+                    row.status = "completed".to_string();
+                    row.payload_enc = Some(enc);
+                }
+            }
+        }
+    }
+
+    let creds: Option<ProxyCredentials> = row
+        .payload_enc
+        .as_deref()
+        .and_then(|enc| state.cipher.decrypt_str(enc).ok())
+        .and_then(|s| serde_json::from_str(&s).ok());
+
+    (
+        StatusCode::OK,
+        Json(json!({
+            "reference": row.reference,
+            "supplier": row.supplier_name,
+            "supplier_order_id": row.supplier_order_id,
+            "country": row.country,
+            "months": row.months,
+            "cost_usd": row.cost_usd,
+            "status": row.status,
+            "proxy": creds,
+            "error": row.error_detail
+        })),
+    )
+}

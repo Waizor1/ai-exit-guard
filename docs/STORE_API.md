@@ -1,12 +1,20 @@
-# AI Exit Guard Store API Contract
+# AI Exit Guard & Vectra Pay Store API Contract
 
-Base URL: `https://api-app.vectra-pro.net/v1/guard` (overrideable via `AI_GUARD_STORE_URL` for staging).
+Base URL (AI Exit Guard): `https://api-app.vectra-pro.net/v1/guard` (overrideable via `AI_GUARD_STORE_URL` for staging).
+
+Standalone Rust microservice: [backend/](/Users/waizor/Projects/active/tools/AIExitGuard/backend/README.md) (`guard-store`, Docker container `guard_store:33090`, SQLite WAL, AES-256-GCM at-rest encryption, live Rapira FX guard).
 
 When the backend returns `404` / `503` or is unreachable, the app falls back to a calm «Скоро» state with disabled payment buttons. As soon as `GET /catalog` returns `200 OK` with `"available": true`, the Store activates automatically without requiring an app update.
 
-## 1. `GET /catalog`
+---
 
-Returns available products, prices, and options.
+## 1. Public API (AI Exit Guard `/v1/guard/*`)
+
+### `GET /v1/guard/health`
+Readiness & diagnostics probe (DB, Rapira USDT/RUB FX, live proxy country count, supplier balances, enabled payment gateways).
+
+### `GET /v1/guard/catalog`
+Returns available products, live RUB prices, and all in-stock proxy countries (up to 76 countries from Proxy-Cheap Dedicated Static Residential ISP + CyberYozh fallback, sorted with top 7 priority countries first).
 
 ```json
 {
@@ -16,8 +24,8 @@ Returns available products, prices, and options.
       "title": "Чистый прокси",
       "subtitle": "Статический IP без скачков и банов",
       "available": true,
-      "priceLabel": "490 ₽ / мес",
-      "countries": ["Нидерланды", "Германия", "США", "Финляндия", "Великобритания", "Сингапур", "Япония"],
+      "priceLabel": "от 490 ₽ / мес",
+      "countries": ["Нидерланды", "Германия", "США", "Финляндия", "Великобритания", "Сингапур", "Япония", "...75+ стран"],
       "months": [1, 3]
     },
     {
@@ -25,7 +33,7 @@ Returns available products, prices, and options.
       "title": "Карта Vectra Pay",
       "subtitle": "Для оплаты Claude, ChatGPT и Cursor",
       "available": true,
-      "priceLabel": "от $20",
+      "priceLabel": "от 2 280 ₽",
       "amountsUsd": [20, 100, 200]
     },
     {
@@ -40,50 +48,69 @@ Returns available products, prices, and options.
 }
 ```
 
-## 2. `POST /orders`
+### `POST /v1/guard/orders`
+Creates an order with a high-entropy unguessable `ord_<32 hex>` token, checks live supplier balance / reserves encrypted inventory, and returns the hosted checkout URL.
 
-Creates a payment order and returns a browser checkout URL (SBP / card / crypto via Vectra Pay).
-
-Request examples:
+Request examples (accepts both Russian country names and ISO-2 codes):
 - Proxy: `{"productId": "proxy", "country": "Нидерланды", "months": 1}`
 - Vectra Pay card: `{"productId": "vectra_card", "amountUsd": 20}`
 - Claude account: `{"productId": "claude_account", "withProxy": true}`
 
-Response (`200` / `201`):
+Response (`201 Created`):
 ```json
 {
   "state": "pending",
-  "orderId": "ord_01J...",
-  "paymentUrl": "https://pay.vectra-pro.net/checkout/ord_01J..."
+  "orderId": "ord_9f2a...",
+  "paymentUrl": "https://api-app.vectra-pro.net/v1/guard/checkout/ord_9f2a..."
 }
 ```
 
-## 3. `GET /orders/{orderId}`
+### `GET /v1/guard/orders/{orderId}`
+Polled by AI Exit Guard (macOS & Windows) every 3 seconds. Always returns HTTP `200 OK` while pending/fulfilling/paid/expired so the desktop poller never aborts prematurely.
 
-Polled by AI Exit Guard every 3 seconds after opening `paymentUrl`.
-
-Response while unpaid:
+Response while awaiting payment or provisioning:
 ```json
-{"state": "pending", "orderId": "ord_01J..."}
+{"state": "pending", "orderId": "ord_9f2a..."}
 ```
 
-Response when paid (`item.kind` is `"proxy"`, `"vectra_card"`, or `"claude_account"`):
+Response when fulfilled:
 ```json
 {
   "state": "paid",
-  "orderId": "ord_01J...",
+  "orderId": "ord_9f2a...",
   "item": {
-    "id": "item_01J...",
-    "kind": "vectra_card",
-    "title": "Карта Vectra Pay · $20",
-    "country": "US",
-    "amountUsd": 20,
-    "cardNumber": "4815000011119042",
-    "cardExp": "09/29",
-    "cardCvc": "419",
-    "billingAddress": "131 Continental Dr, Newark, DE 19713"
+    "id": "item_8c1d...",
+    "kind": "proxy",
+    "title": "Прокси · Нидерланды",
+    "country": "Нидерланды",
+    "expiresAt": "02.01.2027",
+    "proxyLine": "socks5://user:pass@host:port"
   }
 }
 ```
 
-For `kind: "proxy"` or `kind: "claude_account"` with bundled IP, include `proxyLine` (`socks5://user:pass@host:port`) and optional `bindService` (`"Claude"`). Guard automatically saves the purchase into Keychain (macOS) / DPAPI (Windows) and connects/binds the proxy.
+For `kind: "claude_account"` with `withProxy: true`, `item` includes `accountEmail`, `accountPass`, `proxyLine`, and `bindService: "Claude"` so Guard automatically binds the dedicated IP specifically to the Claude profile.
+
+### Hosted Checkout & Webhooks
+- `GET /v1/guard/checkout/{orderId}` — dark-mode checkout page with **Antilopay SBP** (primary, 0% merchant fee), **Platega**, and **RollyPay**, auto-polling, and 1-click Copy on delivery.
+- `POST /v1/guard/checkout/{orderId}/pay` — initiates provider payment session.
+- `POST /v1/guard/webhooks/{antilopay,platega,rollypay}` — cryptographically verified webhooks (RSA PKCS#1 v1.5 + IP allowlist for Antilopay, MerchantId/Secret for Platega, HMAC-SHA256 for RollyPay).
+
+---
+
+## 2. Admin Inventory API (`/v1/guard/admin/*`, `Authorization: Bearer $GUARD_ADMIN_TOKEN`)
+- `POST /v1/guard/admin/inventory/cards` — load prepaid Visa cards (encrypted at rest via AES-256-GCM).
+- `POST /v1/guard/admin/inventory/claude-accounts` — load verified Claude accounts (encrypted at rest).
+- `GET /v1/guard/admin/inventory/summary` — counts of available/reserved/claimed stock per SKU.
+- `GET /v1/guard/admin/orders` — recent orders overview (never leaks secrets).
+- `POST /v1/guard/admin/orders/{orderId}/retry` — retry fulfillment for a paid `needs_review` order.
+
+---
+
+## 3. Vectra Pay Internal Proxy RPC (`/internal/v1/proxy/*`, `Authorization: Bearer $GUARD_INTERNAL_TOKEN`)
+Consumed over the internal Docker bridge (`bloobcat_network`) by Vectra Pay (`store_api` / `store_worker`, branch `feat/store-proxy`):
+- `GET /internal/v1/proxy/catalog` — 75+ countries with RU/EN/ZH names, live stock, and USD costs.
+- `GET /internal/v1/proxy/balance` — live Proxy-Cheap + CyberYozh USD balances.
+- `POST /internal/v1/proxy/quote` — authoritative live USD cost for `{country, months}`.
+- `POST /internal/v1/proxy/orders` — idempotent on `reference` (`DigitalOrder.idem_key`) — buys proxy once and polls `PENDING → ACTIVE`.
+- `GET /internal/v1/proxy/orders/{id_or_ref}` — status & credentials lookup.

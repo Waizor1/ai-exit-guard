@@ -279,7 +279,19 @@ func (o *desktopOutput) Write(b []byte) (int, error) {
 	return o.writer.Write(b)
 }
 
+type desktopDiagSnapshot struct {
+	StartedAt        int64                   `json:"startedAt"`
+	ProxyOnly        bool                    `json:"proxyOnly"`
+	CommonScheme     string                  `json:"commonScheme,omitempty"`
+	IndividualRoutes map[string]bool         `json:"individualRoutes,omitempty"`
+	IngressListening bool                    `json:"ingressListening"`
+	Ingress          ingressSnapshot         `json:"ingress"`
+	Flows            []flowEvent             `json:"flows,omitempty"`
+	Services         map[string]desktopRoute `json:"services,omitempty"`
+}
+
 func desktopRelay(parent context.Context, input io.Reader, output io.Writer) int {
+	startedAt := time.Now().Unix()
 	sc := bufio.NewScanner(input)
 	var c desktopConfig
 	if !sc.Scan() || json.Unmarshal(bytes.TrimPrefix(sc.Bytes(), []byte{0xef, 0xbb, 0xbf}), &c) != nil || !c.valid() {
@@ -298,13 +310,16 @@ func desktopRelay(parent context.Context, input io.Reader, output io.Writer) int
 	}
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
+	ingStats := &ingressStats{}
+	ingressListening := false
 	if runtime.GOOS == "windows" {
 		local, err := net.Listen("tcp4", net.JoinHostPort(ingressIP, "443"))
 		if err != nil {
 			ln.Close()
 			return 3
 		}
-		go func() { defer cancel(); _ = serveIngress(ctx, local, localProxy) }()
+		ingressListening = true
+		go func() { defer cancel(); _ = serveIngressWithStats(ctx, local, localProxy, ingStats) }()
 	}
 	output = &desktopOutput{writer: output}
 	relay := &serviceRelay{activity: &liveFlows{peers: map[string]string{}, recordEvents: true}}
@@ -314,12 +329,38 @@ func desktopRelay(parent context.Context, input io.Reader, output io.Writer) int
 	go func() { defer cancel(); _ = srv.Serve(ln) }()
 	defer srv.Close()
 	check := make(chan struct{}, 1)
+	state := map[string]desktopRoute{}
+	var stateMu sync.Mutex
+	individual := map[string]bool{}
+	for name := range c.Profiles {
+		individual[name] = true
+	}
 	go func() {
 		for sc.Scan() {
-			if sc.Text() == "activity" {
+			cmd := sc.Text()
+			if cmd == "activity" {
 				data, _ := json.Marshal(relay.activity.desktopSnapshot())
 				fmt.Fprintf(output, "FLOWS %s\n", data)
-			} else if sc.Text() == "check" {
+			} else if cmd == "diag" {
+				stateMu.Lock()
+				svcCopy := make(map[string]desktopRoute, len(state))
+				for k, v := range state {
+					svcCopy[k] = v
+				}
+				stateMu.Unlock()
+				snap := desktopDiagSnapshot{
+					StartedAt:        startedAt,
+					ProxyOnly:        c.ProxyOnly,
+					CommonScheme:     c.Common.Scheme,
+					IndividualRoutes: individual,
+					IngressListening: ingressListening,
+					Ingress:          ingStats.snapshot(),
+					Flows:            relay.activity.desktopSnapshot(),
+					Services:         svcCopy,
+				}
+				data, _ := json.Marshal(snap)
+				fmt.Fprintf(output, "DIAG %s\n", data)
+			} else if cmd == "check" {
 				select {
 				case check <- struct{}{}:
 				default:
@@ -332,7 +373,6 @@ func desktopRelay(parent context.Context, input io.Reader, output io.Writer) int
 		relay.control("mode proxy-only")
 	}
 	fmt.Fprintln(output, "READY")
-	state := map[string]desktopRoute{}
 	for ctx.Err() == nil {
 		manual := false
 		if c.ProxyOnly {
@@ -344,7 +384,16 @@ func desktopRelay(parent context.Context, input io.Reader, output io.Writer) int
 			}
 		}
 		nextCheck := time.Now().Add(90 * time.Second)
-		refreshDesktop(ctx, c, relay, countries, state, output)
+		stateMu.Lock()
+		nextState := make(map[string]desktopRoute, len(state))
+		for k, v := range state {
+			nextState[k] = v
+		}
+		stateMu.Unlock()
+		refreshDesktop(ctx, c, relay, countries, nextState, output)
+		stateMu.Lock()
+		state = nextState
+		stateMu.Unlock()
 		if manual {
 			fmt.Fprintln(output, "CHECKED")
 			continue

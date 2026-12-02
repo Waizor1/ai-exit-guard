@@ -83,17 +83,36 @@ struct KillSwitchCard:View {
         }
     }
     var body:some View {
-        VStack(alignment:.leading,spacing:5) {
-            HStack {
-                Label("Защита от обхода",systemImage:"shield.lefthalf.filled").font(.headline)
-                Spacer()
-                Text(title).font(.caption.weight(.semibold))
-                Toggle("Запретить прямой выход к ИИ",isOn:Binding(get:{lock.state == .on},set:lock.set))
-                    .labelsHidden().toggleStyle(.switch).controlSize(.small)
-                    .disabled(lock.busy || lock.state == .conflict || lock.state == .unknown)
+        let active = lock.state == .on
+        let warn = lock.state == .conflict || lock.state == .unknown || (active && !lock.verified && !lock.checking)
+        VectraCard(tone: warn ? VectraTheme.warning : (active ? VectraTheme.teal : nil), padding: 12) {
+            VStack(alignment:.leading,spacing:6) {
+                HStack(spacing: 8) {
+                    VectraIconWell(
+                        symbol: "shield.lefthalf.filled",
+                        tint: warn ? VectraTheme.warningLight : (active ? VectraTheme.tealLight : VectraTheme.cyanLight),
+                        backgroundTint: warn ? VectraTheme.warning : (active ? VectraTheme.teal : VectraTheme.cyan),
+                        size: 26
+                    )
+                    Text("Защита от обхода")
+                        .font(VectraTheme.ui(12.5, weight: .semibold))
+                        .foregroundStyle(VectraTheme.textStrong)
+                    Spacer(minLength: 4)
+                    VectraBadge(
+                        text: title,
+                        accent: warn ? VectraTheme.warning : (active ? VectraTheme.teal : VectraTheme.textMuted),
+                        textColor: warn ? VectraTheme.warningLight : (active ? VectraTheme.tealLight : VectraTheme.textMuted),
+                        muted: !active && !warn
+                    )
+                    Toggle("Запретить прямой выход к ИИ",isOn:Binding(get:{lock.state == .on},set:lock.set))
+                        .labelsHidden().toggleStyle(.switch).controlSize(.small)
+                        .disabled(lock.busy || lock.state == .conflict || lock.state == .unknown)
+                }
+                Text(detail)
+                    .font(VectraTheme.ui(11, weight: .regular))
+                    .foregroundStyle(VectraTheme.textMuted)
+                    .fixedSize(horizontal:false,vertical:true)
             }
-            Text(detail)
-                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
-        }.padding(12).background(Color.primary.opacity(0.055),in:RoundedRectangle(cornerRadius:12))
+        }
     }
 }

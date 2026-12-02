@@ -13,18 +13,38 @@ for size in [16, 32, 128, 256, 512] {
         let transform = NSAffineTransform()
         transform.scale(by:CGFloat(pixels)/128)
         transform.concat()
-        let tile = NSBezierPath(roundedRect:NSRect(x:8,y:8,width:112,height:112), xRadius:26,yRadius:26)
-        NSGradient(starting:NSColor(srgbRed:0.11,green:0.13,blue:0.18,alpha:1),
-                   ending:NSColor(srgbRed:0.05,green:0.06,blue:0.09,alpha:1))!.draw(in:tile,angle:-90)
-        NSColor(white:1.0,alpha:0.12).setStroke()
-        tile.lineWidth = 2.0
+        let tile = NSBezierPath(roundedRect:NSRect(x:8,y:8,width:112,height:112), xRadius:24,yRadius:24)
+        // Vectra Connect dark panel surface (#21262D -> #161B22 -> #0D1117)
+        NSGradient(colorsAndLocations:
+            (NSColor(srgbRed:33/255,green:38/255,blue:45/255,alpha:1), 0.0),
+            (NSColor(srgbRed:22/255,green:27/255,blue:34/255,alpha:1), 0.45),
+            (NSColor(srgbRed:13/255,green:17/255,blue:23/255,alpha:1), 1.0))!.draw(in:tile,angle:-45)
+
+        // Subtle Vectra corner atmospheric glows (cyan top-left, violet top-right) clipped to tile
+        NSGraphicsContext.saveGraphicsState()
+        tile.addClip()
+        if let cyanWash = NSGradient(colorsAndLocations:
+            (NSColor(srgbRed:6/255,green:182/255,blue:212/255,alpha:0.24), 0.0),
+            (NSColor(srgbRed:6/255,green:182/255,blue:212/255,alpha:0.0), 1.0)) {
+            cyanWash.draw(fromCenter:NSPoint(x:22,y:112), radius:2, toCenter:NSPoint(x:22,y:112), radius:72, options:[])
+        }
+        if let violetWash = NSGradient(colorsAndLocations:
+            (NSColor(srgbRed:121/255,green:80/255,blue:242/255,alpha:0.20), 0.0),
+            (NSColor(srgbRed:121/255,green:80/255,blue:242/255,alpha:0.0), 1.0)) {
+            violetWash.draw(fromCenter:NSPoint(x:112,y:106), radius:2, toCenter:NSPoint(x:112,y:106), radius:66, options:[])
+        }
+        NSGraphicsContext.restoreGraphicsState()
+
+        // Crisp Vectra border (#484F58) with subtle cyan top rim
+        NSColor(srgbRed:72/255,green:79/255,blue:88/255,alpha:1.0).setStroke()
+        tile.lineWidth = 2.4
         tile.stroke()
 
-        // Soft emerald ambient glow behind core
+        // Soft Vectra cyan ambient glow behind shield core (#3BC9DB)
         if let glow = NSGradient(colorsAndLocations:
-            (NSColor(srgbRed:0.20,green:0.83,blue:0.60,alpha:0.26), 0.0),
-            (NSColor(srgbRed:0.20,green:0.83,blue:0.60,alpha:0.0), 1.0)) {
-            glow.draw(fromCenter:NSPoint(x:64,y:65), radius:2, toCenter:NSPoint(x:64,y:65), radius:34, options:[])
+            (NSColor(srgbRed:59/255,green:201/255,blue:219/255,alpha:0.30), 0.0),
+            (NSColor(srgbRed:59/255,green:201/255,blue:219/255,alpha:0.0), 1.0)) {
+            glow.draw(fromCenter:NSPoint(x:64,y:65), radius:2, toCenter:NSPoint(x:64,y:65), radius:36, options:[])
         }
 
         // Crisp luminous shield contour matching menu bar glyph
@@ -41,12 +61,12 @@ for size in [16, 32, 128, 256, 512] {
         shield.lineWidth = 8.2
         shield.lineJoinStyle = .round
         shield.lineCapStyle = .round
-        NSColor(srgbRed:0.93,green:0.95,blue:0.98,alpha:1).setStroke()
+        NSColor(srgbRed:1.0,green:1.0,blue:1.0,alpha:0.96).setStroke()
         shield.stroke()
 
-        // Glowing emerald core dot
+        // Vectra cyan core dot (#3BC9DB)
         let core = NSBezierPath(ovalIn:NSRect(x:52.5,y:53.5,width:23,height:23))
-        NSColor(srgbRed:0.22,green:0.85,blue:0.62,alpha:1).setFill()
+        NSColor(srgbRed:59/255,green:201/255,blue:219/255,alpha:1).setFill()
         core.fill()
         NSGraphicsContext.restoreGraphicsState()
         let suffix = scale==2 ? "@2x" : ""

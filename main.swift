@@ -1,4 +1,5 @@
 import AppKit
+import CoreText
 import SwiftUI
 import Combine
 import Network
@@ -68,6 +69,15 @@ final class Monitor: NSObject, ObservableObject {
     var history=ExitHistory()
     @Published var permissions = false
     @Published var reportCopied = false
+    @Published var diagBusy = false
+    @Published var diagState = "idle"
+    @Published var diagReportID = ""
+    @Published var diagDetail = ""
+    @Published var diagNote = ""
+    @Published var diagContact = ""
+    @Published var diagCodeCopied = false
+    private var lastDiagJSON = ""
+    @Published var panelOpenEpoch = 0
     @Published var notificationState = "Проверяем"
     @Published var loginState = "Проверяем"
     var policyDate: () -> Date = Date.init
@@ -253,6 +263,164 @@ final class Monitor: NSObject, ObservableObject {
         reportCopied = true
         DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
             self?.reportCopied = false
+        }
+    }
+    func copyDiagReportID() {
+        guard !diagReportID.isEmpty else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(diagReportID, forType: .string)
+        diagCodeCopied = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
+            self?.diagCodeCopied = false
+        }
+    }
+    private func buildDiagUIState() -> [String: Any] {
+        let mode = proxy.expected.isEmpty ? "observe" : (proxy.proxyOnly ? "proxy-only" : "guarded")
+        let proxyState = proxy.paused ? "paused" : (proxy.expected.isEmpty ? "off" : (proxy.ready ? "connected" : "disconnected"))
+        var hostRows: [[String: Any]] = []
+        for host in monitoredHosts {
+            if let r = rows[host] {
+                let f = finding(host)
+                var item: [String: Any] = [
+                    "host": host,
+                    "status": r.Status,
+                    "verdict": f.shortReason,
+                    "ip": r.IP,
+                    "country": r.Country,
+                    "detail": r.Detail,
+                    "riskDetail": r.RiskDetail,
+                    "infoDetail": r.InfoDetail,
+                    "checked": r.Checked
+                ]
+                if let tc = r.TraceCountry { item["traceCountry"] = tc }
+                if let t = r.Trust { item["trust"] = t }
+                if let rk = r.Risk { item["risk"] = rk }
+                hostRows.append(item)
+            }
+        }
+        return [
+            "mode": mode,
+            "proxyState": proxyState,
+            "online": online,
+            "directProbeAllowed": directProbeAllowed,
+            "primaryInterface": RuntimePAC.primaryInterface(),
+            "vpnActive": RuntimePAC.hasActiveVPN(),
+            "systemDNSEnabled": systemDNSEnabled,
+            "systemDNSState": systemDNSState.label,
+            "antigravityPatch": antigravity.state,
+            "managesDomains": proxy.managesDomains,
+            "routeWarning": proxy.routeWarning,
+            "note": note,
+            "hosts": hostRows
+        ]
+    }
+    func runDiagnostics(_ action: String) {
+        guard !diagBusy else { return }
+        guard let guardURL = Bundle.main.resourceURL?.appendingPathComponent("guard") else {
+            diagState = "error"
+            diagDetail = "Модуль диагностики недоступен."
+            return
+        }
+        diagBusy = true
+        if action == "send" {
+            diagState = "sending"
+            diagReportID = ""
+            diagDetail = ""
+        }
+        let ver = (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "unknown"
+        let payloadObj: [String: Any] = [
+            "appVersion": ver,
+            "userNote": diagNote,
+            "contact": diagContact,
+            "uiState": buildDiagUIState()
+        ]
+        let inputData = (try? JSONSerialization.data(withJSONObject: payloadObj)) ?? Data()
+        let sockPath = proxy.activitySocket
+        let subCmd = action == "send" ? "diag-send" : "diag-collect"
+
+        struct DiagRes: Decodable {
+            let state: String
+            let reportId: String?
+            let detail: String?
+            let reportJson: String?
+            let rc: Int?
+        }
+
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let p = Process()
+            p.executableURL = guardURL
+            p.arguments = [subCmd]
+            if let sockPath {
+                var env = ProcessInfo.processInfo.environment
+                env["AI_GUARD_ACTIVITY_SOCKET"] = sockPath
+                p.environment = env
+            }
+            let inPipe = Pipe()
+            let outPipe = Pipe()
+            p.standardInput = inPipe
+            p.standardOutput = outPipe
+            p.standardError = Pipe()
+            var decoded: DiagRes?
+            do {
+                try p.run()
+                inPipe.fileHandleForWriting.write(inputData)
+                try? inPipe.fileHandleForWriting.close()
+                let data = outPipe.fileHandleForReading.readDataToEndOfFile()
+                p.waitUntilExit()
+                decoded = try? JSONDecoder().decode(DiagRes.self, from: data)
+            } catch {}
+
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.diagBusy = false
+                let reportJSON = decoded?.reportJson ?? ""
+                if !reportJSON.isEmpty { self.lastDiagJSON = reportJSON }
+                if action == "send" {
+                    if decoded?.state == "sent", let rid = decoded?.reportId, !rid.isEmpty {
+                        self.diagState = "sent"
+                        self.diagReportID = rid
+                        self.diagDetail = ""
+                    } else {
+                        self.diagState = "error"
+                        self.diagReportID = ""
+                        self.diagDetail = (decoded?.detail?.isEmpty == false)
+                            ? (decoded?.detail ?? "")
+                            : "Не удалось отправить отчёт. Сохраните или скопируйте файл вручную."
+                    }
+                } else if action == "copy" {
+                    let text = !reportJSON.isEmpty ? reportJSON : (!self.lastDiagJSON.isEmpty ? self.lastDiagJSON : "")
+                    if !text.isEmpty {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(text, forType: .string)
+                        self.reportCopied = true
+                        if self.diagState != "sent" { self.diagDetail = "Полный отчёт скопирован в буфер." }
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
+                            self?.reportCopied = false
+                        }
+                    } else {
+                        self.copyDiagnosticReport()
+                    }
+                } else if action == "save" {
+                    let text = !reportJSON.isEmpty ? reportJSON : self.lastDiagJSON
+                    guard !text.isEmpty else {
+                        self.diagDetail = "Не удалось собрать отчёт для сохранения."
+                        return
+                    }
+                    let panel = NSSavePanel()
+                    panel.title = "Сохранить диагностику AI Exit Guard"
+                    let fmt = DateFormatter()
+                    fmt.dateFormat = "yyyyMMdd-HHmmss"
+                    panel.nameFieldStringValue = "ai-exit-guard-diag-\(fmt.string(from: Date())).json"
+                    if panel.runModal() == .OK, let url = panel.url {
+                        do {
+                            try text.write(to: url, atomically: true, encoding: .utf8)
+                            if self.diagState != "sent" { self.diagDetail = "Отчёт сохранён в файл." }
+                        } catch {
+                            self.diagDetail = "Не удалось сохранить файл."
+                        }
+                    }
+                }
+            }
         }
     }
     func explanation(for selectedHosts:[String])->String {
@@ -581,10 +749,10 @@ final class AntigravityPatch:ObservableObject {
     }
     var tint:Color {
         switch state {
-        case "patched": return .green
-        case "unpatched": return .orange
-        case "error": return .red
-        default: return .secondary
+        case "patched": return VectraTheme.teal
+        case "unpatched": return VectraTheme.warning
+        case "error": return VectraTheme.dangerText
+        default: return VectraTheme.textMuted
         }
     }
     var subtitle:String {
@@ -827,6 +995,7 @@ final class GuardDelegate: NSObject, NSApplicationDelegate {
     var display: NSScreen?
 
     func applicationDidFinishLaunching(_ n:Notification) {
+        VectraTheme.registerBundledFonts()
         // Remove only obsolete settings written by Guard. T3 owns its providers.
         if let helper=Bundle.main.url(forResource:"guard",withExtension:nil) {
             let migration=Process()
@@ -871,11 +1040,11 @@ final class GuardDelegate: NSObject, NSApplicationDelegate {
         panel.appearance = NSAppearance(named: .darkAqua)
         scroll.contentView=TopAlignedClip()
         scroll.wantsLayer=true
-        scroll.layer?.cornerRadius=15
+        scroll.layer?.cornerRadius=10
         scroll.layer?.masksToBounds=true
         scroll.layer?.borderWidth=1
-        scroll.layer?.borderColor=NSColor(white: 1, alpha: 0.11).cgColor
-        scroll.backgroundColor = NSColor(srgbRed: 17/255, green: 18/255, blue: 22/255, alpha: 1)
+        scroll.layer?.borderColor=NSColor(srgbRed: 72/255, green: 79/255, blue: 88/255, alpha: 1).cgColor
+        scroll.backgroundColor = NSColor(srgbRed: 13/255, green: 17/255, blue: 23/255, alpha: 1)
         scroll.hasVerticalScroller=true
         scroll.autohidesScrollers=true
         scroll.scrollerStyle = .overlay
@@ -1041,10 +1210,25 @@ final class GuardDelegate: NSObject, NSApplicationDelegate {
             model.connectionHeight=min(420,max(90,anchor.minY-screen.visibleFrame.minY-210))
         }
         model.selectedService=nil;model.technical=false;model.showHistory=false;model.permissions=false;model.proxySettings=false;model.showConnections=false;model.store.screen=nil
+        model.panelOpenEpoch &+= 1
         model.readPermissions()
         model.killSwitch.refresh()
         position()
-        panel.makeKeyAndOrderFront(nil)
+        if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            panel.alphaValue=1
+            panel.makeKeyAndOrderFront(nil)
+        } else {
+            let targetFrame=panel.frame
+            panel.alphaValue=0
+            panel.setFrameOrigin(NSPoint(x:targetFrame.origin.x,y:targetFrame.origin.y+6))
+            panel.makeKeyAndOrderFront(nil)
+            NSAnimationContext.runAnimationGroup { ctx in
+                ctx.duration=0.20
+                ctx.timingFunction=CAMediaTimingFunction(controlPoints:0.22,1,0.36,1)
+                panel.animator().alphaValue=1
+                panel.animator().setFrameOrigin(targetFrame.origin)
+            }
+        }
     }
     func applicationShouldTerminate(_ sender:NSApplication)->NSApplication.TerminateReply {
         if model.proxy.busy {return .terminateCancel}

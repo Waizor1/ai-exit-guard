@@ -496,6 +496,46 @@
     border-radius: 9px;
     padding: 8px 11px;
   }
+  .feedback.ok {
+    color: var(--green);
+    background: rgba(52, 211, 153, 0.11);
+    border-color: rgba(52, 211, 153, 0.28);
+  }
+  .feedback.bad {
+    color: var(--red);
+    background: rgba(248, 113, 113, 0.11);
+    border-color: rgba(248, 113, 113, 0.28);
+  }
+  .textarea {
+    width: 100%;
+    min-height: 58px;
+    resize: vertical;
+    background: var(--inset);
+    border: 1px solid rgba(255,255,255,0.09);
+    border-radius: 8px;
+    color: var(--ink);
+    font: inherit;
+    font-size: 12.5px;
+    padding: 7.5px 10px;
+    outline: none;
+    transition: border-color 0.14s ease, box-shadow 0.14s ease;
+  }
+  .textarea:focus {
+    border-color: var(--blue);
+    box-shadow: 0 0 0 2.5px rgba(59, 130, 246, 0.25);
+  }
+  .textarea:disabled { opacity: 0.5; }
+  .diag-code {
+    font-family: ui-monospace, 'Cascadia Mono', 'Consolas', monospace;
+    font-size: 12.5px;
+    font-weight: 600;
+    letter-spacing: 0.03em;
+    color: #ecfdf5;
+    background: rgba(52, 211, 153, 0.16);
+    border: 1px solid rgba(52, 211, 153, 0.34);
+    border-radius: 6px;
+    padding: 2px 7px;
+  }
   .error-text { font-size: 11.5px; color: var(--red); margin-top: 4px; }
 
   /* Flows table */
@@ -563,7 +603,10 @@ let ui = {
   storeMonths: 1,
   storeAmount: 20,
   storeIncludeIp: true,
-  copiedId: ''
+  copiedId: '',
+  diagNote: '',
+  diagContact: '',
+  diagCodeCopied: false
 };
 
 function post(msg) {
@@ -830,7 +873,10 @@ function renderConnections() {
       <div class="flow-list">
         <div class="flow-row head"><span>Состояние</span><span>Адрес</span><span style="text-align:right">Время</span></div>
         ${flows.length === 0
-          ? `<div class="row-sub" style="padding:16px 0;text-align:center">Пока нет зафиксированных соединений</div>`
+          ? `<div class="row-sub" style="padding:14px 0 8px;text-align:center">Пока нет зафиксированных соединений</div>
+             <div style="text-align:center;padding-bottom:6px">
+               <button class="btn sm" data-nav="settings">Не видно подключений? Отправить диагностику</button>
+             </div>`
           : flows.map(f => `
             <div class="flow-row">
               <span><span class="pill ${esc(f.tone || 'muted')}">${esc(f.state)}</span></span>
@@ -890,16 +936,9 @@ function renderSettings() {
         </div>
         <button class="btn sm ${u.available ? 'primary' : ''}" data-action="${u.available ? 'update-install' : 'update-check'}" ${u.busy ? 'disabled' : ''}>${esc(u.button || 'Проверить')}</button>
       </div>
-      <div class="divider"></div>
-      <div class="row">
-        <span class="sq slate">${ICONS.shield}</span>
-        <div class="row-main">
-          <div class="row-title">Диагностика</div>
-          <div class="row-sub">Сводка без логина и пароля прокси</div>
-        </div>
-        <button class="btn sm" data-action="copy-report">${ui.reportCopied ? 'Скопировано' : 'Скопировать отчёт'}</button>
-      </div>
     </div>
+
+    ${renderDiagnosticsCard()}
 
     <div>
       <button class="btn danger-ghost full" data-action="quit">Завершить AI Exit Guard</button>
@@ -907,8 +946,60 @@ function renderSettings() {
   `;
 }
 
+function renderDiagnosticsCard() {
+  const d = state.diag || {};
+  const busy = !!d.busy;
+  let resultHtml = '';
+  if (d.state === 'sent' && d.reportId) {
+    resultHtml = `
+      <div class="feedback ok" style="margin-top:8px">
+        <div class="row" style="min-height:22px;gap:8px">
+          <span style="flex:1">Отчёт отправлен · код <span class="diag-code selectable">${esc(d.reportId)}</span></span>
+          <button class="btn sm" data-action="copy-diag-code" data-text="${esc(d.reportId)}">${ui.diagCodeCopied ? 'Скопировано' : 'Копировать код'}</button>
+        </div>
+        <div class="row-sub" style="color:#a7f3d0;margin-top:4px">Передайте этот код в поддержку — вся диагностика уже у нас.</div>
+      </div>
+    `;
+  } else if (d.state === 'error' && d.detail) {
+    resultHtml = `
+      <div class="feedback bad" style="margin-top:8px">
+        <div>${esc(d.detail)}</div>
+      </div>
+    `;
+  } else if (d.detail) {
+    resultHtml = `<div class="feedback" style="margin-top:8px">${esc(d.detail)}</div>`;
+  }
+  return `
+    <div class="card">
+      <div class="card-label">Диагностика и баг-репорт</div>
+      <div class="row-sub" style="margin-top:0;margin-bottom:8px">
+        Соберёт состояние Guard, hosts, DNS, системный прокси и подключения ИИ-клиентов — без логинов, паролей и переписок.
+      </div>
+      <div class="stack-gap" style="gap:7px">
+        <textarea class="textarea" data-diag-field="note" placeholder="Что пошло не так? Например: в активных подключениях пусто при работе Codex (необязательно)" ${busy ? 'disabled' : ''}>${esc(ui.diagNote)}</textarea>
+        <input class="input" type="text" data-diag-field="contact" value="${esc(ui.diagContact)}" placeholder="Ваш Telegram @username (необязательно)" ${busy ? 'disabled' : ''}>
+      </div>
+      <div class="btn-row">
+        <div class="btn-group">
+          <button class="btn sm" data-action="diag-copy" ${busy ? 'disabled' : ''}>${ui.reportCopied ? 'Скопировано' : 'Скопировать'}</button>
+          <button class="btn sm" data-action="diag-save" ${busy ? 'disabled' : ''}>В файл</button>
+        </div>
+        <button class="btn primary sm" data-action="diag-send" ${busy ? 'disabled' : ''}>${busy ? 'Отправляем…' : 'Отправить отчёт'}</button>
+      </div>
+      ${resultHtml}
+    </div>
+  `;
+}
+
+function storeProd(id) {
+  return (state && state.storeProducts || []).find(p => p.id === id) || null;
+}
+
 function renderStore() {
   const count = (state.purchases || []).length;
+  const pProxy = storeProd('proxy');
+  const pCard = storeProd('vectra_card');
+  const pClaude = storeProd('claude_account');
   return `
     ${renderHeader(false, 'Магазин')}
     <div class="card">
@@ -919,6 +1010,7 @@ function renderStore() {
           <div class="row-title">Чистый прокси</div>
           <div class="row-sub">Статический IP без скачков и банов</div>
         </div>
+        ${pProxy && pProxy.priceLabel ? `<span class="badge-count">${esc(pProxy.priceLabel)}</span>` : ''}
         <span class="chev">${ICONS.chev}</span>
       </div>
       <div class="divider tight"></div>
@@ -928,6 +1020,7 @@ function renderStore() {
           <div class="row-title">Карта Vectra Pay</div>
           <div class="row-sub">Для оплаты Claude, ChatGPT и Cursor</div>
         </div>
+        ${pCard && pCard.priceLabel ? `<span class="badge-count">${esc(pCard.priceLabel)}</span>` : ''}
         <span class="chev">${ICONS.chev}</span>
       </div>
       <div class="divider tight"></div>
@@ -937,6 +1030,7 @@ function renderStore() {
           <div class="row-title">Аккаунт Claude</div>
           <div class="row-sub">Верифицированный · можно сразу с IP</div>
         </div>
+        ${pClaude && pClaude.priceLabel ? `<span class="badge-count">${esc(pClaude.priceLabel)}</span>` : ''}
         <span class="chev">${ICONS.chev}</span>
       </div>
     </div>
@@ -959,15 +1053,23 @@ function renderStoreDetail() {
   const kind = state.storeDetail || ui.storeDetail || 'proxy';
   let title = 'Магазин';
   let body = '';
+  const statusHtml = state.storeStatus
+    ? `<div class="row-sub" style="margin:6px 2px 0;color:#93c5fd">${esc(state.storeStatus)}</div>`
+    : '';
   if (kind === 'proxy') {
+    const prod = storeProd('proxy');
+    const countries = (prod && Array.isArray(prod.countries) && prod.countries.length > 0) ? prod.countries : COUNTRIES;
+    if (!countries.includes(ui.storeCountry)) ui.storeCountry = countries[0];
+    const avail = Boolean(prod && prod.available);
+    const priceHint = prod && prod.priceLabel ? ' · ' + prod.priceLabel : '';
     title = 'Чистый прокси';
     body = `
       <div class="page-sub">Выделенный IP, проверенный для Claude, ChatGPT и Antigravity.</div>
       <div class="card stack-gap">
         <div>
-          <label class="field-label">Страна</label>
+          <label class="field-label">Страна (${countries.length})</label>
           <select class="select" data-store-country>
-            ${COUNTRIES.map(c => `<option value="${esc(c)}" ${ui.storeCountry === c ? 'selected' : ''}>${esc(c)}</option>`).join('')}
+            ${countries.map(c => `<option value="${esc(c)}" ${ui.storeCountry === c ? 'selected' : ''}>${esc(c)}</option>`).join('')}
           </select>
         </div>
         <div>
@@ -977,11 +1079,19 @@ function renderStoreDetail() {
             <button type="button" class="${ui.storeMonths === 3 ? 'active' : ''}" data-store-months="3">3 месяца</button>
           </div>
         </div>
-        <button class="btn soon" disabled>Оплатить · Скоро</button>
+        ${avail
+          ? `<button class="btn primary full" data-store-pay="proxy" ${state.storeBusy ? 'disabled' : ''}>Оплатить${esc(priceHint)}</button>`
+          : `<button class="btn soon" disabled>Оплатить · Скоро</button>`}
+        ${statusHtml}
         <div class="row-sub" style="margin:0">После оплаты прокси сам добавится в Guard и подключится.</div>
       </div>
     `;
   } else if (kind === 'card') {
+    const prod = storeProd('vectra_card');
+    const amounts = (prod && Array.isArray(prod.amountsUsd) && prod.amountsUsd.length > 0) ? prod.amountsUsd : [20, 100, 200];
+    if (!amounts.includes(ui.storeAmount)) ui.storeAmount = amounts[0];
+    const avail = Boolean(prod && prod.available);
+    const priceHint = prod && prod.priceLabel ? ' · ' + prod.priceLabel : '';
     title = 'Карта Vectra Pay';
     body = `
       <div class="page-sub">Предоплаченная Visa с готовым Billing Address под оплату ИИ.</div>
@@ -989,14 +1099,20 @@ function renderStoreDetail() {
         <div>
           <label class="field-label">Номинал</label>
           <div class="seg" style="margin:0">
-            ${[20, 100, 200].map(a => `<button type="button" class="${ui.storeAmount === a ? 'active' : ''}" data-store-amount="${a}">$${a}</button>`).join('')}
+            ${amounts.map(a => `<button type="button" class="${ui.storeAmount === a ? 'active' : ''}" data-store-amount="${a}">$${a}</button>`).join('')}
           </div>
         </div>
-        <button class="btn soon" disabled>Выпустить карту · Скоро</button>
+        ${avail
+          ? `<button class="btn primary full" data-store-pay="vectra_card" ${state.storeBusy ? 'disabled' : ''}>Выпустить карту${esc(priceHint)}</button>`
+          : `<button class="btn soon" disabled>Выпустить карту · Скоро</button>`}
+        ${statusHtml}
         <div class="row-sub" style="margin:0">Карта появится в «Мои покупки» с копированием в 1 клик.</div>
       </div>
     `;
   } else if (kind === 'claude') {
+    const prod = storeProd('claude_account');
+    const avail = Boolean(prod && prod.available);
+    const priceHint = prod && prod.priceLabel ? ' · ' + prod.priceLabel : '';
     title = 'Аккаунт Claude';
     body = `
       <div class="page-sub">Верифицированный аккаунт с доступом к почте.</div>
@@ -1005,7 +1121,10 @@ function renderStoreDetail() {
           <input type="checkbox" data-store-ip ${ui.storeIncludeIp ? 'checked' : ''}>
           Добавить личный IP (привяжется к Claude автоматически)
         </label>
-        <button class="btn soon" disabled>Оплатить · Скоро</button>
+        ${avail
+          ? `<button class="btn primary full" data-store-pay="claude_account" ${state.storeBusy ? 'disabled' : ''}>Оплатить${esc(priceHint)}</button>`
+          : `<button class="btn soon" disabled>Оплатить · Скоро</button>`}
+        ${statusHtml}
         <div class="row-sub" style="margin:0">Логин, пароль и почта сохранятся в «Мои покупки».</div>
       </div>
     `;
@@ -1013,6 +1132,7 @@ function renderStoreDetail() {
     title = 'Мои покупки';
     const list = state.purchases || [];
     body = `
+      ${statusHtml}
       ${list.length === 0 ? `
         <div class="card">
           <div class="row-title">Покупок пока нет</div>
@@ -1021,9 +1141,15 @@ function renderStoreDetail() {
       ` : list.map((item) => `
         <div class="card stack-gap">
           <div class="row-title">${esc(item.title || 'Покупка')}</div>
-          <div class="btn-group">
-            ${item.cardNumber ? `<button class="btn sm" data-action="copy-text" data-text="${esc(item.cardNumber)}">Копировать номер карты</button>` : ''}
+          ${item.expiresAt ? `<div class="row-sub" style="margin:0">До ${esc(item.expiresAt)}</div>` : ''}
+          <div class="btn-group" style="flex-wrap:wrap;gap:6px">
+            ${item.cardNumber ? `<button class="btn sm" data-action="copy-text" data-text="${esc(item.cardNumber)}">Номер карты</button>` : ''}
+            ${item.cardExp ? `<button class="btn sm" data-action="copy-text" data-text="${esc(item.cardExp + (item.cardCvc ? ' ' + item.cardCvc : ''))}">Срок / CVC</button>` : ''}
+            ${item.billingAddress ? `<button class="btn sm" data-action="copy-text" data-text="${esc(item.billingAddress)}">Billing Address</button>` : ''}
+            ${item.accountEmail ? `<button class="btn sm" data-action="copy-text" data-text="${esc(item.accountEmail)}">Почта / Логин</button>` : ''}
+            ${item.accountPass ? `<button class="btn sm" data-action="copy-text" data-text="${esc(item.accountPass)}">Пароль</button>` : ''}
             ${item.proxyLine ? `<button class="btn sm" data-action="copy-text" data-text="${esc(item.proxyLine)}">Копировать прокси</button>` : ''}
+            ${item.proxyLine ? `<button class="btn sm primary" data-connect-purchased="${esc(item.proxyLine)}" data-country="${esc(item.country || '')}" data-bind="${esc(item.bindService || '')}">${item.bindService ? 'Привязать к ' + esc(item.bindService) : 'Подключить прокси'}</button>` : ''}
           </div>
         </div>
       `).join('')}
@@ -1090,7 +1216,7 @@ function renderServiceDetail() {
 function render() {
   if (!state) return;
   const active = document.activeElement;
-  const focusKey = active && (active.dataset.slotUrl || active.dataset.slotField);
+  const focusKey = active && (active.dataset.slotUrl || active.dataset.slotField || (active.dataset.diagField ? ('diag:' + active.dataset.diagField) : ''));
   const selStart = active && typeof active.selectionStart === 'number' ? active.selectionStart : null;
 
   const root = document.getElementById('root');
@@ -1117,7 +1243,9 @@ function render() {
   else root.innerHTML = renderHome();
 
   if (focusKey) {
-    const el = root.querySelector(`[data-slot-url="${focusKey}"], [data-slot-field="${focusKey}"]`);
+    const el = focusKey.startsWith('diag:')
+      ? root.querySelector(`[data-diag-field="${focusKey.slice(5)}"]`)
+      : root.querySelector(`[data-slot-url="${focusKey}"], [data-slot-field="${focusKey}"]`);
     if (el) {
       el.focus();
       if (selStart !== null) try { el.setSelectionRange(selStart, selStart); } catch (_) {}
@@ -1152,6 +1280,30 @@ document.addEventListener('click', (e) => {
   const amtBtn = e.target.closest('[data-store-amount]');
   if (amtBtn) { ui.storeAmount = Number(amtBtn.dataset.storeAmount); render(); return; }
 
+  const payBtn = e.target.closest('[data-store-pay]');
+  if (payBtn) {
+    const pid = payBtn.dataset.storePay;
+    if (pid === 'proxy') {
+      post({ type: 'store-order', productId: 'proxy', country: ui.storeCountry, months: ui.storeMonths });
+    } else if (pid === 'vectra_card') {
+      post({ type: 'store-order', productId: 'vectra_card', amountUsd: ui.storeAmount });
+    } else if (pid === 'claude_account') {
+      post({ type: 'store-order', productId: 'claude_account', withProxy: ui.storeIncludeIp });
+    }
+    return;
+  }
+
+  const connBtn = e.target.closest('[data-connect-purchased]');
+  if (connBtn) {
+    post({
+      type: 'connect-purchased',
+      proxyLine: connBtn.dataset.connectPurchased,
+      country: connBtn.dataset.country || '',
+      bindService: connBtn.dataset.bind || ''
+    });
+    return;
+  }
+
   const act = e.target.closest('[data-action]');
   if (!act) return;
   const action = act.dataset.action;
@@ -1160,10 +1312,21 @@ document.addEventListener('click', (e) => {
     render();
     setTimeout(() => { if (ui.copiedId === act.dataset.id) { ui.copiedId = ''; render(); } }, 1400);
   }
-  if (action === 'copy-report') {
+  if (action === 'copy-report' || action === 'diag-copy') {
     ui.reportCopied = true;
     render();
     setTimeout(() => { if (ui.reportCopied) { ui.reportCopied = false; render(); } }, 1800);
+  }
+  if (action === 'copy-diag-code') {
+    ui.diagCodeCopied = true;
+    render();
+    setTimeout(() => { if (ui.diagCodeCopied) { ui.diagCodeCopied = false; render(); } }, 1800);
+    post({ type: 'copy-text', text: act.dataset.text });
+    return;
+  }
+  if (action === 'diag-send' || action === 'diag-copy' || action === 'diag-save') {
+    post({ type: action, note: ui.diagNote, contact: ui.diagContact });
+    return;
   }
   post({ type: action, idx: act.dataset.idx ? Number(act.dataset.idx) : undefined, id: act.dataset.id, text: act.dataset.text });
 });
@@ -1190,6 +1353,10 @@ document.addEventListener('input', (e) => {
   } else if (t.dataset.slotField !== undefined) {
     const [idx, field] = t.dataset.slotField.split(':');
     post({ type: 'set-field', idx: Number(idx), field, value: t.value });
+  } else if (t.dataset.diagField === 'note') {
+    ui.diagNote = t.value;
+  } else if (t.dataset.diagField === 'contact') {
+    ui.diagContact = t.value;
   }
 });
 

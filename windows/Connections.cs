@@ -90,7 +90,10 @@ sealed class ConnectionPane {
             var output=p.StandardOutput.ReadToEndAsync();
             if(!p.WaitForExit(6000)){p.Kill();throw new IOException();}
             if(p.ExitCode!=0)throw new IOException();
-            var dns=new JavaScriptSerializer().Deserialize<DnsEntry[]>(output.GetAwaiter().GetResult());
+            var rawDns=(output.GetAwaiter().GetResult()??"").Trim();
+            var dns=String.IsNullOrEmpty(rawDns) || rawDns=="null"
+                ? new DnsEntry[0]
+                : (new JavaScriptSerializer().Deserialize<DnsEntry[]>(rawDns)??new DnsEntry[0]);
             var sockets=IPGlobalProperties.GetIPGlobalProperties().GetActiveTcpConnections();
             var peers=new HashSet<IPAddress>(sockets.Where(t=>t.State==TcpState.Established && t.RemoteEndPoint.Port==443)
                 .Select(t=>t.RemoteEndPoint.Address.MapToIPv6()));

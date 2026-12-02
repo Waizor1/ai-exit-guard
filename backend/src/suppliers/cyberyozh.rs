@@ -1,0 +1,317 @@
+use crate::config::CyberYozhConfig;
+use crate::suppliers::{ProxyCredentials, SupplierCountryStock, SupplierOrderCreated};
+use anyhow::{anyhow, bail, Context, Result};
+use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
+use serde::Deserialize;
+use std::collections::HashMap;
+use tracing::info;
+
+#[derive(Clone)]
+pub struct CyberYozhClient {
+    http: reqwest::Client,
+    cfg: CyberYozhConfig,
+}
+
+#[derive(Debug, Deserialize)]
+struct ShopPage {
+    #[serde(default)]
+    results: Vec<ShopGroup>,
+    next: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ShopGroup {
+    #[serde(default)]
+    proxy_products: Vec<ShopProduct>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ShopProduct {
+    pub id: String,
+    pub name: Option<String>,
+    pub proxy_category: Option<String>,
+    pub location_country_code: Option<String>,
+    pub stock_status: Option<String>,
+    pub days: Option<u32>,
+    pub price_usd: Option<serde_json::Value>,
+    pub discounted_price: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Deserialize)]
+struct HistoryPage {
+    #[serde(default)]
+    results: Vec<HistoryProxy>,
+}
+
+#[derive(Debug, Deserialize)]
+struct HistoryProxy {
+    id: String,
+    connection_host: Option<String>,
+    connection_port: Option<u16>,
+    connection_login: Option<String>,
+    connection_password: Option<String>,
+    access_expires_at: Option<String>,
+    geoip: Option<GeoIpBlock>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GeoIpBlock {
+    #[serde(rename = "countryCode2")]
+    country_code_2: Option<String>,
+    #[serde(rename = "ispName")]
+    isp_name: Option<String>,
+}
+
+impl CyberYozhClient {
+    pub fn new(http: reqwest::Client, cfg: CyberYozhConfig) -> Self {
+        Self { http, cfg }
+    }
+
+    fn auth(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        req.header("X-Api-Key", &self.cfg.api_key)
+            .header("Accept", "application/json")
+    }
+
+    pub async fn get_balance_usd(&self) -> Result<f64> {
+        let url = format!("{}/api/v2/users/balance/", self.cfg.base_url);
+        let resp = self
+            .auth(self.http.get(&url))
+            .send()
+            .await
+            .context("cyberyozh balance request failed")?;
+        if !resp.status().is_success() {
+            bail!("cyberyozh balance returned HTTP {}", resp.status());
+        }
+        let val: serde_json::Value = resp.json().await.context("invalid cyberyozh balance JSON")?;
+        let bal = match val {
+            serde_json::Value::Number(n) => n.as_f64(),
+            serde_json::Value::String(s) => s.trim().parse::<f64>().ok(),
+            serde_json::Value::Object(map) => map
+                .get("balance")
+                .and_then(|v| v.as_f64().or_else(|| v.as_str()?.parse().ok())),
+            _ => None,
+        }
+        .ok_or_else(|| anyhow!("unparseable cyberyozh balance"))?;
+        Ok(bal)
+    }
+
+    /// Paginate `/api/v1/proxies/shop/` and filter `residential_static` in-stock SKUs.
+    pub async fn fetch_residential_static_products(&self) -> Result<Vec<ShopProduct>> {
+        let mut out = Vec::new();
+        let mut page = 1usize;
+        while page <= 40 {
+            let url = format!("{}/api/v1/proxies/shop/?page={page}", self.cfg.base_url);
+            let resp = self
+                .auth(self.http.get(&url))
+                .send()
+                .await
+                .context("cyberyozh shop request failed")?;
+            if !resp.status().is_success() {
+                bail!("cyberyozh shop returned HTTP {}", resp.status());
+            }
+            let body: ShopPage = resp.json().await.context("invalid cyberyozh shop JSON")?;
+            for group in body.results {
+                for p in group.proxy_products {
+                    if p.proxy_category.as_deref() == Some("residential_static")
+                        && p.stock_status.as_deref() == Some("in_stock")
+                    {
+                        out.push(p);
+                    }
+                }
+            }
+            if body.next.is_none() {
+                break;
+            }
+            page += 1;
+        }
+        Ok(out)
+    }
+
+    pub async fn fetch_options(&self) -> Result<Vec<SupplierCountryStock>> {
+        let products = self.fetch_residential_static_products().await?;
+        let mut by_country: HashMap<String, f64> = HashMap::new();
+        for p in products {
+            if p.days != Some(30) {
+                continue;
+            }
+            let Some(cc) = p.location_country_code.as_deref() else {
+                continue;
+            };
+            let iso2 = cc.trim().to_ascii_uppercase();
+            if iso2.len() != 2 {
+                continue;
+            }
+            let price = extract_price(&p).unwrap_or(5.39);
+            by_country
+                .entry(iso2)
+                .and_modify(|cur| {
+                    if price < *cur {
+                        *cur = price;
+                    }
+                })
+                .or_insert(price);
+        }
+        Ok(by_country
+            .into_iter()
+            .map(|(iso2, price)| SupplierCountryStock {
+                iso2,
+                supplier: "cyberyozh".to_string(),
+                stock: 10,
+                isps: vec![],
+                months_supported: vec![1],
+                estimated_1m_usd: price,
+            })
+            .collect())
+    }
+
+    pub async fn find_cheapest_sku(&self, country: &str, months: u32) -> Result<ShopProduct> {
+        let target_days = months * 30;
+        let target_cc = country.trim().to_ascii_uppercase();
+        let products = self.fetch_residential_static_products().await?;
+        let mut matches: Vec<(f64, ShopProduct)> = products
+            .into_iter()
+            .filter(|p| {
+                p.location_country_code
+                    .as_deref()
+                    .map(|c| c.eq_ignore_ascii_case(&target_cc))
+                    .unwrap_or(false)
+                    && p.days == Some(target_days)
+            })
+            .filter_map(|p| extract_price(&p).map(|price| (price, p)))
+            .collect();
+        matches.sort_by(|a, b| a.0.total_cmp(&b.0));
+        matches
+            .into_iter()
+            .next()
+            .map(|(_, p)| p)
+            .ok_or_else(|| anyhow!("cyberyozh has no in-stock {target_cc} {target_days}d SKU"))
+    }
+
+    pub async fn buy_product(
+        &self,
+        product: &ShopProduct,
+    ) -> Result<(SupplierOrderCreated, Option<ProxyCredentials>)> {
+        let url = format!("{}/api/v1/proxies/shop/buy_proxies/", self.cfg.base_url);
+        let payload = serde_json::json!([{
+            "id": product.id,
+            "auto_renew": false
+        }]);
+        let resp = self
+            .auth(self.http.post(&url))
+            .json(&payload)
+            .send()
+            .await
+            .context("cyberyozh buy_proxies failed")?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            bail!("cyberyozh buy_proxies returned HTTP {status}: {text}");
+        }
+        let body: serde_json::Value = resp.json().await.context("invalid cyberyozh buy JSON")?;
+        let first = body
+            .as_array()
+            .and_then(|a| a.first())
+            .unwrap_or(&body);
+        let proxy_id = first
+            .get("id")
+            .and_then(|v| v.as_str())
+            .or_else(|| first.get("proxy_id").and_then(|v| v.as_str()))
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| format!("cy_{}", uuid::Uuid::new_v4()));
+        let cost = extract_price(product).unwrap_or(5.39);
+        let country = product
+            .location_country_code
+            .clone()
+            .unwrap_or_else(|| "US".to_string())
+            .to_ascii_uppercase();
+
+        info!(
+            supplier = "cyberyozh",
+            supplier_order_id = %proxy_id,
+            country = %country,
+            cost,
+            "purchased CyberYozh fallback proxy"
+        );
+
+        let creds = self.lookup_proxy_by_id(&proxy_id, &country).await.ok().flatten();
+        Ok((
+            SupplierOrderCreated {
+                supplier: "cyberyozh".to_string(),
+                supplier_order_id: proxy_id,
+                total_price_usd: cost,
+            },
+            creds,
+        ))
+    }
+
+    pub async fn lookup_proxy_by_id(
+        &self,
+        proxy_id: &str,
+        fallback_country: &str,
+    ) -> Result<Option<ProxyCredentials>> {
+        let url = format!("{}/api/v1/proxies/history/?page=1", self.cfg.base_url);
+        let resp = self
+            .auth(self.http.get(&url))
+            .send()
+            .await
+            .context("cyberyozh history request failed")?;
+        if !resp.status().is_success() {
+            bail!("cyberyozh history returned HTTP {}", resp.status());
+        }
+        let body: HistoryPage = resp.json().await.context("invalid cyberyozh history JSON")?;
+        let Some(p) = body.results.into_iter().find(|item| item.id == proxy_id) else {
+            return Ok(None);
+        };
+        let Some(host) = p.connection_host else {
+            return Ok(None);
+        };
+        let Some(port) = p.connection_port else {
+            return Ok(None);
+        };
+        let username = p.connection_login.unwrap_or_default();
+        let password = p.connection_password.unwrap_or_default();
+        let enc_u = utf8_percent_encode(&username, NON_ALPHANUMERIC).to_string();
+        let enc_p = utf8_percent_encode(&password, NON_ALPHANUMERIC).to_string();
+        let auth_prefix = if !username.is_empty() || !password.is_empty() {
+            format!("{enc_u}:{enc_p}@")
+        } else {
+            String::new()
+        };
+        let socks5_url = format!("socks5://{auth_prefix}{host}:{port}");
+        let country = p
+            .geoip
+            .as_ref()
+            .and_then(|g| g.country_code_2.clone())
+            .unwrap_or_else(|| fallback_country.to_string())
+            .to_ascii_uppercase();
+
+        Ok(Some(ProxyCredentials {
+            supplier: "cyberyozh".to_string(),
+            supplier_order_id: p.id,
+            country,
+            primary_line: socks5_url.clone(),
+            socks5_url: Some(socks5_url),
+            http_url: None,
+            host: host.clone(),
+            socks5_port: Some(port),
+            http_port: None,
+            username,
+            password,
+            public_ip: host,
+            isp_name: p.geoip.and_then(|g| g.isp_name),
+            expires_at: p.access_expires_at,
+        }))
+    }
+}
+
+fn extract_price(p: &ShopProduct) -> Option<f64> {
+    let parse = |v: &serde_json::Value| match v {
+        serde_json::Value::Number(n) => n.as_f64(),
+        serde_json::Value::String(s) => s.trim().trim_start_matches('$').parse::<f64>().ok(),
+        _ => None,
+    };
+    p.discounted_price
+        .as_ref()
+        .and_then(parse)
+        .or_else(|| p.price_usd.as_ref().and_then(parse))
+}

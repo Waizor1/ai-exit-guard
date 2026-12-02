@@ -19,9 +19,9 @@ enum Recommendation: Int, CaseIterable {
     }
     var color: NSColor {
         switch self {
-        case .clear: return .systemGreen
-        case .caution: return .systemOrange
-        case .avoid: return .systemRed
+        case .clear: return NSColor(srgbRed: 18/255, green: 184/255, blue: 134/255, alpha: 1)   // Vectra teal #12B886
+        case .caution: return NSColor(srgbRed: 240/255, green: 140/255, blue: 0/255, alpha: 1)  // Vectra warning #F08C00
+        case .avoid: return NSColor(srgbRed: 224/255, green: 49/255, blue: 49/255, alpha: 1)    // Vectra danger #E03131
         }
     }
     static func trayIcon(state: Recommendation, proxyOnly: Bool, paused: Bool, running: Bool) -> NSImage {
@@ -61,9 +61,9 @@ enum Recommendation: Int, CaseIterable {
                 if isTemplate {
                     coreColor = NSColor.black
                 } else if state == .avoid {
-                    coreColor = NSColor(srgbRed: 0.98, green: 0.34, blue: 0.34, alpha: 1.0)
+                    coreColor = NSColor(srgbRed: 224/255, green: 49/255, blue: 49/255, alpha: 1.0)
                 } else {
-                    coreColor = NSColor(srgbRed: 0.98, green: 0.72, blue: 0.14, alpha: 1.0)
+                    coreColor = NSColor(srgbRed: 240/255, green: 140/255, blue: 0/255, alpha: 1.0)
                 }
                 let r: CGFloat = isTemplate ? 2.15 : 2.35
                 let dot = NSBezierPath(ovalIn: NSRect(x: 9.0 - r, y: 9.3 - r, width: r * 2, height: r * 2))

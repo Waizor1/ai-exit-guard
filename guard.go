@@ -594,6 +594,9 @@ func main() {
 		}
 		os.Exit(storeCommand(ctx, strings.TrimPrefix(os.Args[1], "store-"), arg))
 	}
+	if len(os.Args) == 2 && strings.HasPrefix(os.Args[1], "diag-") {
+		os.Exit(diagCommand(ctx, strings.TrimPrefix(os.Args[1], "diag-")))
+	}
 	if len(os.Args) == 2 && (os.Args[1] == "t3-protect" || os.Args[1] == "t3-migrate") && runtime.GOOS == "darwin" {
 		home, homeErr := os.UserHomeDir()
 		exe, exeErr := os.Executable()

@@ -1,0 +1,40 @@
+services:
+  guard_store:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: vectra/guard-store:latest
+    container_name: guard_store
+    restart: always
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    env_file:
+      - .env
+    environment:
+      - GUARD_BIND_ADDR=0.0.0.0:33090
+      - GUARD_DATABASE_URL=sqlite:///data/guard-store.db?mode=rwc
+      - TZ=Europe/Moscow
+    volumes:
+      - guard-store-data:/data
+    # Bind only localhost on host (public ingress goes through Caddy `handle /v1/guard/*`).
+    ports:
+      - "127.0.0.1:33090:33090"
+    networks:
+      - bloobcat_network
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+          cpus: "1.0"
+
+volumes:
+  guard-store-data:
+
+networks:
+  # Attach to Vectra Connect's existing Docker bridge so Caddy (`api-app.vectra-pro.net`)
+  # and Vectra Pay (`store_api` / `store_worker`) can reach `guard_store:33090` directly.
+  bloobcat_network:
+    external: true
+    name: vectra-backend_bloobcat_network

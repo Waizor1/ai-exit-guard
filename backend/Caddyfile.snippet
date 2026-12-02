@@ -1,0 +1,28 @@
+# Drop inside the `api-app.vectra-pro.net { ... }` block in Vectra_Backend/caddy/Caddyfile,
+# right beside `handle /store/*`.
+#
+# Note: /v1/guard/checkout/* serves self-contained HTML + inline JS/CSS, so we override the
+# vhost's default `default-src 'none'` CSP strictly for the checkout path.
+
+  handle /v1/guard/checkout/* {
+    header >Content-Security-Policy "default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'"
+    reverse_proxy guard_store:33090 {
+      lb_try_duration 10s
+      lb_try_interval 250ms
+      transport http {
+        dial_timeout 2s
+        response_header_timeout 20s
+      }
+    }
+  }
+
+  handle /v1/guard/* {
+    reverse_proxy guard_store:33090 {
+      lb_try_duration 10s
+      lb_try_interval 250ms
+      transport http {
+        dial_timeout 2s
+        response_header_timeout 25s
+      }
+    }
+  }

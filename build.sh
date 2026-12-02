@@ -62,9 +62,10 @@ for client in codex claude antigravity; do
  install -m 755 packaging/guarded-client "$res/guarded-$client"
 done
 install -m 755 packaging/guarded-client "$res/agy"
-mkdir -p "$res/antigravity"
+mkdir -p "$res/antigravity" "$res/Fonts"
 install -m 644 packaging/antigravity/bridge.py packaging/antigravity/antigravity_patcher.py packaging/antigravity/VERSION "$res/antigravity/"
 install -m 644 packaging/antigravity/LICENSE.antigravity-patcher "$res/antigravity/"
+install -m 644 packaging/fonts/*.ttf "$res/Fonts/"
 cp Инструкция.txt packaging/*.command "$res/"
 cp Info.plist "$app/Contents/Info.plist"
 sign=(--force --options runtime --sign "${identity:--}")

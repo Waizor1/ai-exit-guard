@@ -20,12 +20,33 @@ static class DomainLock {
         foreach(var h in Names())rows.Add("::ffff:127.0.0.2 "+h);
         rows.Add(End);return String.Join(nl,rows)+nl;
     }
+    static bool IsGuardEntryLine(string line){
+        string trimmed=line.Trim();
+        if(trimmed.Length==0)return false;
+        var parts=trimmed.Split((char[])null,StringSplitOptions.RemoveEmptyEntries);
+        return parts.Length==2 && (parts[0]=="127.0.0.2" || parts[0]=="::ffff:127.0.0.2" || parts[0]=="::1");
+    }
     internal static string Edit(string old,bool enable){
         string nl=old.Contains("\r\n")?"\r\n":"\n", block=Block(nl);
         int i=old.IndexOf(Begin,StringComparison.Ordinal);
         if(i>=0 || old.Contains(End)){
-            if(i<0 || (i>0 && old[i-1]!='\n') || !old.Substring(i).StartsWith(block,StringComparison.Ordinal))throw new InvalidDataException("Изменена секция Guard в hosts.");
-            old=old.Remove(i,block.Length);
+            if(i<0 || (i>0 && old[i-1]!='\n'))throw new InvalidDataException("Изменена секция Guard в hosts.");
+            if(old.Substring(i).StartsWith(block,StringComparison.Ordinal)){
+                old=old.Remove(i,block.Length);
+            }else{
+                int endIdx=old.IndexOf(End,i+Begin.Length,StringComparison.Ordinal);
+                if(endIdx<0)throw new InvalidDataException("Изменена секция Guard в hosts.");
+                int afterEnd=endIdx+End.Length;
+                if(afterEnd<old.Length && old[afterEnd]=='\r')afterEnd++;
+                if(afterEnd<old.Length && old[afterEnd]=='\n')afterEnd++;
+                string existing=old.Substring(i,afterEnd-i);
+                var lines=existing.Replace("\r\n","\n").Split(new[]{'\n'},StringSplitOptions.RemoveEmptyEntries);
+                if(lines.Length<2 || lines[0]!=Begin || lines[lines.Length-1]!=End)throw new InvalidDataException("Изменена секция Guard в hosts.");
+                for(int k=1;k<lines.Length-1;k++){
+                    if(!IsGuardEntryLine(lines[k]))throw new InvalidDataException("Изменена секция Guard в hosts.");
+                }
+                old=old.Remove(i,afterEnd-i);
+            }
             if(old.Contains(Begin) || old.Contains(End))throw new InvalidDataException("Повтор секции Guard.");
         }
         if(!enable)return old;

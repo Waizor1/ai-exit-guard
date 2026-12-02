@@ -1,0 +1,490 @@
+use crate::config::ProxyCheapConfig;
+use crate::suppliers::{IspOption, ProxyCredentials, SupplierCountryStock, SupplierOrderCreated};
+use anyhow::{anyhow, bail, Context, Result};
+use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use tracing::{info, warn};
+
+const SERVICE_ID: &str = "static-residential-ipv4";
+
+#[derive(Clone)]
+pub struct ProxyCheapClient {
+    http: reqwest::Client,
+    cfg: ProxyCheapConfig,
+}
+
+#[derive(Debug, Deserialize)]
+struct BalanceResp {
+    balance: f64,
+}
+
+#[derive(Debug, Deserialize)]
+struct OptionsResp {
+    #[serde(default)]
+    countries: Vec<String>,
+    #[serde(default)]
+    isps: HashMap<String, Vec<RawIsp>>,
+    #[serde(default)]
+    periods: Option<PeriodsBlock>,
+    #[serde(default)]
+    metadata: Option<OptionsMetadata>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawIsp {
+    id: String,
+    label: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct PeriodsBlock {
+    #[serde(default)]
+    months: Vec<u32>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OptionsMetadata {
+    #[serde(default)]
+    availability: Option<AvailabilityBlock>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AvailabilityBlock {
+    #[serde(default)]
+    countries: HashMap<String, i64>,
+}
+
+#[derive(Debug, Serialize)]
+struct PriceReq<'a> {
+    #[serde(rename = "planId")]
+    plan_id: &'a str,
+    quantity: u32,
+    country: &'a str,
+    #[serde(rename = "ispId", skip_serializing_if = "Option::is_none")]
+    isp_id: Option<&'a str>,
+    period: PeriodSpec,
+}
+
+#[derive(Debug, Serialize)]
+struct PeriodSpec {
+    unit: &'static str,
+    value: u32,
+}
+
+#[derive(Debug, Deserialize)]
+struct PriceResp {
+    #[serde(rename = "finalPrice")]
+    final_price: f64,
+}
+
+#[derive(Debug, Serialize)]
+struct ExecuteReq<'a> {
+    #[serde(rename = "planId")]
+    plan_id: &'a str,
+    quantity: u32,
+    country: &'a str,
+    #[serde(rename = "ispId", skip_serializing_if = "Option::is_none")]
+    isp_id: Option<&'a str>,
+    period: PeriodSpec,
+    #[serde(rename = "autoExtend")]
+    auto_extend: AutoExtendSpec,
+}
+
+#[derive(Debug, Serialize)]
+struct AutoExtendSpec {
+    #[serde(rename = "isEnabled")]
+    is_enabled: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct ExecuteResp {
+    id: String,
+    #[serde(rename = "totalPrice")]
+    total_price: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OrderProxyItem {
+    id: serde_json::Value,
+    status: String,
+    authentication: Option<ProxyAuth>,
+    connection: Option<ProxyConnection>,
+    #[serde(rename = "expiresAt")]
+    expires_at: Option<String>,
+    metadata: Option<ProxyItemMeta>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ProxyAuth {
+    username: Option<String>,
+    password: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ProxyConnection {
+    #[serde(rename = "publicIp")]
+    public_ip: Option<String>,
+    #[serde(rename = "connectIp")]
+    connect_ip: Option<String>,
+    #[serde(rename = "httpPort")]
+    http_port: Option<u16>,
+    #[serde(rename = "httpsPort")]
+    https_port: Option<u16>,
+    #[serde(rename = "socks5Port")]
+    socks5_port: Option<u16>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ProxyItemMeta {
+    #[serde(rename = "ispName")]
+    isp_name: Option<String>,
+}
+
+/// Prefer major residential broadband ISPs over Lumina/Lietpark when a country offers multiple ISPs.
+pub fn pick_preferred_isp(isps: &[IspOption]) -> Option<&IspOption> {
+    if isps.is_empty() {
+        return None;
+    }
+    let priority_keywords = [
+        "liberty global",
+        "comcast",
+        "at&t",
+        "verizon",
+        "windstream",
+        "orange",
+        "telefonica",
+        "vodafone",
+        "deutsche telekom",
+        "centurylink",
+        "astound",
+        "virgin media",
+        "bt",
+        "telia",
+        "dna",
+        "elisa",
+        "singtel",
+        "ntt",
+    ];
+    for kw in priority_keywords {
+        if let Some(found) = isps
+            .iter()
+            .find(|isp| isp.label.to_lowercase().contains(kw))
+        {
+            return Some(found);
+        }
+    }
+    let deprioritized = ["lumina", "lietpark", "cogent", "datacamp"];
+    if let Some(clean) = isps.iter().find(|isp| {
+        let low = isp.label.to_lowercase();
+        !deprioritized.iter().any(|bad| low.contains(bad))
+    }) {
+        return Some(clean);
+    }
+    isps.first()
+}
+
+impl ProxyCheapClient {
+    pub fn new(http: reqwest::Client, cfg: ProxyCheapConfig) -> Self {
+        Self { http, cfg }
+    }
+
+    fn auth_headers(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        req.header("X-Api-Key", &self.cfg.api_key)
+            .header("X-Api-Secret", &self.cfg.api_secret)
+            .header("Accept", "application/json")
+    }
+
+    pub async fn get_balance_usd(&self) -> Result<f64> {
+        let url = format!("{}/account/balance", self.cfg.base_url);
+        let resp = self
+            .auth_headers(self.http.get(&url))
+            .send()
+            .await
+            .context("proxy-cheap balance request failed")?;
+        if !resp.status().is_success() {
+            bail!("proxy-cheap balance returned HTTP {}", resp.status());
+        }
+        let body: BalanceResp = resp.json().await.context("invalid proxy-cheap balance JSON")?;
+        if !body.balance.is_finite() {
+            bail!("proxy-cheap returned non-finite balance");
+        }
+        Ok(body.balance)
+    }
+
+    pub async fn fetch_options(&self) -> Result<Vec<SupplierCountryStock>> {
+        let url = format!("{}/v2/order/{SERVICE_ID}", self.cfg.base_url);
+        let resp = self
+            .auth_headers(self.http.post(&url))
+            .json(&serde_json::json!({ "planId": self.cfg.plan_id }))
+            .send()
+            .await
+            .context("proxy-cheap options request failed")?;
+        if !resp.status().is_success() {
+            bail!("proxy-cheap options returned HTTP {}", resp.status());
+        }
+        let body: OptionsResp = resp.json().await.context("invalid proxy-cheap options JSON")?;
+        let avail_map = body
+            .metadata
+            .and_then(|m| m.availability)
+            .map(|a| a.countries)
+            .unwrap_or_default();
+        let supported_months = body
+            .periods
+            .map(|p| p.months)
+            .filter(|m| !m.is_empty())
+            .unwrap_or_else(|| vec![1, 3, 6]);
+
+        let mut out = Vec::with_capacity(body.countries.len());
+        for cc in body.countries {
+            let iso2 = cc.trim().to_ascii_uppercase();
+            if iso2.len() != 2 {
+                continue;
+            }
+            let stock = avail_map.get(&iso2).copied().unwrap_or(1);
+            if stock <= 0 {
+                continue;
+            }
+            let isps: Vec<IspOption> = body
+                .isps
+                .get(&iso2)
+                .map(|list| {
+                    list.iter()
+                        .map(|r| IspOption {
+                            id: r.id.clone(),
+                            label: r.label.clone(),
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            // Proxy-Cheap Dedicated ISP is uniformly $3.59/mo ($2.87 for AT/DK/HN); live /price
+            // verifies the exact dollar price before every purchase.
+            let est_1m = match iso2.as_str() {
+                "AT" | "DK" | "HN" => 2.87,
+                _ => 3.59,
+            };
+
+            out.push(SupplierCountryStock {
+                iso2,
+                supplier: "proxy_cheap".to_string(),
+                stock,
+                isps,
+                months_supported: supported_months.clone(),
+                estimated_1m_usd: est_1m,
+            });
+        }
+        Ok(out)
+    }
+
+    pub async fn get_price_usd(
+        &self,
+        country: &str,
+        months: u32,
+        isp_id: Option<&str>,
+    ) -> Result<f64> {
+        let url = format!("{}/v2/order/{SERVICE_ID}/price", self.cfg.base_url);
+        let req = PriceReq {
+            plan_id: &self.cfg.plan_id,
+            quantity: 1,
+            country,
+            isp_id,
+            period: PeriodSpec {
+                unit: "months",
+                value: months,
+            },
+        };
+        let resp = self
+            .auth_headers(self.http.post(&url))
+            .json(&req)
+            .send()
+            .await
+            .context("proxy-cheap price request failed")?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            bail!("proxy-cheap price returned HTTP {status}: {text}");
+        }
+        let body: PriceResp = resp.json().await.context("invalid proxy-cheap price JSON")?;
+        if !body.final_price.is_finite() || body.final_price <= 0.0 {
+            bail!("invalid proxy-cheap price: {}", body.final_price);
+        }
+        Ok(body.final_price)
+    }
+
+    pub async fn execute_order(
+        &self,
+        country: &str,
+        months: u32,
+        isp_id: Option<&str>,
+    ) -> Result<SupplierOrderCreated> {
+        let url = format!("{}/v2/order/{SERVICE_ID}/execute", self.cfg.base_url);
+        let req = ExecuteReq {
+            plan_id: &self.cfg.plan_id,
+            quantity: 1,
+            country,
+            isp_id,
+            period: PeriodSpec {
+                unit: "months",
+                value: months,
+            },
+            auto_extend: AutoExtendSpec { is_enabled: false },
+        };
+        let resp = self
+            .auth_headers(self.http.post(&url))
+            .json(&req)
+            .send()
+            .await
+            .context("proxy-cheap execute request failed")?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            bail!("proxy-cheap execute returned HTTP {status}: {text}");
+        }
+        let body: ExecuteResp = resp.json().await.context("invalid proxy-cheap execute JSON")?;
+        let total_price_usd = body
+            .total_price
+            .as_ref()
+            .and_then(|v| match v {
+                serde_json::Value::Number(n) => n.as_f64(),
+                serde_json::Value::String(s) => s.parse::<f64>().ok(),
+                _ => None,
+            })
+            .unwrap_or(0.0);
+        info!(
+            supplier = "proxy_cheap",
+            supplier_order_id = %body.id,
+            country,
+            months,
+            total_price_usd,
+            "placed Proxy-Cheap dedicated ISP order"
+        );
+        Ok(SupplierOrderCreated {
+            supplier: "proxy_cheap".to_string(),
+            supplier_order_id: body.id,
+            total_price_usd,
+        })
+    }
+
+    /// Fetch proxies created for a Proxy-Cheap order.
+    /// Returns `Ok(None)` while the proxy is still `PENDING`, `Ok(Some(creds))` when `ACTIVE`.
+    pub async fn fetch_order_proxy(
+        &self,
+        supplier_order_id: &str,
+        country: &str,
+    ) -> Result<Option<ProxyCredentials>> {
+        let url = format!("{}/orders/{supplier_order_id}/proxies", self.cfg.base_url);
+        let resp = self
+            .auth_headers(self.http.get(&url))
+            .send()
+            .await
+            .context("proxy-cheap order proxies request failed")?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            bail!("proxy-cheap order proxies returned HTTP {status}: {text}");
+        }
+        let items: Vec<OrderProxyItem> = resp
+            .json()
+            .await
+            .context("invalid proxy-cheap order proxies JSON")?;
+
+        let Some(item) = items.into_iter().next() else {
+            return Ok(None);
+        };
+        let status_up = item.status.to_ascii_uppercase();
+        if status_up == "PENDING" || status_up == "PROCESSING" {
+            return Ok(None);
+        }
+        if status_up != "ACTIVE" {
+            warn!(
+                supplier_order_id,
+                status = %item.status,
+                proxy_id = %item.id,
+                "proxy-cheap proxy entered unexpected status"
+            );
+            bail!("proxy-cheap proxy status is {}", item.status);
+        }
+
+        let conn = item
+            .connection
+            .ok_or_else(|| anyhow!("proxy-cheap ACTIVE proxy missing connection block"))?;
+        let auth = item
+            .authentication
+            .ok_or_else(|| anyhow!("proxy-cheap ACTIVE proxy missing authentication block"))?;
+        let host = conn
+            .connect_ip
+            .or_else(|| conn.public_ip.clone())
+            .ok_or_else(|| anyhow!("proxy-cheap ACTIVE proxy missing connectIp/publicIp"))?;
+        let public_ip = conn.public_ip.unwrap_or_else(|| host.clone());
+        let username = auth.username.unwrap_or_default();
+        let password = auth.password.unwrap_or_default();
+        let socks5_port = conn.socks5_port;
+        let http_port = conn.http_port.or(conn.https_port);
+
+        let enc_u = utf8_percent_encode(&username, NON_ALPHANUMERIC).to_string();
+        let enc_p = utf8_percent_encode(&password, NON_ALPHANUMERIC).to_string();
+        let auth_prefix = if !username.is_empty() || !password.is_empty() {
+            format!("{enc_u}:{enc_p}@")
+        } else {
+            String::new()
+        };
+
+        // Canonical URL compatible with BOTH macOS and Windows AI Exit Guard (never `socks5h://`!).
+        let socks5_url = socks5_port.map(|p| format!("socks5://{auth_prefix}{host}:{p}"));
+        let http_url = http_port.map(|p| format!("http://{auth_prefix}{host}:{p}"));
+        let primary_line = socks5_url
+            .clone()
+            .or_else(|| http_url.clone())
+            .ok_or_else(|| anyhow!("proxy-cheap proxy returned neither socks5Port nor httpPort"))?;
+
+        Ok(Some(ProxyCredentials {
+            supplier: "proxy_cheap".to_string(),
+            supplier_order_id: supplier_order_id.to_string(),
+            country: country.to_ascii_uppercase(),
+            primary_line,
+            socks5_url,
+            http_url,
+            host,
+            socks5_port,
+            http_port,
+            username,
+            password,
+            public_ip,
+            isp_name: item.metadata.and_then(|m| m.isp_name),
+            expires_at: item.expires_at,
+        }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn isp_selector_prefers_liberty_global_over_lumina() {
+        let isps = vec![
+            IspOption {
+                id: "1".into(),
+                label: "Lumina Broadband".into(),
+            },
+            IspOption {
+                id: "2".into(),
+                label: "Liberty Global".into(),
+            },
+        ];
+        let picked = pick_preferred_isp(&isps).unwrap();
+        assert_eq!(picked.id, "2");
+        assert_eq!(picked.label, "Liberty Global");
+    }
+
+    #[test]
+    fn isp_selector_falls_back_to_lumina_when_only_option() {
+        let isps = vec![IspOption {
+            id: "1".into(),
+            label: "Lumina Broadband".into(),
+        }];
+        let picked = pick_preferred_isp(&isps).unwrap();
+        assert_eq!(picked.id, "1");
+    }
+}

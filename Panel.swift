@@ -1,10 +1,1084 @@
+import AppKit
+import CoreText
 import SwiftUI
+
+// MARK: - Vectra Connect Unified Design Code (Dec 2026 tokens)
+
+enum VectraTheme {
+    // Core canvas & surface tokens (Vectra_Frontend/src/theme/designTokens.ts)
+    static let bgDeep = Color(red: 13/255, green: 17/255, blue: 23/255)          // #0D1117
+    static let bgApp = Color(red: 22/255, green: 27/255, blue: 34/255)           // #161B22
+    static let surface = Color(red: 33/255, green: 38/255, blue: 45/255)         // #21262D
+    static let surfaceRaised = Color(red: 48/255, green: 54/255, blue: 61/255)   // #30363D
+
+    // Typography inks
+    static let textStrong = Color.white                                          // #FFFFFF
+    static let text = Color(red: 201/255, green: 209/255, blue: 217/255)         // #C9D1D9
+    static let textMuted = Color(red: 139/255, green: 148/255, blue: 158/255)    // #8B949E
+
+    // Brand Cyan & Atmospheric Violet
+    static let cyan = Color(red: 59/255, green: 201/255, blue: 219/255)          // #3BC9DB
+    static let cyanLight = Color(red: 102/255, green: 217/255, blue: 232/255)    // #66D9E8
+    static let cyanDark = Color(red: 21/255, green: 170/255, blue: 191/255)      // #15AABF
+    static let cyanDarker = Color(red: 12/255, green: 133/255, blue: 153/255)    // #0C8599 (primary CTA)
+    static let cyanHover = Color(red: 11/255, green: 114/255, blue: 133/255)     // #0B7285
+    static let violet = Color(red: 151/255, green: 117/255, blue: 250/255)       // #9775FA
+    static let violetLight = Color(red: 177/255, green: 151/255, blue: 252/255)  // #B197FC
+
+    // Semantic tones (ROUTER_TONE_COLOR + rwColors)
+    static let teal = Color(red: 18/255, green: 184/255, blue: 134/255)          // #12B886
+    static let tealLight = Color(red: 32/255, green: 201/255, blue: 151/255)     // #20C997
+    static let green = Color(red: 64/255, green: 192/255, blue: 87/255)          // #40C057
+    static let warning = Color(red: 240/255, green: 140/255, blue: 0/255)        // #F08C00
+    static let warningLight = Color(red: 255/255, green: 169/255, blue: 77/255)  // #FFA94D
+    static let danger = Color(red: 224/255, green: 49/255, blue: 49/255)         // #E03131
+    static let dangerText = Color(red: 255/255, green: 107/255, blue: 107/255)   // #FF6B6B
+
+    // Borders & inner surfaces
+    static let border = Color(red: 72/255, green: 79/255, blue: 88/255)          // #484F58
+    static let borderMuted = Color(red: 139/255, green: 148/255, blue: 158/255, opacity: 0.20)
+    static let borderStrong = Color(red: 59/255, green: 201/255, blue: 219/255, opacity: 0.38)
+    static let rowFill = Color.white.opacity(0.04)
+
+    // Radii (rwRadii)
+    static let radiusXs: CGFloat = 4
+    static let radiusSm: CGFloat = 6
+    static let radiusMd: CGFloat = 8
+
+    // Gradients (rwGradients)
+    static var panelGradient: LinearGradient {
+        LinearGradient(colors: [surface, bgApp], startPoint: .topLeading, endPoint: .bottomTrailing)
+    }
+    static var cyanSoftGradient: LinearGradient {
+        LinearGradient(
+            colors: [
+                Color(red: 21/255, green: 170/255, blue: 191/255, opacity: 0.15),
+                Color(red: 16/255, green: 152/255, blue: 173/255, opacity: 0.10)
+            ],
+            startPoint: .topLeading,
+            endPoint: .bottomTrailing
+        )
+    }
+    static var featuredCardGradient: LinearGradient {
+        LinearGradient(
+            colors: [
+                Color(red: 21/255, green: 170/255, blue: 191/255, opacity: 0.15),
+                bgApp
+            ],
+            startPoint: .topLeading,
+            endPoint: .bottomTrailing
+        )
+    }
+
+    // Font registration & resolution (Montserrat UI + Unbounded brand wordmark)
+    private static var fontsRegistered = false
+    private static var fontAvailability = [String: Bool]()
+
+    static func registerBundledFonts() {
+        guard !fontsRegistered else { return }
+        fontsRegistered = true
+        guard let fontsDir = Bundle.main.resourceURL?.appendingPathComponent("Fonts"),
+              let urls = try? FileManager.default.contentsOfDirectory(at: fontsDir, includingPropertiesForKeys: nil) else {
+            return
+        }
+        for url in urls where url.pathExtension.lowercased() == "ttf" {
+            CTFontManagerRegisterFontsForURL(url as CFURL, .process, nil)
+        }
+    }
+
+    private static func hasFont(_ postScriptName: String) -> Bool {
+        registerBundledFonts()
+        if let cached = fontAvailability[postScriptName] { return cached }
+        let ok = NSFont(name: postScriptName, size: 12) != nil
+        fontAvailability[postScriptName] = ok
+        return ok
+    }
+
+    static func brand(_ size: CGFloat) -> Font {
+        if hasFont("Unbounded-Bold") {
+            return .custom("Unbounded-Bold", size: size)
+        }
+        return .system(size: size, weight: .bold)
+    }
+
+    static func ui(_ size: CGFloat, weight: Font.Weight = .regular) -> Font {
+        let name: String
+        switch weight {
+        case .bold, .heavy, .black: name = "Montserrat-Bold"
+        case .semibold: name = "Montserrat-SemiBold"
+        case .medium: name = "Montserrat-Medium"
+        default: name = "Montserrat-Regular"
+        }
+        if hasFont(name) {
+            return .custom(name, size: size)
+        }
+        return .system(size: size, weight: weight)
+    }
+
+    static func mono(_ size: CGFloat, weight: Font.Weight = .medium) -> Font {
+        .system(size: size, weight: weight, design: .monospaced)
+    }
+
+    static func recommendationAccent(_ state: Recommendation) -> Color {
+        switch state {
+        case .clear: return teal
+        case .caution: return warning
+        case .avoid: return danger
+        }
+    }
+
+    static func recommendationInk(_ state: Recommendation) -> Color {
+        switch state {
+        case .clear: return tealLight
+        case .caution: return warningLight
+        case .avoid: return dangerText
+        }
+    }
+}
+
+// MARK: - Vectra Motion System (unified with Vectra Connect rwMotion)
+
+enum VectraMotion {
+    static let pressIn = Animation.easeOut(duration: 0.07)
+    static let pressOut = Animation.spring(response: 0.22, dampingFraction: 0.78)
+    static let control = Animation.spring(response: 0.24, dampingFraction: 0.84)
+    static let navigate = Animation.spring(response: 0.28, dampingFraction: 0.88)
+    static let card = Animation.easeOut(duration: 0.24)
+    static let pop = Animation.spring(response: 0.28, dampingFraction: 0.66)
+    static let staggerStep: Double = 0.036
+}
+
+// Lightweight ObservableObject state holders (avoids SwiftUIMacros.StateMacro on bare CLT swiftc)
+private final class VectraBoolBox: ObservableObject {
+    @Published var value: Bool
+    init(_ value: Bool = false) { self.value = value }
+}
+
+private final class VectraIntBox: ObservableObject {
+    @Published var value: Int? = nil
+}
+
+private final class VectraPageMotionBox: ObservableObject {
+    @Published var offsetX: CGFloat = 0
+    @Published var opacity: Double = 1
+    var initialized = false
+}
+
+private final class VectraPhaseBox: ObservableObject {
+    @Published var phase: CGFloat = -1.0
+}
+
+private final class VectraSheenBox: ObservableObject {
+    @Published var offset: CGFloat = -240
+    @Published var visible = false
+}
+
+private final class VectraRadarBox: ObservableObject {
+    @Published var angle: Double = 0
+    @Published var pulse = false
+}
+
+private final class VectraMedallionBox: ObservableObject {
+    @Published var haloScale: CGFloat = 0.94
+    @Published var haloOpacity: Double = 0
+    @Published var iconScale: CGFloat = 1.0
+}
+
+private final class VectraNavBox: ObservableObject {
+    var lastDepth = 0
+    @Published var navForward = true
+    @Published var brandHovered = false
+}
+
+struct VectraAppearModifier<Trigger: Equatable>: ViewModifier {
+    let index: Int
+    let trigger: Trigger
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @StateObject private var state = VectraBoolBox(false)
+
+    func body(content: Content) -> some View {
+        content
+            .opacity(reduceMotion || state.value ? 1 : 0)
+            .offset(y: reduceMotion || state.value ? 0 : 8)
+            .scaleEffect(reduceMotion || state.value ? 1 : 0.985)
+            .onAppear { play() }
+            .onChange(of: trigger) { _ in play() }
+    }
+
+    private func play() {
+        if reduceMotion {
+            state.value = true
+            return
+        }
+        state.value = false
+        let delay = min(Double(index), 6) * VectraMotion.staggerStep
+        DispatchQueue.main.async {
+            withAnimation(VectraMotion.navigate.delay(delay)) {
+                state.value = true
+            }
+        }
+    }
+}
+
+struct VectraPageEnterModifier: ViewModifier {
+    let key: String
+    let forward: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @StateObject private var state = VectraPageMotionBox()
+
+    func body(content: Content) -> some View {
+        content
+            .offset(x: reduceMotion ? 0 : state.offsetX)
+            .opacity(reduceMotion ? 1 : state.opacity)
+            .onAppear { state.initialized = true }
+            .onChange(of: key) { _ in
+                guard state.initialized, !reduceMotion else {
+                    state.offsetX = 0
+                    state.opacity = 1
+                    return
+                }
+                state.offsetX = forward ? 14 : -14
+                state.opacity = 0.01
+                withAnimation(VectraMotion.navigate) {
+                    state.offsetX = 0
+                    state.opacity = 1
+                }
+            }
+    }
+}
+
+extension View {
+    func vectraAppear<T: Equatable>(index: Int, trigger: T) -> some View {
+        modifier(VectraAppearModifier(index: index, trigger: trigger))
+    }
+
+    func vectraPageEnter(key: String, forward: Bool) -> some View {
+        modifier(VectraPageEnterModifier(key: key, forward: forward))
+    }
+}
+
+private struct VectraShimmerBar: View {
+    let accent: Color
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @StateObject private var state = VectraPhaseBox()
+
+    var body: some View {
+        Rectangle()
+            .fill(accent.opacity(0.24))
+            .frame(height: 2)
+            .overlay(
+                LinearGradient(
+                    colors: [.clear, accent.opacity(0.95), Color.white.opacity(0.65), accent.opacity(0.95), .clear],
+                    startPoint: .leading,
+                    endPoint: .trailing
+                )
+                .frame(width: 140, height: 2)
+                .offset(x: reduceMotion ? 0 : state.phase * 220)
+            )
+            .clipped()
+            .onAppear {
+                guard !reduceMotion else { return }
+                state.phase = -1.0
+                withAnimation(.easeInOut(duration: 1.35).repeatForever(autoreverses: false)) {
+                    state.phase = 1.0
+                }
+            }
+    }
+}
+
+private struct VectraSheenSweep: View {
+    let trigger: Bool
+    var tint: Color = .white
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @StateObject private var state = VectraSheenBox()
+
+    var body: some View {
+        LinearGradient(
+            colors: [.clear, tint.opacity(0.16), .clear],
+            startPoint: .leading,
+            endPoint: .trailing
+        )
+        .frame(width: 96)
+        .rotationEffect(.degrees(16))
+        .offset(x: state.offset)
+        .opacity(state.visible && !reduceMotion ? 1 : 0)
+        .allowsHitTesting(false)
+        .onChange(of: trigger) { active in
+            guard active, !reduceMotion else { return }
+            state.offset = -240
+            state.visible = true
+            withAnimation(.easeInOut(duration: 0.52)) {
+                state.offset = 280
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.54) {
+                state.visible = false
+            }
+        }
+    }
+}
+
+private struct VectraScanRadar: View {
+    let accent: Color
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @StateObject private var state = VectraRadarBox()
+
+    var body: some View {
+        ZStack {
+            if !reduceMotion {
+                RoundedRectangle(cornerRadius: VectraTheme.radiusSm + 2, style: .continuous)
+                    .strokeBorder(accent.opacity(state.pulse ? 0.0 : 0.55), lineWidth: 1.5)
+                    .scaleEffect(state.pulse ? 1.38 : 0.96)
+                RoundedRectangle(cornerRadius: VectraTheme.radiusSm, style: .continuous)
+                    .stroke(
+                        AngularGradient(
+                            gradient: Gradient(colors: [
+                                accent.opacity(0.0),
+                                accent.opacity(0.15),
+                                accent.opacity(0.95),
+                                Color.white.opacity(0.65)
+                            ]),
+                            center: .center,
+                            angle: .degrees(state.angle)
+                        ),
+                        lineWidth: 1.75
+                    )
+            }
+        }
+        .allowsHitTesting(false)
+        .onAppear {
+            guard !reduceMotion else { return }
+            state.angle = 0
+            state.pulse = false
+            withAnimation(.linear(duration: 1.25).repeatForever(autoreverses: false)) {
+                state.angle = 360
+            }
+            withAnimation(.easeOut(duration: 1.45).repeatForever(autoreverses: false)) {
+                state.pulse = true
+            }
+        }
+    }
+}
+
+struct VectraHeroMedallion: View {
+    let symbol: String
+    let tint: Color
+    let accent: Color
+    var scanning: Bool = false
+    var pulseKey: String = ""
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @StateObject private var state = VectraMedallionBox()
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: VectraTheme.radiusSm, style: .continuous)
+        ZStack {
+            if !reduceMotion && state.haloOpacity > 0.001 {
+                RoundedRectangle(cornerRadius: VectraTheme.radiusSm + 2, style: .continuous)
+                    .strokeBorder(accent.opacity(state.haloOpacity), lineWidth: 1.5)
+                    .scaleEffect(state.haloScale)
+            }
+            shape
+                .fill(accent.opacity(0.15))
+                .overlay(shape.strokeBorder(accent.opacity(scanning ? 0.45 : 0.32), lineWidth: 1))
+            if scanning {
+                VectraScanRadar(accent: accent)
+            }
+            Image(systemName: symbol)
+                .font(.system(size: 17.5, weight: .semibold))
+                .foregroundStyle(tint)
+                .scaleEffect(state.iconScale)
+        }
+        .frame(width: 38, height: 38)
+        .animation(VectraMotion.card, value: accent)
+        .onChange(of: pulseKey) { _ in
+            guard !reduceMotion, !scanning else { return }
+            state.haloScale = 0.92
+            state.haloOpacity = 0.68
+            state.iconScale = 0.86
+            withAnimation(VectraMotion.pop) {
+                state.iconScale = 1.0
+            }
+            withAnimation(.easeOut(duration: 0.56)) {
+                state.haloScale = 1.46
+                state.haloOpacity = 0
+            }
+        }
+    }
+}
+
+struct VectraBackdrop: View {
+    var body: some View {
+        ZStack {
+            LinearGradient(
+                colors: [VectraTheme.bgApp, VectraTheme.bgDeep],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+            // Subtle 52×52 technical grid (rwGradients.appBackground)
+            Canvas { context, size in
+                let step: CGFloat = 52
+                var path = Path()
+                var x: CGFloat = step
+                while x < size.width {
+                    path.move(to: CGPoint(x: x, y: 0))
+                    path.addLine(to: CGPoint(x: x, y: size.height))
+                    x += step
+                }
+                var y: CGFloat = step
+                while y < size.height {
+                    path.move(to: CGPoint(x: 0, y: y))
+                    path.addLine(to: CGPoint(x: size.width, y: y))
+                    y += step
+                }
+                context.stroke(
+                    path,
+                    with: .color(Color(red: 139/255, green: 148/255, blue: 158/255, opacity: 0.045)),
+                    lineWidth: 1
+                )
+            }
+            // Top-left Vectra cyan radial glow
+            RadialGradient(
+                colors: [
+                    Color(red: 6/255, green: 182/255, blue: 212/255, opacity: 0.11),
+                    Color(red: 6/255, green: 182/255, blue: 212/255, opacity: 0.035),
+                    Color.clear
+                ],
+                center: UnitPoint(x: 0.08, y: 0.0),
+                startRadius: 4,
+                endRadius: 270
+            )
+            // Top-right Vectra violet radial glow
+            RadialGradient(
+                colors: [
+                    Color(red: 121/255, green: 80/255, blue: 242/255, opacity: 0.11),
+                    Color(red: 121/255, green: 80/255, blue: 242/255, opacity: 0.035),
+                    Color.clear
+                ],
+                center: UnitPoint(x: 1.0, y: 0.08),
+                startRadius: 4,
+                endRadius: 240
+            )
+        }
+    }
+}
+
+struct VectraCard<Content: View>: View {
+    var tone: Color? = nil
+    var featured: Bool = false
+    var scanning: Bool = false
+    var hoverSheen: Bool = false
+    var padding: CGFloat = 12
+    @ViewBuilder let content: () -> Content
+    @StateObject private var hoverState = VectraBoolBox(false)
+
+    var body: some View {
+        let hovered = hoverState.value
+        let shape = RoundedRectangle(cornerRadius: VectraTheme.radiusMd, style: .continuous)
+        let accent = tone ?? (featured ? VectraTheme.cyan : nil)
+        let baseBorder = accent.map { $0.opacity(featured ? 0.42 : 0.34) } ?? VectraTheme.border
+        let activeBorder = hoverSheen && hovered
+            ? (accent ?? VectraTheme.cyan).opacity(0.56)
+            : baseBorder
+        VStack(alignment: .leading, spacing: 0) {
+            content()
+        }
+        .padding(padding)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            ZStack(alignment: .top) {
+                if featured {
+                    VectraTheme.featuredCardGradient
+                } else {
+                    VectraTheme.panelGradient
+                }
+                if let accent {
+                    RadialGradient(
+                        colors: [accent.opacity(featured ? (hovered ? 0.22 : 0.16) : 0.18), Color.clear],
+                        center: UnitPoint(x: 0.5, y: 0.0),
+                        startRadius: 2,
+                        endRadius: 195
+                    )
+                    if scanning {
+                        VectraShimmerBar(accent: accent)
+                    } else {
+                        LinearGradient(
+                            colors: [.clear, accent.opacity(hovered ? 0.72 : 0.55), .clear],
+                            startPoint: .leading,
+                            endPoint: .trailing
+                        )
+                        .frame(height: featured ? 2 : 1)
+                    }
+                } else if scanning {
+                    VectraShimmerBar(accent: VectraTheme.cyan)
+                }
+                if hoverSheen {
+                    VectraSheenSweep(trigger: hovered, tint: accent ?? VectraTheme.cyanLight)
+                }
+            }
+        )
+        .clipShape(shape)
+        .overlay(shape.strokeBorder(activeBorder, lineWidth: 1))
+        .animation(VectraMotion.card, value: tone)
+        .animation(VectraMotion.control, value: hovered)
+        .onHover { isOver in
+            if hoverSheen { hoverState.value = isOver }
+        }
+    }
+}
+
+struct VectraIconWell: View {
+    let symbol: String
+    var tint: Color = VectraTheme.cyanLight
+    var backgroundTint: Color? = nil
+    var size: CGFloat = 28
+    var highlighted: Bool = false
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: VectraTheme.radiusSm, style: .continuous)
+        let fillBase = backgroundTint ?? tint
+        ZStack {
+            shape
+                .fill(fillBase.opacity(highlighted ? 0.22 : 0.14))
+                .overlay(shape.strokeBorder(fillBase.opacity(highlighted ? 0.46 : 0.28), lineWidth: 1))
+            Image(systemName: symbol)
+                .font(.system(size: size * 0.46, weight: .semibold))
+                .foregroundStyle(tint)
+                .scaleEffect(highlighted ? 1.07 : 1.0)
+        }
+        .frame(width: size, height: size)
+        .animation(VectraMotion.control, value: highlighted)
+    }
+}
+
+struct VectraBadge: View {
+    let text: String
+    var symbol: String? = nil
+    var accent: Color = VectraTheme.textMuted
+    var textColor: Color? = nil
+    var muted: Bool = false
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: VectraTheme.radiusSm, style: .continuous)
+        HStack(spacing: 4) {
+            if let symbol {
+                Image(systemName: symbol)
+                    .font(.system(size: 10, weight: .bold))
+            }
+            Text(text)
+                .font(VectraTheme.ui(10.5, weight: .semibold))
+        }
+        .foregroundStyle(textColor ?? (muted ? VectraTheme.textMuted : accent))
+        .padding(.horizontal, 8)
+        .padding(.vertical, 3.5)
+        .background(
+            muted
+                ? AnyShapeStyle(VectraTheme.bgDeep.opacity(0.75))
+                : AnyShapeStyle(LinearGradient(
+                    colors: [accent.opacity(0.18), accent.opacity(0.10)],
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing
+                )),
+            in: shape
+        )
+        .overlay(
+            shape.strokeBorder(
+                muted ? VectraTheme.borderMuted : accent.opacity(0.36),
+                lineWidth: 1
+            )
+        )
+        .animation(VectraMotion.card, value: text)
+    }
+}
+
+struct VectraDivider: View {
+    var verticalPadding: CGFloat = 0
+    var body: some View {
+        Rectangle()
+            .fill(VectraTheme.borderMuted)
+            .frame(height: 1)
+            .padding(.vertical, verticalPadding)
+    }
+}
+
+struct VectraSectionLabel: View {
+    let title: String
+    init(_ title: String) { self.title = title }
+    var body: some View {
+        Text(title.uppercased())
+            .font(VectraTheme.ui(10, weight: .bold))
+            .tracking(0.6)
+            .foregroundStyle(VectraTheme.textMuted)
+    }
+}
+
+private struct VectraRowButtonStyle: ButtonStyle {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(reduceMotion ? 1 : (configuration.isPressed ? 0.985 : 1.0))
+            .animation(configuration.isPressed ? VectraMotion.pressIn : VectraMotion.pressOut, value: configuration.isPressed)
+    }
+}
+
+struct VectraInteractiveRow<Content: View>: View {
+    var filled: Bool = false
+    let action: () -> Void
+    @ViewBuilder let content: (_ hovered: Bool) -> Content
+    @StateObject private var hoverState = VectraBoolBox(false)
+
+    var body: some View {
+        let hovered = hoverState.value
+        let shape = RoundedRectangle(cornerRadius: VectraTheme.radiusSm, style: .continuous)
+        Button(action: action) {
+            content(hovered)
+                .background(
+                    hovered
+                        ? Color.white.opacity(filled ? 0.08 : 0.055)
+                        : (filled ? VectraTheme.rowFill : Color.clear),
+                    in: shape
+                )
+                .overlay(
+                    shape.strokeBorder(
+                        hovered ? VectraTheme.borderStrong.opacity(0.42) : Color.clear,
+                        lineWidth: 1
+                    )
+                )
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(VectraRowButtonStyle())
+        .animation(VectraMotion.control, value: hovered)
+        .onHover { hoverState.value = $0 }
+    }
+}
+
+struct VectraLinkRow: View {
+    let icon: String
+    let title: String
+    var subtitle: String? = nil
+    var trailing: String? = nil
+    var tint: Color = VectraTheme.cyanLight
+    let action: () -> Void
+
+    var body: some View {
+        VectraInteractiveRow(filled: true, action: action) { hovered in
+            HStack(spacing: 10) {
+                VectraIconWell(symbol: icon, tint: tint, backgroundTint: tint, size: 28, highlighted: hovered)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title)
+                        .font(VectraTheme.ui(12.5, weight: .semibold))
+                        .foregroundStyle(VectraTheme.textStrong)
+                    if let subtitle, !subtitle.isEmpty {
+                        Text(subtitle)
+                            .font(VectraTheme.ui(11, weight: .regular))
+                            .foregroundStyle(VectraTheme.textMuted)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                Spacer(minLength: 6)
+                if let trailing, !trailing.isEmpty {
+                    Text(trailing)
+                        .font(VectraTheme.ui(10.5, weight: .semibold))
+                        .foregroundStyle(VectraTheme.cyanLight)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2.5)
+                        .background(VectraTheme.cyan.opacity(0.12), in: RoundedRectangle(cornerRadius: VectraTheme.radiusXs, style: .continuous))
+                }
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(hovered ? VectraTheme.cyanLight : VectraTheme.textMuted)
+                    .offset(x: hovered ? 3 : 0)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+        }
+    }
+}
+
+struct VectraSegmentedControl<Value: Hashable>: View {
+    let options: [(title: String, value: Value)]
+    @Binding var selection: Value
+    @Namespace private var pillNS
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @StateObject private var hoverState = VectraIntBox()
+
+    var body: some View {
+        let hoveredIndex = hoverState.value
+        let track = RoundedRectangle(cornerRadius: VectraTheme.radiusMd, style: .continuous)
+        HStack(spacing: 3) {
+            ForEach(Array(options.enumerated()), id: \.offset) { idx, option in
+                let selected = option.value == selection
+                let pill = RoundedRectangle(cornerRadius: VectraTheme.radiusSm, style: .continuous)
+                Button {
+                    if reduceMotion {
+                        selection = option.value
+                    } else {
+                        withAnimation(VectraMotion.control) {
+                            selection = option.value
+                        }
+                    }
+                } label: {
+                    ZStack {
+                        if selected {
+                            pill
+                                .fill(VectraTheme.surface)
+                                .overlay(pill.strokeBorder(VectraTheme.borderStrong, lineWidth: 1))
+                                .matchedGeometryEffect(id: "vectraSegPill", in: pillNS)
+                        } else if hoveredIndex == idx {
+                            pill.fill(Color.white.opacity(0.045))
+                        }
+                        Text(option.title)
+                            .font(VectraTheme.ui(11.5, weight: selected ? .semibold : .medium))
+                            .foregroundStyle(selected ? VectraTheme.textStrong : (hoveredIndex == idx ? VectraTheme.text : VectraTheme.textMuted))
+                            .padding(.vertical, 6)
+                            .frame(maxWidth: .infinity)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .onHover { isOver in
+                    hoverState.value = isOver ? idx : (hoverState.value == idx ? nil : hoverState.value)
+                }
+            }
+        }
+        .padding(3)
+        .background(VectraTheme.bgDeep, in: track)
+        .overlay(track.strokeBorder(VectraTheme.border, lineWidth: 1))
+    }
+}
+
+private struct VectraPrimaryButtonBody: View {
+    let label: AnyView
+    let isPressed: Bool
+    let compact: Bool
+    let fullWidth: Bool
+    @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @StateObject private var hoverState = VectraBoolBox(false)
+
+    var body: some View {
+        let hovered = hoverState.value
+        let shape = RoundedRectangle(cornerRadius: VectraTheme.radiusMd, style: .continuous)
+        let fillColor: Color = !isEnabled
+            ? VectraTheme.surfaceRaised.opacity(0.6)
+            : (isPressed ? VectraTheme.cyanHover : (hovered ? Color(red: 14/255, green: 148/255, blue: 171/255) : VectraTheme.cyanDarker))
+        label
+            .font(VectraTheme.ui(compact ? 11.5 : 12.5, weight: .semibold))
+            .foregroundStyle(isEnabled ? VectraTheme.textStrong : VectraTheme.textMuted)
+            .padding(.horizontal, compact ? 11 : 14)
+            .padding(.vertical, compact ? 6 : 8)
+            .frame(maxWidth: fullWidth ? .infinity : nil)
+            .background(fillColor, in: shape)
+            .overlay(
+                VectraSheenSweep(trigger: hovered && isEnabled, tint: .white)
+                    .clipShape(shape)
+            )
+            .overlay(
+                shape.strokeBorder(
+                    isEnabled ? VectraTheme.cyan.opacity(isPressed ? 0.55 : (hovered ? 0.45 : 0.22)) : VectraTheme.borderMuted,
+                    lineWidth: 1
+                )
+            )
+            .scaleEffect(reduceMotion || !isEnabled ? 1 : (isPressed ? 0.97 : 1.0))
+            .animation(isPressed ? VectraMotion.pressIn : VectraMotion.pressOut, value: isPressed)
+            .animation(VectraMotion.control, value: hovered)
+            .contentShape(Rectangle())
+            .onHover { hoverState.value = $0 }
+    }
+}
+
+struct VectraPrimaryButtonStyle: ButtonStyle {
+    var compact: Bool = false
+    var fullWidth: Bool = false
+
+    func makeBody(configuration: Configuration) -> some View {
+        VectraPrimaryButtonBody(
+            label: AnyView(configuration.label),
+            isPressed: configuration.isPressed,
+            compact: compact,
+            fullWidth: fullWidth
+        )
+    }
+}
+
+private struct VectraTonalButtonBody: View {
+    let label: AnyView
+    let isPressed: Bool
+    let compact: Bool
+    let fullWidth: Bool
+    let positive: Bool
+    @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @StateObject private var hoverState = VectraBoolBox(false)
+
+    var body: some View {
+        let hovered = hoverState.value
+        let shape = RoundedRectangle(cornerRadius: VectraTheme.radiusMd, style: .continuous)
+        let ink = positive ? VectraTheme.tealLight : VectraTheme.cyanLight
+        let border = positive ? VectraTheme.teal.opacity(0.50) : (hovered ? VectraTheme.cyan.opacity(0.55) : VectraTheme.borderStrong)
+        label
+            .font(VectraTheme.ui(compact ? 11.5 : 12, weight: .semibold))
+            .foregroundStyle(isEnabled ? ink : VectraTheme.textMuted)
+            .padding(.horizontal, compact ? 10 : 12)
+            .padding(.vertical, compact ? 5.5 : 7)
+            .frame(maxWidth: fullWidth ? .infinity : nil)
+            .background(
+                positive
+                    ? AnyShapeStyle(VectraTheme.teal.opacity(isPressed ? 0.24 : 0.16))
+                    : (isPressed
+                        ? AnyShapeStyle(VectraTheme.cyanDark.opacity(0.28))
+                        : (hovered
+                            ? AnyShapeStyle(VectraTheme.cyanDark.opacity(0.22))
+                            : AnyShapeStyle(VectraTheme.cyanSoftGradient))),
+                in: shape
+            )
+            .overlay(
+                shape.strokeBorder(
+                    isEnabled ? border : VectraTheme.borderMuted,
+                    lineWidth: 1
+                )
+            )
+            .opacity(isEnabled ? 1 : 0.55)
+            .scaleEffect(reduceMotion || !isEnabled ? 1 : (isPressed ? 0.975 : 1.0))
+            .animation(isPressed ? VectraMotion.pressIn : VectraMotion.pressOut, value: isPressed)
+            .animation(VectraMotion.control, value: hovered)
+            .animation(VectraMotion.card, value: positive)
+            .contentShape(Rectangle())
+            .onHover { hoverState.value = $0 }
+    }
+}
+
+struct VectraTonalButtonStyle: ButtonStyle {
+    var compact: Bool = false
+    var fullWidth: Bool = false
+    var positive: Bool = false
+
+    func makeBody(configuration: Configuration) -> some View {
+        VectraTonalButtonBody(
+            label: AnyView(configuration.label),
+            isPressed: configuration.isPressed,
+            compact: compact,
+            fullWidth: fullWidth,
+            positive: positive
+        )
+    }
+}
+
+private struct VectraNeutralButtonBody: View {
+    let label: AnyView
+    let isPressed: Bool
+    let compact: Bool
+    let fullWidth: Bool
+    @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @StateObject private var hoverState = VectraBoolBox(false)
+
+    var body: some View {
+        let hovered = hoverState.value
+        let shape = RoundedRectangle(cornerRadius: VectraTheme.radiusMd, style: .continuous)
+        label
+            .font(VectraTheme.ui(compact ? 11.5 : 12, weight: .medium))
+            .foregroundStyle(isEnabled ? (hovered ? VectraTheme.textStrong : VectraTheme.text) : VectraTheme.textMuted)
+            .padding(.horizontal, compact ? 10 : 12)
+            .padding(.vertical, compact ? 5.5 : 7)
+            .frame(maxWidth: fullWidth ? .infinity : nil)
+            .background(
+                isPressed
+                    ? AnyShapeStyle(VectraTheme.surfaceRaised)
+                    : (hovered ? AnyShapeStyle(VectraTheme.surfaceRaised.opacity(0.75)) : AnyShapeStyle(VectraTheme.panelGradient)),
+                in: shape
+            )
+            .overlay(shape.strokeBorder(hovered && isEnabled ? VectraTheme.borderStrong : VectraTheme.border, lineWidth: 1))
+            .opacity(isEnabled ? 1 : 0.55)
+            .scaleEffect(reduceMotion || !isEnabled ? 1 : (isPressed ? 0.975 : 1.0))
+            .animation(isPressed ? VectraMotion.pressIn : VectraMotion.pressOut, value: isPressed)
+            .animation(VectraMotion.control, value: hovered)
+            .contentShape(Rectangle())
+            .onHover { hoverState.value = $0 }
+    }
+}
+
+struct VectraNeutralButtonStyle: ButtonStyle {
+    var compact: Bool = false
+    var fullWidth: Bool = false
+
+    func makeBody(configuration: Configuration) -> some View {
+        VectraNeutralButtonBody(
+            label: AnyView(configuration.label),
+            isPressed: configuration.isPressed,
+            compact: compact,
+            fullWidth: fullWidth
+        )
+    }
+}
+
+private struct VectraDangerButtonBody: View {
+    let label: AnyView
+    let isPressed: Bool
+    let compact: Bool
+    let fullWidth: Bool
+    @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @StateObject private var hoverState = VectraBoolBox(false)
+
+    var body: some View {
+        let hovered = hoverState.value
+        let shape = RoundedRectangle(cornerRadius: VectraTheme.radiusMd, style: .continuous)
+        label
+            .font(VectraTheme.ui(compact ? 11.5 : 12.5, weight: .semibold))
+            .foregroundStyle(isEnabled ? VectraTheme.dangerText : VectraTheme.textMuted)
+            .padding(.horizontal, compact ? 10 : 12)
+            .padding(.vertical, compact ? 6 : 8)
+            .frame(maxWidth: fullWidth ? .infinity : nil)
+            .background(
+                VectraTheme.danger.opacity(isPressed ? 0.22 : (hovered ? 0.14 : 0.08)),
+                in: shape
+            )
+            .overlay(
+                shape.strokeBorder(VectraTheme.danger.opacity(hovered ? 0.52 : 0.32), lineWidth: 1)
+            )
+            .opacity(isEnabled ? 1 : 0.55)
+            .scaleEffect(reduceMotion || !isEnabled ? 1 : (isPressed ? 0.975 : 1.0))
+            .animation(isPressed ? VectraMotion.pressIn : VectraMotion.pressOut, value: isPressed)
+            .animation(VectraMotion.control, value: hovered)
+            .contentShape(Rectangle())
+            .onHover { hoverState.value = $0 }
+    }
+}
+
+struct VectraDangerButtonStyle: ButtonStyle {
+    var compact: Bool = false
+    var fullWidth: Bool = false
+
+    func makeBody(configuration: Configuration) -> some View {
+        VectraDangerButtonBody(
+            label: AnyView(configuration.label),
+            isPressed: configuration.isPressed,
+            compact: compact,
+            fullWidth: fullWidth
+        )
+    }
+}
+
+struct VectraFieldStyle: ViewModifier {
+    func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: VectraTheme.radiusMd, style: .continuous)
+        content
+            .textFieldStyle(.plain)
+            .font(VectraTheme.mono(12, weight: .regular))
+            .foregroundStyle(VectraTheme.textStrong)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
+            .background(VectraTheme.bgDeep, in: shape)
+            .overlay(shape.strokeBorder(VectraTheme.border, lineWidth: 1))
+    }
+}
+
+extension View {
+    func vectraField() -> some View {
+        modifier(VectraFieldStyle())
+    }
+}
+
+// MARK: - Header Controls
+
+private struct VectraBackButton: View {
+    let action: () -> Void
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @StateObject private var hoverState = VectraBoolBox(false)
+
+    var body: some View {
+        let hovered = hoverState.value
+        let shape = RoundedRectangle(cornerRadius: VectraTheme.radiusSm, style: .continuous)
+        Button(action: action) {
+            HStack(spacing: 4) {
+                Image(systemName: "chevron.left")
+                    .font(.system(size: 11, weight: .bold))
+                    .offset(x: hovered && !reduceMotion ? -2 : 0)
+                Text("Назад")
+                    .font(VectraTheme.ui(12, weight: .semibold))
+            }
+            .foregroundStyle(VectraTheme.cyanLight)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4.5)
+            .background(VectraTheme.cyan.opacity(hovered ? 0.18 : 0.10), in: shape)
+            .overlay(shape.strokeBorder(hovered ? VectraTheme.cyan.opacity(0.60) : VectraTheme.borderStrong, lineWidth: 1))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(VectraRowButtonStyle())
+        .animation(VectraMotion.control, value: hovered)
+        .onHover { hoverState.value = $0 }
+    }
+}
+
+private struct VectraStorePillButton: View {
+    let action: () -> Void
+    @StateObject private var hoverState = VectraBoolBox(false)
+
+    var body: some View {
+        let hovered = hoverState.value
+        Button(action: action) {
+            HStack(spacing: 5) {
+                Image(systemName: "bag.fill")
+                    .font(.system(size: 10.5, weight: .semibold))
+                Text("Магазин")
+                    .font(VectraTheme.ui(11.5, weight: .semibold))
+            }
+            .foregroundStyle(hovered ? VectraTheme.textStrong : VectraTheme.cyanLight)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .background(
+                hovered
+                    ? AnyShapeStyle(VectraTheme.cyanDark.opacity(0.28))
+                    : AnyShapeStyle(VectraTheme.cyanSoftGradient),
+                in: Capsule()
+            )
+            .overlay(VectraSheenSweep(trigger: hovered, tint: VectraTheme.cyanLight).clipShape(Capsule()))
+            .overlay(Capsule().strokeBorder(hovered ? VectraTheme.cyan.opacity(0.65) : VectraTheme.borderStrong, lineWidth: 1))
+            .contentShape(Capsule())
+        }
+        .buttonStyle(VectraRowButtonStyle())
+        .animation(VectraMotion.control, value: hovered)
+        .onHover { hoverState.value = $0 }
+        .accessibilityLabel("Магазин")
+    }
+}
+
+private struct VectraGearButton: View {
+    let action: () -> Void
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @StateObject private var hoverState = VectraBoolBox(false)
+
+    var body: some View {
+        let hovered = hoverState.value
+        let shape = RoundedRectangle(cornerRadius: VectraTheme.radiusMd, style: .continuous)
+        Button(action: action) {
+            Image(systemName: "gearshape")
+                .font(.system(size: 12.5, weight: .semibold))
+                .foregroundStyle(hovered ? VectraTheme.cyanLight : VectraTheme.text)
+                .rotationEffect(.degrees(hovered && !reduceMotion ? 28 : 0))
+                .frame(width: 28, height: 28)
+                .background(
+                    hovered ? AnyShapeStyle(VectraTheme.surfaceRaised.opacity(0.85)) : AnyShapeStyle(VectraTheme.panelGradient),
+                    in: shape
+                )
+                .overlay(shape.strokeBorder(hovered ? VectraTheme.borderStrong : VectraTheme.border, lineWidth: 1))
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(VectraRowButtonStyle())
+        .animation(VectraMotion.control, value: hovered)
+        .onHover { hoverState.value = $0 }
+        .accessibilityLabel("Настройки")
+    }
+}
+
+// MARK: - Main Guard Panel
 
 struct GuardPanel: View {
     @ObservedObject var model: Monitor
     @ObservedObject private var proxy: ProxyClient
     @ObservedObject private var store: StoreModel
     @ObservedObject private var updater: AppUpdater
+    @StateObject private var nav = VectraNavBox()
+
     init(model:Monitor) {
         self.model=model
         self.proxy=model.proxy
@@ -29,290 +1103,545 @@ struct GuardPanel: View {
     private var appVersion: String? {
         Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
     }
-    private var obsidianBg: Color { Color(red: 17/255, green: 18/255, blue: 22/255) }
-    private var obsidianCard: Color { Color(red: 25/255, green: 27/255, blue: 33/255) }
-    private var ambientGlowColor: Color {
-        if model.store.isOpen { return Color.blue.opacity(0.16) }
-        if paused(model.selectedService) || needsProxy(model.selectedService) || proxyMode { return Color.blue.opacity(0.11) }
-        switch verdict {
-        case .clear: return Color(red: 52/255, green: 211/255, blue: 153/255).opacity(0.15)
-        case .caution: return Color(red: 245/255, green: 158/255, blue: 11/255).opacity(0.15)
-        case .avoid: return Color(red: 248/255, green: 113/255, blue: 113/255).opacity(0.16)
-        }
+    private var isSubpage: Bool {
+        model.permissions || model.selectedService != nil || model.proxySettings || model.showConnections || model.store.isOpen
     }
+    private var pageKey: String {
+        if let screen = model.store.screen { return "store:" + screen }
+        if model.showConnections { return "connections" }
+        if model.proxySettings { return "proxy" }
+        if model.permissions { return "settings" }
+        if model.showHistory, let s = model.selectedService { return "history:" + s }
+        if model.technical, let s = model.selectedService { return "tech:" + s }
+        if let s = model.selectedService { return "service:" + s }
+        return "home"
+    }
+    private var pageDepth: Int {
+        if let screen = model.store.screen {
+            if screen == "list" { return 1 }
+            if screen.hasPrefix("item:") { return 3 }
+            return 2
+        }
+        if model.showConnections || model.proxySettings || model.permissions { return 1 }
+        if model.showHistory || model.technical { return 2 }
+        if model.selectedService != nil { return 1 }
+        return 0
+    }
+    private var subpageTitle: String {
+        if let screen = model.store.screen {
+            switch screen {
+            case "list": return "Магазин"
+            case "proxy": return "Чистый прокси"
+            case "card": return "Карта Vectra Pay"
+            case "claude": return "Аккаунт Claude"
+            case "purchases": return "Мои покупки"
+            default: return "Покупка"
+            }
+        }
+        if model.showConnections { return "Подключения" }
+        if model.proxySettings { return "Общий прокси" }
+        if model.permissions { return "Настройки" }
+        if model.showHistory { return "История IP" }
+        if model.technical { return "Диагностика" }
+        if let service = model.selectedService { return service }
+        return "AI Exit Guard"
+    }
+
     var body:some View {
         VStack(alignment:.leading,spacing:12) {
-            HStack {
-                if model.permissions || model.selectedService != nil || model.proxySettings || model.showConnections || model.store.isOpen {
-                    Button {
+            // Header (Vectra MainHeader grammar)
+            HStack(spacing: 8) {
+                if isSubpage {
+                    VectraBackButton {
                         if model.store.isOpen { model.store.goBack() }
                         else if model.showConnections {model.showConnections=false}
                         else if model.proxySettings {proxy.replacing=false;model.proxySettings=false}
                         else if model.showHistory {model.showHistory=false}
                         else if model.technical {model.technical=false}
                         else {model.permissions=false;model.selectedService=nil}
-                    } label:{
-                        Label("Назад",systemImage:"chevron.left")
-                    }.buttonStyle(.plain)
+                    }
+                    Text(subpageTitle)
+                        .font(VectraTheme.ui(13.5, weight: .bold))
+                        .foregroundStyle(VectraTheme.textStrong)
+                        .lineLimit(1)
                 } else {
                     ZStack {
-                        RoundedRectangle(cornerRadius: 7, style: .continuous)
-                            .fill(LinearGradient(colors: [Color.primary.opacity(0.14), Color.primary.opacity(0.06)], startPoint: .top, endPoint: .bottom))
-                            .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(Color.primary.opacity(0.14), lineWidth: 1))
+                        RoundedRectangle(cornerRadius: VectraTheme.radiusSm, style: .continuous)
+                            .fill(VectraTheme.panelGradient)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: VectraTheme.radiusSm, style: .continuous)
+                                    .strokeBorder(nav.brandHovered ? VectraTheme.cyan.opacity(0.65) : VectraTheme.borderStrong, lineWidth: 1)
+                            )
                         Image(systemName: "shield")
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundStyle(.primary)
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundStyle(VectraTheme.textStrong)
                         Circle()
-                            .fill(Color.green)
-                            .frame(width: 4, height: 4)
-                    }.frame(width: 24, height: 24)
+                            .fill(VectraTheme.cyan)
+                            .frame(width: 4.5, height: 4.5)
+                            .scaleEffect(nav.brandHovered ? 1.25 : 1.0)
+                    }
+                    .frame(width: 26, height: 26)
+                    .animation(VectraMotion.control, value: nav.brandHovered)
+                    .onHover { nav.brandHovered = $0 }
+                    Text("AI Exit Guard")
+                        .font(VectraTheme.brand(12))
+                        .foregroundStyle(VectraTheme.textStrong)
+                        .lineLimit(1)
+                    if let appVersion {
+                        Text(verbatim: appVersion)
+                            .font(VectraTheme.mono(10, weight: .medium)).monospacedDigit()
+                            .foregroundStyle(VectraTheme.textMuted)
+                            .padding(.horizontal, 5.5).padding(.vertical, 2)
+                            .background(VectraTheme.bgDeep, in: RoundedRectangle(cornerRadius: VectraTheme.radiusXs, style: .continuous))
+                            .overlay(RoundedRectangle(cornerRadius: VectraTheme.radiusXs, style: .continuous).strokeBorder(VectraTheme.borderMuted, lineWidth: 1))
+                    }
                 }
-                Text("AI Exit Guard").font(.headline)
-                if let appVersion {
+                Spacer(minLength: 4)
+                if !isSubpage {
+                    VectraStorePillButton { model.store.open("list") }
+                    VectraGearButton { model.permissions=true; model.readPermissions() }
+                } else if let appVersion {
                     Text(verbatim: appVersion)
-                        .font(.caption2.weight(.medium)).monospacedDigit()
-                        .foregroundStyle(.secondary)
-                        .padding(.horizontal, 6).padding(.vertical, 2)
-                        .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 5, style: .continuous))
-                        .overlay(RoundedRectangle(cornerRadius: 5, style: .continuous).strokeBorder(Color.primary.opacity(0.08), lineWidth: 1))
-                }
-                Spacer()
-                if !model.permissions && !model.showConnections && !model.proxySettings && !model.store.isOpen && model.selectedService == nil {
-                    Button { model.store.open("list") } label:{
-                        HStack(spacing:4) {
-                            Image(systemName:"bag.fill").font(.caption2)
-                            Text("Магазин").font(.caption.weight(.medium))
-                        }
-                        .foregroundStyle(Color.accentColor)
-                        .padding(.horizontal,10)
-                        .padding(.vertical,4.5)
-                        .background(Color.accentColor.opacity(0.16),in:Capsule())
-                        .overlay(Capsule().strokeBorder(Color.accentColor.opacity(0.32),lineWidth:1))
-                    }.buttonStyle(.plain).accessibilityLabel("Магазин")
-                    Button {model.permissions=true;model.readPermissions()} label:{
-                        Image(systemName:"gearshape")
-                            .font(.system(size: 12.5, weight: .medium))
-                            .foregroundStyle(.primary.opacity(0.85))
-                            .frame(width: 26, height: 26)
-                            .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
-                            .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(Color.primary.opacity(0.10), lineWidth: 1))
-                    }.buttonStyle(.plain).accessibilityLabel("Настройки")
+                        .font(VectraTheme.mono(10, weight: .medium)).monospacedDigit()
+                        .foregroundStyle(VectraTheme.textMuted)
+                        .padding(.horizontal, 5.5).padding(.vertical, 2)
+                        .background(VectraTheme.bgDeep, in: RoundedRectangle(cornerRadius: VectraTheme.radiusXs, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: VectraTheme.radiusXs, style: .continuous).strokeBorder(VectraTheme.borderMuted, lineWidth: 1))
                 }
             }
-            if model.store.isOpen {
-                StoreView(store:model.store,proxy:model.proxy)
-            } else if model.showConnections {
-                ConnectionsPanel(list:model.connections,proxy:model.proxy,height:model.connectionHeight)
-            } else if model.proxySettings {
-                ProxyEditor(proxy:model.proxy, openBuyProxy: { model.proxySettings=false; model.store.open("proxy") })
-            } else if model.permissions {
-                Text("Настройки").font(.system(size:24,weight:.bold))
-                Button("Общий прокси"){model.proxySettings=true}.buttonStyle(.link)
-                setting("bell","Уведомления",model.notificationState,model.notificationState=="Разрешены" ? "Тест" : model.notificationState=="Выключены" ? "Настройки" : "Разрешить",model.notifications)
-                setting("power","Запуск при входе",model.loginState,model.loginState=="Выключен" ? "Включить" : "Настройки",model.login)
-                Divider()
-                HStack(alignment:.top,spacing:10) {
-                    Image(systemName:"lock.shield").frame(width:24).padding(.top,2)
-                    VStack(alignment:.leading,spacing:2) {
-                        Text("Защищённый DNS (DoT)")
-                        Text(model.systemDNSState.label).font(.caption).foregroundStyle(.secondary)
-                        Text("Обходит сбоящий DNS VPN и провайдера через DNS-over-TLS.").font(.caption2).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
+
+            // Content body with directional page entrance
+            VStack(alignment: .leading, spacing: 12) {
+                if model.store.isOpen {
+                    StoreView(store:model.store,proxy:model.proxy)
+                } else if model.showConnections {
+                    ConnectionsPanel(list:model.connections,proxy:model.proxy,height:model.connectionHeight)
+                } else if model.proxySettings {
+                    ProxyEditor(proxy:model.proxy, openBuyProxy: { model.proxySettings=false; model.store.open("proxy") })
+                } else if model.permissions {
+                    settingsPage
+                } else if model.showHistory, let service=model.selectedService {
+                    historyPage(service)
+                } else if model.technical, let service=model.selectedService {
+                    technicalPage(service)
+                } else {
+                    if model.selectedService == nil && model.updater.showBanner {
+                        UpdateBanner(updater:model.updater)
+                            .vectraAppear(index: 0, trigger: model.panelOpenEpoch)
                     }
-                    Spacer(minLength:4)
-                    Toggle("Защищённый DNS (DoT)",isOn:Binding(get:{ model.systemDNSEnabled },set:{ model.setSystemDNSEnabled($0) }))
-                        .labelsHidden().toggleStyle(.switch).controlSize(.small)
-                }.padding(.vertical,6)
-                Divider()
-                AntigravityPatchRow(patch:model.antigravity)
-                AppUpdateRow(updater:model.updater)
-                Button("Активные подключения"){model.showConnections=true}.buttonStyle(.link)
-                Button(model.reportCopied ? "Отчёт скопирован" : "Скопировать отчёт"){model.copyDiagnosticReport()}.buttonStyle(.link)
-                if !model.proxy.managesDomains && model.killSwitch.state != .off {
-                    KillSwitchCard(lock:model.killSwitch,proxy:model.proxy)
-                }
-                if !model.repairedMCPHosts.isEmpty {
-                    Text("Временный DNS для MCP").font(.headline)
-                    Text(model.repairedMCPHosts.joined(separator: ", ")).font(.caption).textSelection(.enabled)
-                    Button("Снять до перезапуска Guard", action: model.suspendMCPDNS)
-                }
-                Divider()
-                Button("Завершить AI Exit Guard"){ NSApp.terminate(nil) }
-            } else if model.showHistory, let service=model.selectedService {
-                Text("История IP").font(.title2.bold())
-                Text("Две смены за 15 минут — предупреждение для новых адресов.").font(.callout)
-                ScrollView {
-                    VStack(alignment:.leading,spacing:8) {
-                        ForEach(hosts(service),id:\.self){host in
-                            Text(Monitor.label(host)).font(.headline)
-                            let entries=Array(model.history.visits(host).reversed())
-                            if entries.isEmpty {Text("Пока нет адресов").foregroundStyle(.secondary)}
-                            ForEach(entries.indices,id:\.self){i in
-                                let visit=entries[i]
-                                HStack {
-                                    VStack(alignment:.leading){Text(visit.ip).textSelection(.enabled);Text(visit.last.formatted(date:.abbreviated,time:.shortened)).font(.caption).foregroundStyle(.secondary)}
+                    heroBlock
+                        .vectraAppear(index: 0, trigger: model.panelOpenEpoch)
+                    if let service=model.selectedService {
+                        serviceDetailSection(service)
+                    } else {
+                        VectraCard(padding: 10) {
+                            VectraSectionLabel("Сервисы")
+                                .padding(.horizontal, 4)
+                                .padding(.top, 2)
+                                .padding(.bottom, 6)
+                            serviceRow("Claude","sun.max.fill", VectraTheme.warningLight, VectraTheme.warning)
+                            VectraDivider(verticalPadding: 2)
+                            serviceRow("ChatGPT","bubble.left.and.bubble.right.fill", VectraTheme.tealLight, VectraTheme.teal)
+                            VectraDivider(verticalPadding: 2)
+                            serviceRow("Antigravity","sparkles", VectraTheme.violetLight, VectraTheme.violet)
+                        }
+                        .vectraAppear(index: 1, trigger: model.panelOpenEpoch)
+                        MainProxyCard(monitor:model,proxy:proxy)
+                            .vectraAppear(index: 2, trigger: model.panelOpenEpoch)
+                        VectraCard(padding: 6) {
+                            VectraInteractiveRow(action: { model.showConnections=true }) { hovered in
+                                HStack(spacing: 10) {
+                                    VectraIconWell(symbol: "arrow.left.arrow.right", tint: VectraTheme.cyanLight, backgroundTint: VectraTheme.cyan, size: 28, highlighted: hovered)
+                                    Text("Активные подключения")
+                                        .font(VectraTheme.ui(12.5, weight: .semibold))
+                                        .foregroundStyle(VectraTheme.textStrong)
                                     Spacer()
-                                    Text(visit.approved ? "Был разрешён" : "Замечен").font(.caption)
+                                    Image(systemName:"chevron.right")
+                                        .font(.system(size: 10.5, weight: .semibold))
+                                        .foregroundStyle(hovered ? VectraTheme.cyanLight : VectraTheme.textMuted)
+                                        .offset(x: hovered ? 3 : 0)
+                                }
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 5)
+                            }
+                        }
+                        .vectraAppear(index: 3, trigger: model.panelOpenEpoch)
+                        VectraConnectBanner()
+                            .vectraAppear(index: 4, trigger: model.panelOpenEpoch)
+                    }
+                    if !needsProxy(model.selectedService) {
+                        VectraDivider()
+                        HStack(spacing: 10) {
+                            if model.running { ProgressView().controlSize(.small).accessibilityLabel("Идёт проверка") }
+                            VStack(alignment:.leading,spacing:2){
+                                Text(model.running ? "Проверяем адрес…" : model.fresh.compactMap{model.rows[$0]?.Checked}.max().flatMap{ISO8601DateFormatter().date(from:$0)}.map{"Проверено в "+$0.formatted(date:.omitted,time:.shortened)} ?? "Адрес ещё не проверен")
+                                    .font(VectraTheme.ui(11, weight: .medium))
+                                    .foregroundStyle(model.running ? VectraTheme.cyanLight : VectraTheme.textMuted)
+                                if model.proxy.expected.isEmpty && !proxy.paused {
+                                    Text("Только наблюдение")
+                                        .font(VectraTheme.ui(10.5, weight: .regular))
+                                        .foregroundStyle(VectraTheme.textMuted.opacity(0.85))
                                 }
                             }
-                            Divider()
-                        }
-                    }
-                }.frame(height:230)
-            } else if model.technical, let service=model.selectedService {
-                Text("Технические сведения").font(.title2.bold())
-                ForEach(hosts(service),id:\.self){host in
-                    Divider()
-                    diagnostics(host,service)
-                }
-                Divider()
-                Button(model.reportCopied ? "Отчёт скопирован" : "Скопировать отчёт"){model.copyDiagnosticReport()}.buttonStyle(.link)
-            } else {
-                if model.selectedService == nil && model.updater.showBanner {
-                    UpdateBanner(updater:model.updater)
-                }
-                if paused(model.selectedService) {
-                    VStack(alignment:.leading,spacing:6) {
-                        Label("Прокси на паузе",systemImage:"pause.circle").font(.title2.bold())
-                        Text("Чтобы продолжить, откройте «Прокси» и подключите сохранённый профиль.")
-                            .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
-                    }.padding(.vertical,6)
-                } else if needsProxy(model.selectedService) {
-                    Text("Antigravity").font(.subheadline.weight(.semibold))
-                    Label("Нужен прокси", systemImage: "network").font(.title2.bold())
-                    Text(googleProxyReason).font(.callout)
-                    Button("Настроить общий прокси") { model.proxySettings = true }
-                } else if proxyMode && model.selectedService == nil {
-                    VStack(alignment:.leading,spacing:6) {
-                        Label(model.online ? "Только прокси" : "Нет сети",systemImage:model.online ? "network" : "wifi.slash")
-                            .font(.title2.bold())
-                        Text(model.online ? "Адрес можно проверить вручную." : "Соединение восстановится, когда появится интернет.")
-                            .font(.callout).foregroundStyle(.secondary)
-                    }.frame(maxWidth:.infinity,alignment:.leading).padding(.vertical,6)
-                } else if proxyMode && model.fresh.isDisjoint(with:selectedHosts) {
-                    Text(model.selectedService ?? "Прокси").font(.title2.bold())
-                    Text(model.running ? "Проверяем адрес…" : "Адрес ещё не проверен.").foregroundStyle(.secondary)
-                } else {
-                    let heroTint = Color(nsColor: verdict.color)
-                    HStack(spacing: 12) {
-                        ZStack {
-                            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                .fill(heroTint.opacity(0.18))
-                                .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(heroTint.opacity(0.38), lineWidth: 1))
-                            Image(systemName: verdict.symbol)
-                                .font(.system(size: 17, weight: .semibold))
-                                .foregroundStyle(heroTint)
-                        }.frame(width: 36, height: 36)
-                        VStack(alignment:.leading,spacing:3) {
-                            if let service=model.selectedService {
-                                Text(service.uppercased()).font(.caption2.weight(.semibold)).foregroundStyle(.secondary)
-                            }
-                            Text(verdict.title).font(.system(size: 16.5, weight: .semibold))
-                            Text(model.explanation(for:selectedHosts)).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
-                        }
-                    }
-                    .padding(12)
-                    .frame(maxWidth:.infinity,alignment:.leading)
-                    .background(
-                        LinearGradient(colors: [heroTint.opacity(0.13), Color.primary.opacity(0.04)], startPoint: .top, endPoint: .bottom),
-                        in: RoundedRectangle(cornerRadius:12, style: .continuous)
-                    )
-                    .overlay(RoundedRectangle(cornerRadius:12, style: .continuous).strokeBorder(heroTint.opacity(0.26), lineWidth: 1))
-                }
-                if let service=model.selectedService {
-                    if !needsProxy(service) {
-                        DisclosureGroup("Прокси для "+service) {
-                            ServiceProxyEditor(service:service,proxy:model.proxy).id(service).padding(.top,6)
-                        }
-                    }
-                    let routes=hosts(service)
-                    if service=="Antigravity" {
-                        if !needsProxy(service), let code=model.rows[Monitor.googleHost]?.TraceCountry,!code.isEmpty {
-                            LabeledContent("Страна у Google",value:Locale(identifier:"ru").localizedString(forRegionCode:code) ?? code)
-                        }
-                    } else {
-                    usage("В браузере",routes[0])
-                    if service=="Claude" {
-                        usage("Claude Code · напрямую",routes[1])
-                    } else {
-                        usage("Codex · вход через ChatGPT",routes[0])
-                        usage("Codex · с ключом OpenAI",routes[1])
-                    }
-                    Text("Оценка по адресу сервиса. При отдельном прокси или другом провайдере маршрут командной строки может отличаться.").font(.caption).foregroundStyle(.secondary)
-                    }
-                    Button("История IP"){model.showHistory=true}.buttonStyle(.link)
-                    Button("Технические сведения"){model.technical=true}.buttonStyle(.link)
-                    Button(model.reportCopied ? "Отчёт скопирован" : "Скопировать отчёт"){model.copyDiagnosticReport()}.buttonStyle(.link)
-                } else {
-                    VStack(alignment:.leading,spacing:0){
-                        Text("СЕРВИСЫ").font(.system(size: 10.5, weight: .semibold)).foregroundStyle(.secondary).padding(.bottom,5)
-                        serviceRow("Claude","sun.max.fill",.orange)
-                        Divider().opacity(0.5)
-                        serviceRow("ChatGPT","bubble.left.and.bubble.right.fill",.teal)
-                        Divider().opacity(0.5)
-                        serviceRow("Antigravity","sparkles",.indigo)
-                    }
-                    .padding(12)
-                    .background(obsidianCard,in:RoundedRectangle(cornerRadius:12, style: .continuous))
-                    .overlay(RoundedRectangle(cornerRadius:12, style: .continuous).strokeBorder(Color.white.opacity(0.08), lineWidth: 1))
-                }
-                if model.selectedService == nil {
-                    MainProxyCard(monitor:model,proxy:proxy)
-                    Button {model.showConnections=true} label:{
-                        HStack(spacing: 10) {
-                            squircleIcon("arrow.left.arrow.right", tint: .secondary)
-                            Text("Активные подключения").font(.body.weight(.medium))
                             Spacer()
-                            Image(systemName:"chevron.right").font(.caption2).foregroundStyle(.secondary)
+                            Button(action:model.check){
+                                Text(model.running ? "Проверяем…" : "Проверить адрес")
+                            }
+                            .buttonStyle(VectraPrimaryButtonStyle(compact: true))
+                            .disabled(model.running || !model.online || !model.directProbeAllowed)
                         }
-                        .padding(.horizontal, 12).padding(.vertical, 9)
-                        .background(obsidianCard,in:RoundedRectangle(cornerRadius:12, style: .continuous))
-                        .overlay(RoundedRectangle(cornerRadius:12, style: .continuous).strokeBorder(Color.white.opacity(0.08), lineWidth: 1))
-                        .contentShape(Rectangle())
-                    }.buttonStyle(.plain)
-                    VectraConnectBanner()
-                }
-                if !needsProxy(model.selectedService) {
-                    Divider()
-                    HStack{
-                        if model.running { ProgressView().controlSize(.small).accessibilityLabel("Идёт проверка") }
-                        VStack(alignment:.leading,spacing:2){
-                            Text(model.running ? "Проверяем адрес…" : model.fresh.compactMap{model.rows[$0]?.Checked}.max().flatMap{ISO8601DateFormatter().date(from:$0)}.map{"Проверено в "+$0.formatted(date:.omitted,time:.shortened)} ?? "Адрес ещё не проверен").font(.caption)
-                            if model.proxy.expected.isEmpty && !proxy.paused { Text("Только наблюдение").font(.caption).foregroundStyle(.secondary) }
-                        }
-                        Spacer()
-                        Button(action:model.check){Text("Проверить адрес")}.buttonStyle(.borderedProminent).disabled(model.running || !model.online || !model.directProbeAllowed)
                     }
                 }
             }
-        }.padding(18).frame(width:408).fixedSize(horizontal:false,vertical:true)
-        .background(
-            ZStack(alignment: .top) {
-                obsidianBg
-                RadialGradient(colors: [ambientGlowColor, Color.clear], center: .top, startRadius: 10, endRadius: 240)
+            .vectraPageEnter(key: pageKey, forward: nav.navForward)
+            .onChange(of: pageKey) { _ in
+                let d = pageDepth
+                nav.navForward = d >= nav.lastDepth
+                nav.lastDepth = d
             }
-        )
+        }
+        .padding(16)
+        .frame(width:408)
+        .fixedSize(horizontal:false,vertical:true)
+        .foregroundStyle(VectraTheme.text)
+        .tint(VectraTheme.cyanDark)
+        .background(VectraBackdrop())
         .preferredColorScheme(.dark)
         .onAppear { model.updater.checkOnce() }
     }
-    func usage(_ label:String,_ host:String)->some View {
-        HStack {
-            Text(label);Spacer()
-            if paused(model.selectedService) {Text("На паузе").font(.caption).foregroundStyle(.secondary)}
-            else if proxyMode && !model.fresh.contains(host) {Text("Нет проверки").font(.caption).foregroundStyle(.secondary)}
-            else {status(model.displayed([host]))}
+
+    // MARK: - Hero Card (Vectra RouterTopologyHero / RwCard grammar)
+
+    @ViewBuilder
+    private var heroBlock: some View {
+        if paused(model.selectedService) {
+            VectraCard(padding: 12) {
+                HStack(spacing: 12) {
+                    VectraHeroMedallion(symbol: "pause.circle.fill", tint: VectraTheme.textMuted, accent: VectraTheme.textMuted, scanning: false, pulseKey: "paused")
+                    VStack(alignment:.leading,spacing:3) {
+                        Text("Прокси на паузе")
+                            .font(VectraTheme.ui(15.5, weight: .bold))
+                            .foregroundStyle(VectraTheme.textStrong)
+                        Text("Чтобы продолжить, откройте «Прокси» и подключите сохранённый профиль.")
+                            .font(VectraTheme.ui(11.5, weight: .regular))
+                            .foregroundStyle(VectraTheme.textMuted)
+                            .fixedSize(horizontal:false,vertical:true)
+                    }
+                }
+            }
+        } else if needsProxy(model.selectedService) {
+            VectraCard(tone: VectraTheme.cyan, padding: 12) {
+                VStack(alignment:.leading, spacing: 10) {
+                    HStack(spacing: 12) {
+                        VectraHeroMedallion(symbol: "network", tint: VectraTheme.cyanLight, accent: VectraTheme.cyan, scanning: false, pulseKey: "needsProxy")
+                        VStack(alignment:.leading, spacing: 3) {
+                            Text("ANTIGRAVITY")
+                                .font(VectraTheme.ui(10, weight: .bold))
+                                .tracking(0.6)
+                                .foregroundStyle(VectraTheme.cyanLight)
+                            Text("Нужен прокси")
+                                .font(VectraTheme.ui(15.5, weight: .bold))
+                                .foregroundStyle(VectraTheme.textStrong)
+                            Text(googleProxyReason)
+                                .font(VectraTheme.ui(11.5, weight: .regular))
+                                .foregroundStyle(VectraTheme.textMuted)
+                                .fixedSize(horizontal:false,vertical:true)
+                        }
+                    }
+                    Button("Настроить общий прокси") { model.proxySettings = true }
+                        .buttonStyle(VectraPrimaryButtonStyle(fullWidth: true))
+                }
+            }
+        } else if proxyMode && model.selectedService == nil {
+            let tone: Color = model.online ? VectraTheme.cyan : VectraTheme.warning
+            VectraCard(tone: tone, scanning: model.running, padding: 12) {
+                HStack(spacing: 12) {
+                    VectraHeroMedallion(
+                        symbol: model.online ? "network" : "wifi.slash",
+                        tint: model.online ? VectraTheme.cyanLight : VectraTheme.warningLight,
+                        accent: tone,
+                        scanning: model.running,
+                        pulseKey: model.online ? "proxy-online" : "proxy-offline"
+                    )
+                    VStack(alignment:.leading,spacing:3) {
+                        Text(model.online ? "Только прокси" : "Нет сети")
+                            .font(VectraTheme.ui(15.5, weight: .bold))
+                            .foregroundStyle(VectraTheme.textStrong)
+                        Text(model.online ? "Адрес можно проверить вручную." : "Соединение восстановится, когда появится интернет.")
+                            .font(VectraTheme.ui(11.5, weight: .regular))
+                            .foregroundStyle(VectraTheme.textMuted)
+                            .fixedSize(horizontal:false,vertical:true)
+                    }
+                }
+            }
+        } else if proxyMode && model.fresh.isDisjoint(with:selectedHosts) {
+            VectraCard(tone: VectraTheme.cyan, scanning: model.running, padding: 12) {
+                HStack(spacing: 12) {
+                    VectraHeroMedallion(symbol: "network", tint: VectraTheme.cyanLight, accent: VectraTheme.cyan, scanning: model.running, pulseKey: "proxy-unchecked")
+                    VStack(alignment:.leading, spacing: 3) {
+                        Text(model.selectedService ?? "Прокси")
+                            .font(VectraTheme.ui(15.5, weight: .bold))
+                            .foregroundStyle(VectraTheme.textStrong)
+                        Text(model.running ? "Проверяем адрес…" : "Адрес ещё не проверен.")
+                            .font(VectraTheme.ui(11.5, weight: .regular))
+                            .foregroundStyle(VectraTheme.textMuted)
+                    }
+                }
+            }
+        } else {
+            let accent = VectraTheme.recommendationAccent(verdict)
+            let ink = VectraTheme.recommendationInk(verdict)
+            VectraCard(tone: accent, scanning: model.running, padding: 12) {
+                HStack(spacing: 12) {
+                    VectraHeroMedallion(
+                        symbol: verdict.symbol,
+                        tint: ink,
+                        accent: accent,
+                        scanning: model.running,
+                        pulseKey: "\(model.selectedService ?? "all"):\(verdict.rawValue):\(model.running ? 1 : 0)"
+                    )
+                    VStack(alignment:.leading,spacing:3) {
+                        if let service=model.selectedService {
+                            Text(service.uppercased())
+                                .font(VectraTheme.ui(10, weight: .bold))
+                                .tracking(0.6)
+                                .foregroundStyle(VectraTheme.textMuted)
+                        }
+                        Text(verdict.title)
+                            .font(VectraTheme.ui(15.5, weight: .bold))
+                            .foregroundStyle(VectraTheme.textStrong)
+                        Text(model.explanation(for:selectedHosts))
+                            .font(VectraTheme.ui(11.5, weight: .regular))
+                            .foregroundStyle(VectraTheme.text)
+                            .fixedSize(horizontal:false,vertical:true)
+                    }
+                }
+            }
         }
     }
-    func squircleIcon(_ symbol:String, tint:Color) -> some View {
-        ZStack {
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .fill(tint == .secondary ? Color.primary.opacity(0.06) : tint.opacity(0.14))
-                .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .strokeBorder(tint == .secondary ? Color.primary.opacity(0.10) : tint.opacity(0.26), lineWidth: 1))
-            Image(systemName: symbol)
-                .font(.system(size: 13, weight: .medium))
-                .foregroundStyle(tint)
-        }.frame(width: 28, height: 28)
+
+    // MARK: - Subpages (Settings, Service Detail, History, Diagnostics)
+
+    @ViewBuilder
+    private var settingsPage: some View {
+        VectraCard(padding: 12) {
+            VectraSectionLabel("Система")
+                .padding(.bottom, 8)
+            VStack(alignment: .leading, spacing: 8) {
+                VectraLinkRow(icon: "network", title: "Общий прокси", subtitle: "Профили и маршруты сервисов") {
+                    model.proxySettings = true
+                }
+                VectraLinkRow(icon: "arrow.left.arrow.right", title: "Активные подключения", subtitle: "Живые соединения приложений ИИ") {
+                    model.showConnections = true
+                }
+            }
+            VectraDivider(verticalPadding: 10)
+            setting("bell.fill", "Уведомления", model.notificationState,
+                    model.notificationState=="Разрешены" ? "Тест" : model.notificationState=="Выключены" ? "Настройки" : "Разрешить",
+                    model.notifications)
+            VectraDivider(verticalPadding: 8)
+            setting("power", "Запуск при входе", model.loginState,
+                    model.loginState=="Выключен" ? "Включить" : "Настройки",
+                    model.login)
+            VectraDivider(verticalPadding: 8)
+            HStack(alignment:.top,spacing:10) {
+                VectraIconWell(symbol: "lock.shield.fill", tint: VectraTheme.cyanLight, backgroundTint: VectraTheme.cyan, size: 28)
+                VStack(alignment:.leading,spacing:2) {
+                    Text("Защищённый DNS (DoT)")
+                        .font(VectraTheme.ui(12.5, weight: .semibold))
+                        .foregroundStyle(VectraTheme.textStrong)
+                    Text(model.systemDNSState.label)
+                        .font(VectraTheme.ui(11, weight: .medium))
+                        .foregroundStyle(VectraTheme.cyanLight)
+                    Text("Обходит сбоящий DNS VPN и провайдера через DNS-over-TLS.")
+                        .font(VectraTheme.ui(10.5, weight: .regular))
+                        .foregroundStyle(VectraTheme.textMuted)
+                        .fixedSize(horizontal:false,vertical:true)
+                }
+                Spacer(minLength:4)
+                Toggle("Защищённый DNS (DoT)",isOn:Binding(get:{ model.systemDNSEnabled },set:{ model.setSystemDNSEnabled($0) }))
+                    .labelsHidden().toggleStyle(.switch).controlSize(.small)
+            }
+        }
+
+        VectraCard(padding: 12) {
+            VectraSectionLabel("Обслуживание")
+                .padding(.bottom, 8)
+            AntigravityPatchRow(patch:model.antigravity)
+            VectraDivider(verticalPadding: 10)
+            AppUpdateRow(updater:model.updater)
+        }
+
+        DiagnosticsReportCard(model:model)
+
+        if !model.proxy.managesDomains && model.killSwitch.state != .off {
+            KillSwitchCard(lock:model.killSwitch,proxy:model.proxy)
+        }
+
+        if !model.repairedMCPHosts.isEmpty {
+            VectraCard(tone: VectraTheme.warning, padding: 12) {
+                VectraSectionLabel("Временный DNS для MCP")
+                    .padding(.bottom, 6)
+                Text(model.repairedMCPHosts.joined(separator: ", "))
+                    .font(VectraTheme.mono(11, weight: .regular))
+                    .foregroundStyle(VectraTheme.text)
+                    .textSelection(.enabled)
+                    .padding(.bottom, 8)
+                Button("Снять до перезапуска Guard", action: model.suspendMCPDNS)
+                    .buttonStyle(VectraNeutralButtonStyle(compact: true))
+            }
+        }
+
+        Button("Завершить AI Exit Guard") { NSApp.terminate(nil) }
+            .buttonStyle(VectraDangerButtonStyle(fullWidth: true))
     }
+
+    @ViewBuilder
+    private func serviceDetailSection(_ service: String) -> some View {
+        if !needsProxy(service) {
+            VectraCard(padding: 12) {
+                DisclosureGroup {
+                    ServiceProxyEditor(service:service,proxy:model.proxy)
+                        .id(service)
+                        .padding(.top, 8)
+                } label: {
+                    HStack(spacing: 8) {
+                        VectraIconWell(symbol: "slider.horizontal.3", tint: VectraTheme.cyanLight, backgroundTint: VectraTheme.cyan, size: 24)
+                        Text("Прокси для "+service)
+                            .font(VectraTheme.ui(12.5, weight: .semibold))
+                            .foregroundStyle(VectraTheme.textStrong)
+                    }
+                }
+            }
+        }
+        let routes=hosts(service)
+        if service=="Antigravity" {
+            if !needsProxy(service), let code=model.rows[Monitor.googleHost]?.TraceCountry,!code.isEmpty {
+                VectraCard(padding: 12) {
+                    HStack {
+                        Text("Страна у Google")
+                            .font(VectraTheme.ui(12, weight: .medium))
+                            .foregroundStyle(VectraTheme.textMuted)
+                        Spacer()
+                        Text(Locale(identifier:"ru").localizedString(forRegionCode:code) ?? code)
+                            .font(VectraTheme.ui(12.5, weight: .semibold))
+                            .foregroundStyle(VectraTheme.textStrong)
+                    }
+                }
+            }
+        } else {
+            VectraCard(padding: 12) {
+                VectraSectionLabel("Маршруты")
+                    .padding(.bottom, 8)
+                usage("В браузере",routes[0])
+                VectraDivider(verticalPadding: 7)
+                if service=="Claude" {
+                    usage("Claude Code · напрямую",routes[1])
+                } else {
+                    usage("Codex · вход через ChatGPT",routes[0])
+                    VectraDivider(verticalPadding: 7)
+                    usage("Codex · с ключом OpenAI",routes[1])
+                }
+                Text("Оценка по адресу сервиса. При отдельном прокси или другом провайдере маршрут командной строки может отличаться.")
+                    .font(VectraTheme.ui(10.5, weight: .regular))
+                    .foregroundStyle(VectraTheme.textMuted)
+                    .fixedSize(horizontal:false,vertical:true)
+                    .padding(.top, 8)
+            }
+        }
+        VectraCard(padding: 10) {
+            VStack(spacing: 6) {
+                VectraLinkRow(icon: "clock.arrow.circlepath", title: "История IP") {
+                    model.showHistory = true
+                }
+                VectraLinkRow(icon: "terminal", title: "Технические сведения") {
+                    model.technical = true
+                }
+                VectraLinkRow(icon: model.reportCopied ? "checkmark" : "doc.on.doc",
+                              title: model.reportCopied ? "Отчёт скопирован" : "Скопировать отчёт") {
+                    model.copyDiagnosticReport()
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func historyPage(_ service: String) -> some View {
+        Text("Две смены за 15 минут — предупреждение для новых адресов.")
+            .font(VectraTheme.ui(11.5, weight: .regular))
+            .foregroundStyle(VectraTheme.textMuted)
+            .fixedSize(horizontal: false, vertical: true)
+        VectraCard(padding: 12) {
+            ScrollView {
+                VStack(alignment:.leading,spacing:10) {
+                    ForEach(Array(hosts(service).enumerated()),id:\.element){idx, host in
+                        if idx > 0 { VectraDivider() }
+                        Text(Monitor.label(host))
+                            .font(VectraTheme.ui(12.5, weight: .bold))
+                            .foregroundStyle(VectraTheme.textStrong)
+                        let entries=Array(model.history.visits(host).reversed())
+                        if entries.isEmpty {
+                            Text("Пока нет адресов")
+                                .font(VectraTheme.ui(11.5, weight: .regular))
+                                .foregroundStyle(VectraTheme.textMuted)
+                        }
+                        ForEach(entries.indices,id:\.self){i in
+                            let visit=entries[i]
+                            HStack {
+                                VStack(alignment:.leading, spacing: 2){
+                                    Text(visit.ip)
+                                        .font(VectraTheme.mono(12, weight: .semibold))
+                                        .foregroundStyle(VectraTheme.textStrong)
+                                        .textSelection(.enabled)
+                                    Text(visit.last.formatted(date:.abbreviated,time:.shortened))
+                                        .font(VectraTheme.ui(10.5, weight: .regular))
+                                        .foregroundStyle(VectraTheme.textMuted)
+                                }
+                                Spacer()
+                                VectraBadge(
+                                    text: visit.approved ? "Был разрешён" : "Замечен",
+                                    accent: visit.approved ? VectraTheme.teal : VectraTheme.textMuted,
+                                    textColor: visit.approved ? VectraTheme.tealLight : VectraTheme.textMuted,
+                                    muted: !visit.approved
+                                )
+                            }
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 6)
+                            .background(VectraTheme.rowFill, in: RoundedRectangle(cornerRadius: VectraTheme.radiusSm, style: .continuous))
+                        }
+                    }
+                }
+            }.frame(height:230)
+        }
+    }
+
+    @ViewBuilder
+    private func technicalPage(_ service: String) -> some View {
+        ForEach(hosts(service),id:\.self){host in
+            diagnostics(host,service)
+        }
+        Button(model.reportCopied ? "Отчёт скопирован" : "Скопировать отчёт") {
+            model.copyDiagnosticReport()
+        }
+        .buttonStyle(VectraTonalButtonStyle(fullWidth: true, positive: model.reportCopied))
+    }
+
+    func usage(_ label:String,_ host:String)->some View {
+        HStack {
+            Text(label)
+                .font(VectraTheme.ui(12.5, weight: .medium))
+                .foregroundStyle(VectraTheme.text)
+            Spacer()
+            if paused(model.selectedService) {
+                VectraBadge(text: "На паузе", muted: true)
+            } else if proxyMode && !model.fresh.contains(host) {
+                VectraBadge(text: "Нет проверки", muted: true)
+            } else {
+                status(model.displayed([host]))
+            }
+        }
+    }
+
     func status(_ state:Recommendation)->some View {
         let label: String
         switch state {
@@ -320,120 +1649,170 @@ struct GuardPanel: View {
         case .caution: label = proxyMode ? "Есть замечание" : "Повремените"
         case .avoid: label = proxyMode ? "Высокий риск" : "Не входить"
         }
-        let tint = Color(nsColor: state.color)
-        return Label(label,systemImage:state.symbol)
-            .font(.caption2.weight(.semibold))
-            .foregroundStyle(tint)
-            .padding(.horizontal, 8).padding(.vertical, 3.5)
-            .background(tint.opacity(0.13), in: Capsule())
-            .overlay(Capsule().strokeBorder(tint.opacity(0.26), lineWidth: 1))
+        return VectraBadge(
+            text: label,
+            symbol: state.symbol,
+            accent: VectraTheme.recommendationAccent(state),
+            textColor: VectraTheme.recommendationInk(state)
+        )
     }
-    func serviceRow(_ name:String,_ symbol:String,_ tint:Color)->some View {
+
+    func serviceRow(_ name:String,_ symbol:String,_ tint:Color,_ bgTint:Color)->some View {
         let routes = hosts(name)
         let checkedRoutes = proxyMode ? routes.filter { model.fresh.contains($0) } : routes
         let state = model.displayed(routes)
         let finding = routes.map { model.displayedFinding($0) }.max { $0.rawValue < $1.rawValue }
-        return Button { model.selectedService=name; model.technical=false } label: {
+        return VectraInteractiveRow(action: { model.selectedService=name; model.technical=false }) { hovered in
             HStack(alignment:.center,spacing:10) {
-                squircleIcon(symbol, tint: tint)
+                VectraIconWell(symbol: symbol, tint: tint, backgroundTint: bgTint, size: 28, highlighted: hovered)
                 VStack(alignment:.leading,spacing:2) {
-                    Text(name).font(.body.weight(.semibold))
+                    Text(name)
+                        .font(VectraTheme.ui(13, weight: .semibold))
+                        .foregroundStyle(VectraTheme.textStrong)
                     if needsProxy(name) {
-                        Text(googleProxyReason).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
+                        Text(googleProxyReason)
+                            .font(VectraTheme.ui(11, weight: .regular))
+                            .foregroundStyle(VectraTheme.textMuted)
+                            .fixedSize(horizontal:false,vertical:true)
                     } else if !paused(name), !checkedRoutes.isEmpty, let finding {
                         let subtitle: String = !model.online ? "Нет сети"
                             : (finding.verdict == .clear && state != .clear ? "Ждём подтверждения прокси"
                             : (model.shortIssue(for: routes) ?? finding.shortReason))
                         Text(subtitle)
-                            .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
+                            .font(VectraTheme.ui(11, weight: .regular))
+                            .foregroundStyle(VectraTheme.textMuted)
+                            .fixedSize(horizontal:false,vertical:true)
                     }
                 }
                 Spacer(minLength: 6)
                 if paused(name) {
-                    Text("На паузе").font(.caption2.weight(.medium)).foregroundStyle(.secondary)
-                        .padding(.horizontal, 8).padding(.vertical, 3.5)
-                        .background(Color.primary.opacity(0.06), in: Capsule())
+                    VectraBadge(text: "На паузе", muted: true)
                 } else if needsProxy(name) {
-                    Text("Нужен прокси").font(.caption2.weight(.medium)).foregroundStyle(.secondary)
-                        .padding(.horizontal, 8).padding(.vertical, 3.5)
-                        .background(Color.primary.opacity(0.06), in: Capsule())
+                    VectraBadge(text: "Нужен прокси", muted: true)
                 } else if checkedRoutes.isEmpty {
-                    Text(model.proxy.plan?.Profiles[name] == nil ? "Общий прокси" : "Свой прокси")
-                        .font(.caption2.weight(.medium)).foregroundStyle(.secondary)
-                        .padding(.horizontal, 8).padding(.vertical, 3.5)
-                        .background(Color.primary.opacity(0.06), in: Capsule())
-                } else { status(state) }
-                Image(systemName:"chevron.right").font(.caption2).foregroundStyle(.secondary)
-            }.padding(.vertical,8).contentShape(Rectangle())
-        }.buttonStyle(.plain).accessibilityElement(children:.combine)
-    }
-    func setting(_ icon:String,_ title:String,_ status:String,_ action:String,_ f:@escaping()->Void)->some View{
-        HStack{ Image(systemName:icon).frame(width:24); VStack(alignment:.leading){Text(title);Text(status).font(.caption).foregroundStyle(.secondary)};Spacer();Button(action,action:f) }.padding(.vertical,6)
-    }
-    @ViewBuilder func diagnostics(_ host:String,_ name:String)->some View {
-                if let r=model.rows[host]{
-                    let current=model.fresh.contains(host)
-                    VStack(alignment:.leading,spacing:3){
-                        Text(r.Host).fontWeight(.semibold)
-                        Text(current ? model.finding(r.Host).explanation : "Предыдущая проверка")
-                        if !r.Detail.isEmpty {Text("Подробности: "+r.Detail)}
-                        if let code=r.TraceCountry, !code.isEmpty {Text("Страна выхода   "+(Locale(identifier:"ru").localizedString(forRegionCode:code) ?? code))}
-                        if !r.IP.isEmpty {Text("IP проверки домена   "+r.IP)}
-                        if !r.AssessmentIP.isEmpty {Text("IP соединения с IP123   "+r.AssessmentIP)}
-                        if let trust=r.Trust {Text("Доверие "+name+"   "+String(format:"%.1f",trust)+"/100 · выше лучше")}
-                        if let risk=r.Risk {Text("Общий риск IP123   "+String(format:"%.1f",risk)+"/100 · ниже лучше")}
-                        else if !r.RiskDetail.isEmpty {Text("Общий риск: "+r.RiskDetail)}
-                        if !r.Network.isEmpty || !r.Country.isEmpty {Text("IPinfo для "+r.IP+"  ·  "+[r.Country,r.Network].filter{!$0.isEmpty}.joined(separator:" · "))}
-                        if let tags=r.Signals,!tags.isEmpty {Text("IPinfo · признаки адреса   "+tags.joined(separator:", "))}
-                        if !r.InfoDetail.isEmpty {Text("IPinfo: "+r.InfoDetail)}
-                    }.font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+                    VectraBadge(text: model.proxy.plan?.Profiles[name] == nil ? "Общий прокси" : "Свой прокси", muted: true)
+                } else {
+                    status(state)
                 }
+                Image(systemName:"chevron.right")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(hovered ? VectraTheme.cyanLight : VectraTheme.textMuted)
+                    .offset(x: hovered ? 3 : 0)
+            }
+            .padding(.horizontal, 4)
+            .padding(.vertical, 6)
+        }.accessibilityElement(children:.combine)
+    }
+
+    func setting(_ icon:String,_ title:String,_ status:String,_ action:String,_ f:@escaping()->Void)->some View{
+        HStack(spacing: 10){
+            VectraIconWell(symbol: icon, tint: VectraTheme.cyanLight, backgroundTint: VectraTheme.cyan, size: 28)
+            VStack(alignment:.leading, spacing: 2){
+                Text(title)
+                    .font(VectraTheme.ui(12.5, weight: .semibold))
+                    .foregroundStyle(VectraTheme.textStrong)
+                Text(status)
+                    .font(VectraTheme.ui(11, weight: .regular))
+                    .foregroundStyle(VectraTheme.textMuted)
+            }
+            Spacer(minLength: 4)
+            Button(action, action: f)
+                .buttonStyle(VectraTonalButtonStyle(compact: true))
+        }
+    }
+
+    @ViewBuilder func diagnostics(_ host:String,_ name:String)->some View {
+        if let r=model.rows[host]{
+            let current=model.fresh.contains(host)
+            VectraCard(padding: 12) {
+                VStack(alignment:.leading,spacing:5){
+                    Text(r.Host)
+                        .font(VectraTheme.mono(12.5, weight: .bold))
+                        .foregroundStyle(VectraTheme.cyanLight)
+                    Text(current ? model.finding(r.Host).explanation : "Предыдущая проверка")
+                        .font(VectraTheme.ui(11.5, weight: .regular))
+                        .foregroundStyle(VectraTheme.text)
+                        .fixedSize(horizontal: false, vertical: true)
+                    VectraDivider(verticalPadding: 3)
+                    Group {
+                        if !r.Detail.isEmpty { diagRow("Подробности", r.Detail) }
+                        if let code=r.TraceCountry, !code.isEmpty { diagRow("Страна выхода", Locale(identifier:"ru").localizedString(forRegionCode:code) ?? code) }
+                        if !r.IP.isEmpty { diagRow("IP проверки домена", r.IP, mono: true) }
+                        if !r.AssessmentIP.isEmpty { diagRow("IP соединения IP123", r.AssessmentIP, mono: true) }
+                        if let trust=r.Trust { diagRow("Доверие "+name, String(format:"%.1f/100", trust), mono: true) }
+                        if let risk=r.Risk { diagRow("Общий риск IP123", String(format:"%.1f/100", risk), mono: true) }
+                        else if !r.RiskDetail.isEmpty { diagRow("Общий риск", r.RiskDetail) }
+                        if !r.Network.isEmpty || !r.Country.isEmpty {
+                            diagRow("IPinfo", [r.Country, r.Network].filter{!$0.isEmpty}.joined(separator:" · "))
+                        }
+                        if let tags=r.Signals,!tags.isEmpty { diagRow("Признаки IPinfo", tags.joined(separator:", ")) }
+                        if !r.InfoDetail.isEmpty { diagRow("IPinfo заметка", r.InfoDetail) }
+                    }
+                }.textSelection(.enabled)
+            }
+        }
+    }
+
+    private func diagRow(_ label: String, _ value: String, mono: Bool = false) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Text(label)
+                .font(VectraTheme.ui(11, weight: .regular))
+                .foregroundStyle(VectraTheme.textMuted)
+            Spacer(minLength: 6)
+            Text(value)
+                .font(mono ? VectraTheme.mono(11, weight: .semibold) : VectraTheme.ui(11, weight: .medium))
+                .foregroundStyle(VectraTheme.textStrong)
+                .multilineTextAlignment(.trailing)
+        }
     }
 }
 
 private struct UpdateBanner:View {
     @ObservedObject var updater:AppUpdater
     var body:some View {
-        HStack(spacing:10) {
-            Image(systemName:"arrow.down.circle.fill").foregroundStyle(.blue).frame(width:20)
-            VStack(alignment:.leading,spacing:2) {
-                Text("Доступно обновление \(updater.latest)").font(.caption.weight(.semibold))
-                Text("Загрузка с GitHub").font(.caption2).foregroundStyle(.secondary)
+        VectraCard(tone: VectraTheme.cyan, featured: true, scanning: updater.busy, hoverSheen: true, padding: 10) {
+            HStack(spacing:10) {
+                VectraIconWell(symbol: "arrow.down.circle.fill", tint: VectraTheme.cyanLight, backgroundTint: VectraTheme.cyan, size: 28)
+                VStack(alignment:.leading,spacing:2) {
+                    Text("Доступно обновление \(updater.latest)")
+                        .font(VectraTheme.ui(12, weight: .semibold))
+                        .foregroundStyle(VectraTheme.textStrong)
+                    Text("Загрузка с GitHub")
+                        .font(VectraTheme.ui(10.5, weight: .regular))
+                        .foregroundStyle(VectraTheme.textMuted)
+                }
+                Spacer()
+                Button(updater.busy ? "Загрузка…" : "Обновить"){ updater.install() }
+                    .buttonStyle(VectraPrimaryButtonStyle(compact: true))
+                    .disabled(updater.busy)
             }
-            Spacer()
-            Button(updater.busy ? "Загрузка…" : "Обновить"){ updater.install() }
-                .buttonStyle(.borderedProminent).controlSize(.small).disabled(updater.busy)
-        }.padding(10).background(Color.blue.opacity(0.10),in:RoundedRectangle(cornerRadius:10))
+        }
     }
 }
 
 private struct VectraConnectBanner:View {
     var body:some View {
-        HStack(spacing:10) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(Color.blue.opacity(0.16))
-                    .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Color.blue.opacity(0.28), lineWidth: 1))
-                Image(systemName:"bolt.shield.fill").font(.system(size: 13.5, weight: .medium)).foregroundStyle(.blue)
-            }.frame(width:28, height:28)
-            VStack(alignment:.leading,spacing:2) {
-                Text("Vectra Connect").font(.subheadline.weight(.semibold))
-                Text("Лучший VPN-сервис для быстрой и стабильной работы")
-                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
-            }
-            Spacer(minLength:4)
-            Button("Открыть") {
-                if let url = URL(string:"https://pay.vectra-pro.net/store") {
-                    NSWorkspace.shared.open(url)
+        VectraCard(tone: VectraTheme.cyan, featured: true, hoverSheen: true, padding: 12) {
+            HStack(spacing:10) {
+                VectraIconWell(symbol: "bolt.shield.fill", tint: VectraTheme.cyan, backgroundTint: VectraTheme.cyan, size: 30)
+                VStack(alignment:.leading,spacing:2) {
+                    Text("Vectra Connect")
+                        .font(VectraTheme.ui(13, weight: .bold))
+                        .foregroundStyle(VectraTheme.textStrong)
+                    Text("Лучший VPN-сервис для быстрой и стабильной работы")
+                        .font(VectraTheme.ui(11, weight: .regular))
+                        .foregroundStyle(VectraTheme.textMuted)
+                        .fixedSize(horizontal:false,vertical:true)
                 }
-            }.controlSize(.small)
+                Spacer(minLength:4)
+                Button("Открыть") {
+                    if let url = URL(string:"https://pay.vectra-pro.net/store") {
+                        NSWorkspace.shared.open(url)
+                    }
+                }
+                .buttonStyle(VectraTonalButtonStyle(compact: true))
+            }
         }
-        .padding(12)
-        .background(
-            LinearGradient(colors: [Color(red: 37/255, green: 99/255, blue: 235/255).opacity(0.20), Color(red: 24/255, green: 28/255, blue: 38/255)], startPoint: .topLeading, endPoint: .bottomTrailing),
-            in: RoundedRectangle(cornerRadius:12, style: .continuous)
-        )
-        .overlay(RoundedRectangle(cornerRadius:12, style: .continuous).strokeBorder(Color.blue.opacity(0.26), lineWidth: 1))
     }
 }
 
@@ -441,20 +1820,103 @@ private struct AppUpdateRow:View {
     @ObservedObject var updater:AppUpdater
     var body:some View {
         HStack(alignment:.top,spacing:10) {
-            Image(systemName:"arrow.down.app").frame(width:24).padding(.top,2)
+            VectraIconWell(symbol: "arrow.down.app.fill", tint: VectraTheme.cyanLight, backgroundTint: VectraTheme.cyan, size: 28)
             VStack(alignment:.leading,spacing:2) {
                 Text("Обновления Guard")
-                Text(updater.summary).font(.caption)
-                    .foregroundStyle(updater.state=="error" ? Color.red : updater.hasUpdate ? Color.blue : Color.secondary)
+                    .font(VectraTheme.ui(12.5, weight: .semibold))
+                    .foregroundStyle(VectraTheme.textStrong)
+                Text(updater.summary)
+                    .font(VectraTheme.ui(11, weight: .regular))
+                    .foregroundStyle(updater.state=="error" ? VectraTheme.dangerText : updater.hasUpdate ? VectraTheme.cyanLight : VectraTheme.textMuted)
                     .fixedSize(horizontal:false,vertical:true)
             }
             Spacer(minLength:4)
             if updater.hasUpdate {
-                Button("Обновить"){ updater.install() }.buttonStyle(.borderedProminent).disabled(updater.busy)
+                Button("Обновить"){ updater.install() }
+                    .buttonStyle(VectraPrimaryButtonStyle(compact: true))
+                    .disabled(updater.busy)
             } else {
-                Button("Проверить"){ updater.check() }.disabled(updater.busy)
+                Button("Проверить"){ updater.check() }
+                    .buttonStyle(VectraTonalButtonStyle(compact: true))
+                    .disabled(updater.busy)
             }
-        }.padding(.vertical,6)
+        }
+    }
+}
+
+private struct DiagnosticsReportCard:View {
+    @ObservedObject var model:Monitor
+    var body:some View {
+        VectraCard(scanning: model.diagBusy, padding: 12) {
+            VectraSectionLabel("Диагностика и баг-репорт")
+                .padding(.bottom, 6)
+            HStack(alignment: .top, spacing: 10) {
+                VectraIconWell(symbol: "doc.text.magnifyingglass", tint: VectraTheme.cyanLight, backgroundTint: VectraTheme.cyan, size: 28)
+                Text("Соберёт состояние Guard, DNS, системный прокси и подключения ИИ-клиентов — без логинов, паролей и переписок.")
+                    .font(VectraTheme.ui(11, weight: .regular))
+                    .foregroundStyle(VectraTheme.textMuted)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(.bottom, 8)
+
+            VStack(spacing: 6) {
+                TextField("Что пошло не так? (необязательно)", text: $model.diagNote)
+                    .vectraField()
+                    .disabled(model.diagBusy)
+                TextField("Ваш Telegram @username (необязательно)", text: $model.diagContact)
+                    .vectraField()
+                    .disabled(model.diagBusy)
+            }
+            .padding(.bottom, 8)
+
+            HStack(spacing: 6) {
+                Button(model.reportCopied ? "Скопировано" : "Скопировать") {
+                    model.runDiagnostics("copy")
+                }
+                .buttonStyle(VectraTonalButtonStyle(compact: true, positive: model.reportCopied))
+                .disabled(model.diagBusy)
+                Button("В файл") {
+                    model.runDiagnostics("save")
+                }
+                .buttonStyle(VectraNeutralButtonStyle(compact: true))
+                .disabled(model.diagBusy)
+                Spacer(minLength: 4)
+                Button(model.diagBusy ? "Отправляем…" : "Отправить отчёт") {
+                    model.runDiagnostics("send")
+                }
+                .buttonStyle(VectraPrimaryButtonStyle(compact: true))
+                .disabled(model.diagBusy)
+            }
+
+            if model.diagState == "sent", !model.diagReportID.isEmpty {
+                HStack(spacing: 8) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Отчёт отправлен · \(model.diagReportID)")
+                            .font(VectraTheme.mono(11.5, weight: .semibold))
+                            .foregroundStyle(VectraTheme.tealLight)
+                            .textSelection(.enabled)
+                        Text("Передайте этот код в поддержку — данные уже у нас.")
+                            .font(VectraTheme.ui(10.5, weight: .regular))
+                            .foregroundStyle(VectraTheme.textMuted)
+                    }
+                    Spacer(minLength: 4)
+                    Button(model.diagCodeCopied ? "Скопировано" : "Код") {
+                        model.copyDiagReportID()
+                    }
+                    .buttonStyle(VectraTonalButtonStyle(compact: true, positive: model.diagCodeCopied))
+                }
+                .padding(8)
+                .background(VectraTheme.teal.opacity(0.11), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(VectraTheme.teal.opacity(0.32), lineWidth: 1))
+                .padding(.top, 8)
+            } else if !model.diagDetail.isEmpty {
+                Text(model.diagDetail)
+                    .font(VectraTheme.ui(11, weight: .regular))
+                    .foregroundStyle(model.diagState == "error" ? VectraTheme.dangerText : VectraTheme.textMuted)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.top, 6)
+            }
+        }
     }
 }
 
@@ -462,46 +1924,65 @@ private struct AntigravityPatchRow:View {
     @ObservedObject var patch:AntigravityPatch
     var body:some View {
         HStack(alignment:.top,spacing:10) {
-            Image(systemName:"wrench.and.screwdriver").frame(width:24).padding(.top,2)
+            VectraIconWell(symbol: "wrench.and.screwdriver.fill", tint: patch.tint, backgroundTint: patch.tint, size: 28)
             VStack(alignment:.leading,spacing:2) {
                 Text("Патч Antigravity")
+                    .font(VectraTheme.ui(12.5, weight: .semibold))
+                    .foregroundStyle(VectraTheme.textStrong)
                 Label(patch.title,systemImage:patch.symbol)
-                    .font(.caption).foregroundStyle(patch.tint)
+                    .font(VectraTheme.ui(11, weight: .medium))
+                    .foregroundStyle(patch.tint)
                 if !patch.subtitle.isEmpty {
-                    Text(patch.subtitle).font(.caption2).foregroundStyle(.secondary)
+                    Text(patch.subtitle)
+                        .font(VectraTheme.ui(10.5, weight: .regular))
+                        .foregroundStyle(VectraTheme.textMuted)
                         .fixedSize(horizontal:false,vertical:true)
                 }
                 if !patch.actionError.isEmpty {
-                    Text(patch.actionError).font(.caption2).foregroundStyle(Color.red)
+                    Text(patch.actionError)
+                        .font(VectraTheme.ui(10.5, weight: .medium))
+                        .foregroundStyle(VectraTheme.dangerText)
                         .fixedSize(horizontal:false,vertical:true)
                 }
                 if !patch.updateNote.isEmpty {
                     Text(patch.updateNote)
-                        .font(.caption2)
-                        .foregroundStyle(patch.update=="error" ? Color.red : Color.secondary)
+                        .font(VectraTheme.ui(10.5, weight: .regular))
+                        .foregroundStyle(patch.update=="error" ? VectraTheme.dangerText : VectraTheme.textMuted)
                         .fixedSize(horizontal:false,vertical:true)
                 }
                 if patch.canInstallUpdate {
                     Button("Обновить патчер"){ patch.installUpdate() }
-                        .buttonStyle(.link).font(.caption)
+                        .buttonStyle(VectraTonalButtonStyle(compact: true))
+                        .padding(.top, 4)
                 }
             }
             Spacer(minLength:4)
             HStack(spacing:6) {
-                Button { patch.checkUpdate() } label:{ Image(systemName:"arrow.triangle.2.circlepath") }
-                    .buttonStyle(.borderless).disabled(patch.busy)
-                    .accessibilityLabel("Проверить обновление патчера")
-                Button { patch.refresh() } label:{ Image(systemName:"arrow.clockwise") }
-                    .buttonStyle(.borderless).disabled(patch.busy)
-                    .accessibilityLabel("Проверить состояние патча")
+                Button { patch.checkUpdate() } label:{
+                    Image(systemName:"arrow.triangle.2.circlepath")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(VectraTheme.textMuted)
+                }
+                .buttonStyle(.plain).disabled(patch.busy)
+                .accessibilityLabel("Проверить обновление патчера")
+                Button { patch.refresh() } label:{
+                    Image(systemName:"arrow.clockwise")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(VectraTheme.textMuted)
+                }
+                .buttonStyle(.plain).disabled(patch.busy)
+                .accessibilityLabel("Проверить состояние патча")
                 if patch.canRestore {
-                    Button("Восстановить"){ patch.restore() }.disabled(patch.busy)
+                    Button("Восстановить"){ patch.restore() }
+                        .buttonStyle(VectraNeutralButtonStyle(compact: true))
+                        .disabled(patch.busy)
                 } else {
                     Button("Пропатчить"){ patch.apply() }
-                        .buttonStyle(.borderedProminent).disabled(!patch.canPatch)
+                        .buttonStyle(VectraPrimaryButtonStyle(compact: true))
+                        .disabled(!patch.canPatch)
                 }
             }
-        }.padding(.vertical,6)
+        }
         .onAppear { patch.refresh() }
     }
 }
@@ -510,71 +1991,88 @@ private struct MainProxyCard:View {
     @ObservedObject var monitor:Monitor
     @ObservedObject var proxy:ProxyClient
     private var state:(String,Color,String) {
-        if proxy.ready && proxy.plan?.CommonPaused==true{return ("Отдельные маршруты",.secondary,"network")}
-        if proxy.busy {return ("Проверяем…",.secondary,"clock")}
-        if proxy.paused {return ("На паузе",.secondary,"pause.circle")}
-        if proxy.expected.isEmpty {return ("Выключен",.secondary,"circle")}
-        if !proxy.ready || !monitor.online {return ("Нет соединения",.orange,"exclamationmark.circle.fill")}
-        return ("Подключён",.secondary,"network")
+        if proxy.ready && proxy.plan?.CommonPaused==true{return ("Отдельные маршруты",VectraTheme.textMuted,"network")}
+        if proxy.busy {return ("Проверяем…",VectraTheme.cyanLight,"clock")}
+        if proxy.paused {return ("На паузе",VectraTheme.textMuted,"pause.circle")}
+        if proxy.expected.isEmpty {return ("Выключен",VectraTheme.textMuted,"circle")}
+        if !proxy.ready || !monitor.online {return ("Нет соединения",VectraTheme.warning,"exclamationmark.circle.fill")}
+        return ("Подключён",VectraTheme.teal,"network")
     }
     var body:some View {
         let status=state
-        VStack(alignment:.leading,spacing:10) {
-            Button { monitor.proxySettings=true } label: {
-                HStack(spacing: 10) {
-                    ZStack {
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .fill(Color.blue.opacity(0.14))
-                            .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Color.blue.opacity(0.26), lineWidth: 1))
-                        Image(systemName:"network").font(.system(size: 13, weight: .medium)).foregroundStyle(.blue)
-                    }.frame(width: 28, height: 28)
-                    Text("Прокси").font(.body.weight(.semibold))
-                    Spacer()
-                    let isConnected = proxy.ready && monitor.online && proxy.plan?.CommonPaused != true
-                    Text(proxy.expected.isEmpty && !proxy.paused && !proxy.busy ? "Добавить прокси" : status.0)
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(isConnected ? Color.green : status.1)
-                        .padding(.horizontal, 8).padding(.vertical, 3.5)
-                        .background((isConnected ? Color.green : Color.primary).opacity(isConnected ? 0.13 : 0.06), in: Capsule())
-                        .overlay(Capsule().strokeBorder((isConnected ? Color.green : Color.primary).opacity(isConnected ? 0.26 : 0.10), lineWidth: 1))
-                    Image(systemName:"chevron.right").font(.caption2).foregroundStyle(.secondary)
-                }.contentShape(Rectangle())
-            }.buttonStyle(.plain)
-            if !proxy.routeWarning.isEmpty {
-                Text(proxy.routeWarning).font(.caption).foregroundStyle(.orange)
-            }
-            if proxy.expected.isEmpty && !proxy.paused && !proxy.ready {
-                Divider()
-                ProxyFields(actionTitle: "Подключить", busy: proxy.busy, apply: proxy.connect)
-                if !proxy.message.isEmpty {
-                    Text(proxy.message).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
-                }
-            } else if proxy.ready {
-                Divider()
-                HStack(spacing:12) {
-                    VStack(alignment:.leading,spacing:3) {
-                        Text("Защита по IP").font(.body.weight(.medium))
-                        Text(proxy.proxyOnly ? "Guard только предупреждает о риске." : "При опасном IP Guard блокирует запросы к ИИ через прокси.")
-                            .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
+        VectraCard(padding: 12) {
+            VStack(alignment:.leading,spacing:10) {
+                VectraInteractiveRow(action: { monitor.proxySettings=true }) { hovered in
+                    HStack(spacing: 10) {
+                        VectraIconWell(symbol: "network", tint: VectraTheme.cyanLight, backgroundTint: VectraTheme.cyan, size: 28, highlighted: hovered)
+                        Text("Прокси")
+                            .font(VectraTheme.ui(13, weight: .semibold))
+                            .foregroundStyle(VectraTheme.textStrong)
+                        Spacer()
+                        let isConnected = proxy.ready && monitor.online && proxy.plan?.CommonPaused != true
+                        let isWarn = !proxy.expected.isEmpty && (!proxy.ready || !monitor.online)
+                        VectraBadge(
+                            text: proxy.expected.isEmpty && !proxy.paused && !proxy.busy ? "Добавить прокси" : status.0,
+                            accent: isConnected ? VectraTheme.teal : (isWarn ? VectraTheme.warning : VectraTheme.textMuted),
+                            textColor: isConnected ? VectraTheme.tealLight : (isWarn ? VectraTheme.warningLight : VectraTheme.textMuted),
+                            muted: !isConnected && !isWarn
+                        )
+                        Image(systemName:"chevron.right")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(hovered ? VectraTheme.cyanLight : VectraTheme.textMuted)
+                            .offset(x: hovered ? 3 : 0)
                     }
-                    Spacer(minLength:4)
-                    Toggle("Защита по IP",isOn:Binding(get:{ !proxy.proxyOnly },set:{ monitor.setProxyOnly(!$0) }))
-                        .labelsHidden().toggleStyle(.switch).controlSize(.small)
+                    .padding(.horizontal, 4)
+                    .padding(.vertical, 3)
                 }
-            } else {
-                Divider()
-                HStack {
-                    Text("Защита по IP").font(.body.weight(.medium))
-                    Spacer()
-                    Text(proxy.paused ? "На паузе" : "Неактивна").font(.caption).foregroundStyle(.secondary)
+                if !proxy.routeWarning.isEmpty {
+                    Text(proxy.routeWarning)
+                        .font(VectraTheme.ui(11, weight: .medium))
+                        .foregroundStyle(VectraTheme.warningLight)
                 }
-                Text("Блокировка по оценке IP доступна при подключённом прокси.")
-                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal:false,vertical:true)
+                if proxy.expected.isEmpty && !proxy.paused && !proxy.ready {
+                    VectraDivider()
+                    ProxyFields(actionTitle: "Подключить", busy: proxy.busy, apply: proxy.connect)
+                    if !proxy.message.isEmpty {
+                        Text(proxy.message)
+                            .font(VectraTheme.ui(11, weight: .regular))
+                            .foregroundStyle(VectraTheme.textMuted)
+                            .fixedSize(horizontal:false,vertical:true)
+                    }
+                } else if proxy.ready {
+                    VectraDivider()
+                    HStack(spacing:12) {
+                        VStack(alignment:.leading,spacing:3) {
+                            Text("Защита по IP")
+                                .font(VectraTheme.ui(12.5, weight: .semibold))
+                                .foregroundStyle(VectraTheme.textStrong)
+                            Text(proxy.proxyOnly ? "Guard только предупреждает о риске." : "При опасном IP Guard блокирует запросы к ИИ через прокси.")
+                                .font(VectraTheme.ui(11, weight: .regular))
+                                .foregroundStyle(VectraTheme.textMuted)
+                                .fixedSize(horizontal:false,vertical:true)
+                        }
+                        Spacer(minLength:4)
+                        Toggle("Защита по IP",isOn:Binding(get:{ !proxy.proxyOnly },set:{ monitor.setProxyOnly(!$0) }))
+                            .labelsHidden().toggleStyle(.switch).controlSize(.small)
+                    }
+                } else {
+                    VectraDivider()
+                    HStack {
+                        Text("Защита по IP")
+                            .font(VectraTheme.ui(12.5, weight: .semibold))
+                            .foregroundStyle(VectraTheme.textStrong)
+                        Spacer()
+                        Text(proxy.paused ? "На паузе" : "Неактивна")
+                            .font(VectraTheme.ui(11, weight: .medium))
+                            .foregroundStyle(VectraTheme.textMuted)
+                    }
+                    Text("Блокировка по оценке IP доступна при подключённом прокси.")
+                        .font(VectraTheme.ui(11, weight: .regular))
+                        .foregroundStyle(VectraTheme.textMuted)
+                        .fixedSize(horizontal:false,vertical:true)
+                }
             }
-        }.padding(12)
-         .background(Color(red: 25/255, green: 27/255, blue: 33/255),in:RoundedRectangle(cornerRadius:12, style: .continuous))
-         .overlay(RoundedRectangle(cornerRadius:12, style: .continuous).strokeBorder(Color.white.opacity(0.08), lineWidth: 1))
-
+        }
     }
 }
 
@@ -586,24 +2084,43 @@ private struct ServiceProxyEditor:View {
     @StateObject private var form = ServiceProxyForm()
     var body:some View {
         VStack(alignment:.leading,spacing:8){
-            if proxy.plan == nil {Text("На главном экране нажмите «Прокси» и подключите общий адрес.").font(.callout)}
-            else {
-                Picker("Маршрут",selection:Binding(get:{form.editing || proxy.plan?.Profiles[service] != nil},set:{individual in
-                    if individual {form.editing=true}
-                    else {form.editing=false;if proxy.plan?.Profiles[service] != nil {proxy.useCommon(service)}}
-                })){
-                    Text("Общий").tag(false);Text("Индивидуальный").tag(true)
-                }.pickerStyle(.segmented).disabled(proxy.busy)
+            if proxy.plan == nil {
+                Text("На главном экране нажмите «Прокси» и подключите общий адрес.")
+                    .font(VectraTheme.ui(11.5, weight: .regular))
+                    .foregroundStyle(VectraTheme.textMuted)
+            } else {
+                VectraSegmentedControl(
+                    options: [("Общий", false), ("Индивидуальный", true)],
+                    selection: Binding(get:{form.editing || proxy.plan?.Profiles[service] != nil}, set:{individual in
+                        if individual {form.editing=true}
+                        else {form.editing=false;if proxy.plan?.Profiles[service] != nil {proxy.useCommon(service)}}
+                    })
+                )
+                .disabled(proxy.busy)
                 if form.editing {
                     ProxyFields(endpoint: proxy.plan?.Profiles[service]?.Endpoint, actionTitle: "Проверить и применить", busy: proxy.busy) { line, scheme in
                         proxy.useIndividual(service, line: line, scheme: scheme)
                     }
                 } else {
-                    HStack{Text("IP выхода");Spacer();Text(proxy.expectedIP(service)).monospacedDigit()
-                        if proxy.plan?.Profiles[service] != nil {Button("Изменить"){form.editing=true}}
-                    }.font(.callout)
+                    HStack{
+                        Text("IP выхода")
+                            .font(VectraTheme.ui(12, weight: .regular))
+                            .foregroundStyle(VectraTheme.textMuted)
+                        Spacer()
+                        Text(proxy.expectedIP(service))
+                            .font(VectraTheme.mono(12, weight: .semibold))
+                            .foregroundStyle(VectraTheme.textStrong)
+                        if proxy.plan?.Profiles[service] != nil {
+                            Button("Изменить"){form.editing=true}
+                                .buttonStyle(VectraTonalButtonStyle(compact: true))
+                        }
+                    }
                 }
-                if !proxy.profileMessage.isEmpty {Text(proxy.profileMessage).font(.caption).foregroundStyle(.secondary)}
+                if !proxy.profileMessage.isEmpty {
+                    Text(proxy.profileMessage)
+                        .font(VectraTheme.ui(11, weight: .regular))
+                        .foregroundStyle(VectraTheme.cyanLight)
+                }
             }
         }.onAppear{proxy.profileMessage=""}.onReceive(proxy.$profileMessage){note in
             if note=="Маршрут сохранён." {form.editing=false}
