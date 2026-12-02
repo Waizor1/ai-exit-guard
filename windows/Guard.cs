@@ -3059,8 +3059,8 @@ sealed class GuardWindow : Form {
         if(res.TimedOut || res.ExitCode!=0 || !System.Net.IPAddress.TryParse(value,out ip))throw new IOException();
         return ip.ToString();
     }
-    void Connect(){
-        ConnectAsync();
+    async void Connect(){
+        await ConnectAsync();
     }
     async void ConnectWithFallbackAsync(ProxySlotsSnapshot prevSnap,bool restoreOnFailure){
         bool ok=await ConnectAsync();
