@@ -113,4 +113,29 @@ func TestValidateAntigravityScriptAndInstallPermissions(t *testing.T) {
 			}
 		}
 	}
+
+	// Valid downloaded engine must pass SHA-256 verification.
+	if gotPath, gotState, ok := antigravityDownloadedEngine(); !ok || gotPath == "" || gotState.SHA256 != state.SHA256 {
+		t.Fatalf("valid downloaded engine rejected: path=%q state=%+v ok=%v", gotPath, gotState, ok)
+	}
+
+	// Tampered script must fail closed so Guard falls back to bundled patcher.
+	scriptPath := filepath.Join(dir, "antigravity_patcher.py")
+	if err := os.WriteFile(scriptPath, append(append([]byte(nil), realScript...), []byte("\n# tampered\n")...), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, ok := antigravityDownloadedEngine(); ok {
+		t.Fatal("tampered downloaded engine was unexpectedly accepted")
+	}
+
+	// Restore valid script, then corrupt state.json SHA256 -> must fail closed.
+	if err := os.WriteFile(scriptPath, realScript, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "state.json"), []byte(`{"commit":"bad5331ba28435dd24b8d60cc032a27aa95504db"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, ok := antigravityDownloadedEngine(); ok {
+		t.Fatal("downloaded engine without SHA256 was unexpectedly accepted")
+	}
 }

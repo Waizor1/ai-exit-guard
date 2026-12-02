@@ -1,17 +1,27 @@
 use crate::countries;
 use crate::db::{is_expired_iso, GuardOrderRow};
 use crate::fulfill::{AppState, NormalizedOrderOptions, StorePurchased};
-use crate::payments::PaymentMethodInfo;
+use crate::payments::{is_valid_payment_url, PaymentMethodInfo};
 use crate::pricing::format_rub;
 use axum::{
     extract::{Path, Query, State},
-    http::StatusCode,
-    response::{Html, IntoResponse, Redirect},
+    http::{header, HeaderMap, HeaderValue, StatusCode},
+    response::{Html, IntoResponse, Redirect, Response},
     Json,
 };
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
+
+fn with_sensitive_headers(mut resp: Response) -> Response {
+    let headers = resp.headers_mut();
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    resp
+}
 
 #[derive(Debug, Deserialize)]
 pub struct StartPaymentRequest {
@@ -98,7 +108,9 @@ pub async fn checkout_page(
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
         {
-            return (StatusCode::BAD_REQUEST, Html(render_not_found_html(&order_id))).into_response();
+            return with_sensitive_headers(
+                (StatusCode::BAD_REQUEST, Html(render_not_found_html(&order_id))).into_response(),
+            );
         }
         let mut target = format!("{}/{order_id}", base.trim_end_matches('/'));
         let mut qs = Vec::new();
@@ -115,41 +127,16 @@ pub async fn checkout_page(
             target.push('?');
             target.push_str(&qs.join("&"));
         }
-        return Redirect::temporary(&target).into_response();
+        return with_sensitive_headers(Redirect::temporary(&target).into_response());
     }
 
     let Some(mut order) = state.db.get_guard_order(&order_id).await.ok().flatten() else {
-        return (
-            StatusCode::NOT_FOUND,
-            Html(render_not_found_html(&order_id)),
-        )
-            .into_response();
-    };
-
-    if order.state == "awaiting_payment" && order.provider_payment_id.is_some() {
-        if let Ok(updated) = state.poll_payment_and_maybe_fulfill(&order).await {
-            order = updated;
-        }
-    }
-
-    if order.state == "awaiting_payment" && is_expired_iso(&order.expires_at) {
-        let _ = state.db.mark_order_expired(&order.order_id).await;
-        order.state = "expired".to_string();
-    }
-
-    let html = render_checkout_html(&state, &order);
-    (StatusCode::OK, Html(html)).into_response()
-}
-
-/// JSON checkout state consumed by the flagship React checkout at `https://pay.vectra-pro.net/guard/{orderId}`.
-pub async fn checkout_info(
-    State(state): State<AppState>,
-    Path(order_id): Path<String>,
-) -> impl IntoResponse {
-    let Some(mut order) = state.db.get_guard_order(&order_id).await.ok().flatten() else {
-        return (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({"error": "order_not_found"})),
+        return with_sensitive_headers(
+            (
+                StatusCode::NOT_FOUND,
+                Html(render_not_found_html(&order_id)),
+            )
+                .into_response(),
         );
     };
 
@@ -160,8 +147,53 @@ pub async fn checkout_info(
     }
 
     if order.state == "awaiting_payment" && is_expired_iso(&order.expires_at) {
-        let _ = state.db.mark_order_expired(&order.order_id).await;
-        order.state = "expired".to_string();
+        match state.db.mark_order_expired(&order.order_id).await {
+            Ok(true) => order.state = "expired".to_string(),
+            _ => {
+                if let Ok(Some(fresh)) = state.db.get_guard_order(&order.order_id).await {
+                    order = fresh;
+                }
+            }
+        }
+    }
+
+    let html = render_checkout_html(&state, &order);
+    with_sensitive_headers((StatusCode::OK, Html(html)).into_response())
+}
+
+/// JSON checkout state consumed by the flagship React checkout at `https://pay.vectra-pro.net/guard/{orderId}`.
+/// For Vectra ID-owned orders, `item` is always omitted from this unauthenticated browser endpoint
+/// (the browser displays "Доставлено в AI Exit Guard" while the signed-in desktop app polls `get_order`).
+pub async fn checkout_info(
+    State(state): State<AppState>,
+    _headers: HeaderMap,
+    Path(order_id): Path<String>,
+) -> impl IntoResponse {
+    let Some(mut order) = state.db.get_guard_order(&order_id).await.ok().flatten() else {
+        return with_sensitive_headers(
+            (
+                StatusCode::NOT_FOUND,
+                Json(serde_json::json!({"error": "order_not_found"})),
+            )
+                .into_response(),
+        );
+    };
+
+    if order.state == "awaiting_payment" && order.provider_payment_id.is_some() {
+        if let Ok(updated) = state.poll_payment_and_maybe_fulfill(&order).await {
+            order = updated;
+        }
+    }
+
+    if order.state == "awaiting_payment" && is_expired_iso(&order.expires_at) {
+        match state.db.mark_order_expired(&order.order_id).await {
+            Ok(true) => order.state = "expired".to_string(),
+            _ => {
+                if let Ok(Some(fresh)) = state.db.get_guard_order(&order.order_id).await {
+                    order = fresh;
+                }
+            }
+        }
     }
 
     let (title, subtitle) = describe_order(&order);
@@ -180,32 +212,47 @@ pub async fn checkout_info(
         .collect::<String>()
         .to_ascii_uppercase();
     let methods = state.payments.enabled_methods_for_amount(order.amount_rub);
-    let item = if order.state == "fulfilled" {
+    // Never expose decrypted credentials on unauthenticated browser checkout_info for orders
+    // created by an authenticated Vectra ID desktop client (desktop polls GET /orders/{id} with Bearer).
+    // Guest-created orders keep checkout delivery intact even if the browser later ran /bind-user.
+    let item = if order.state == "fulfilled" && order.created_with_auth == 0 {
         state.decrypt_delivered_item(&order).ok().flatten()
     } else {
         None
     };
+    // Map internal fulfillment/review states to the public checkout state contract
+    // expected by GuardCheckoutApp.tsx (`awaiting_payment` | `paid` | `fulfilled` | `expired` | `failed`).
+    let public_state = match order.state.as_str() {
+        "paid_pending_fulfillment" | "fulfilling" => "paid".to_string(),
+        "needs_review" | "error" => "failed".to_string(),
+        other => other.to_string(),
+    };
 
-    (
-        StatusCode::OK,
-        Json(serde_json::to_value(CheckoutInfoResponse {
-            order_id: order.order_id,
-            short_code,
-            product_id: order.product_id,
-            title,
-            subtitle,
-            country: country_ru,
-            country_iso2: opts.country_iso2,
-            months: opts.months,
-            amount_rub: order.amount_rub,
-            state: order.state,
-            expires_at: order.expires_at,
-            remaining_secs,
-            dry_run: state.cfg.dry_run,
-            methods,
-            item,
-        })
-        .unwrap_or_default()),
+    with_sensitive_headers(
+        (
+            StatusCode::OK,
+            Json(
+                serde_json::to_value(CheckoutInfoResponse {
+                    order_id: order.order_id,
+                    short_code,
+                    product_id: order.product_id,
+                    title,
+                    subtitle,
+                    country: country_ru,
+                    country_iso2: opts.country_iso2,
+                    months: opts.months,
+                    amount_rub: order.amount_rub,
+                    state: public_state,
+                    expires_at: order.expires_at,
+                    remaining_secs,
+                    dry_run: state.cfg.dry_run,
+                    methods,
+                    item,
+                })
+                .unwrap_or_default(),
+            ),
+        )
+            .into_response(),
     )
 }
 
@@ -237,7 +284,25 @@ pub async fn start_payment(
     }
 
     if is_expired_iso(&order.expires_at) {
-        let _ = state.db.mark_order_expired(&order.order_id).await;
+        let expired_now = state
+            .db
+            .mark_order_expired(&order.order_id)
+            .await
+            .unwrap_or(false);
+        if !expired_now {
+            if let Ok(Some(fresh)) = state.db.get_guard_order(&order.order_id).await {
+                if fresh.state != "expired" {
+                    return (
+                        StatusCode::CONFLICT,
+                        Json(StartPaymentResponse {
+                            ok: false,
+                            payment_url: None,
+                            error: Some("Этот заказ уже оплачен или истёк.".into()),
+                        }),
+                    );
+                }
+            }
+        }
         return (
             StatusCode::GONE,
             Json(StartPaymentResponse {
@@ -263,21 +328,24 @@ pub async fn start_payment(
         );
     }
 
-    // Reuse existing active payment URL only if the exact same primary provider matches.
+    // Reuse existing active payment URL whenever the already-attached provider is part of the
+    // failover chain for the requested method (prevents duplicate provider sessions after failover).
     let chain = state
         .payments
         .provider_chain_for_method(&req.provider, order.amount_rub);
-    if let Some(first_provider) = chain.first().copied() {
-        if order.payment_provider.as_deref() == Some(first_provider) {
+    if let Some(existing_provider) = order.payment_provider.as_deref() {
+        if chain.contains(&existing_provider) {
             if let Some(existing_url) = order.provider_payment_url.as_deref() {
-                return (
-                    StatusCode::OK,
-                    Json(StartPaymentResponse {
-                        ok: true,
-                        payment_url: Some(existing_url.to_string()),
-                        error: None,
-                    }),
-                );
+                if is_valid_payment_url(existing_url, state.cfg.dry_run) {
+                    return (
+                        StatusCode::OK,
+                        Json(StartPaymentResponse {
+                            ok: true,
+                            payment_url: Some(existing_url.to_string()),
+                            error: None,
+                        }),
+                    );
+                }
             }
         }
     }
@@ -299,6 +367,24 @@ pub async fn start_payment(
         .await
     {
         Ok(created) => {
+            if !is_valid_payment_url(&created.payment_url, state.cfg.dry_run) {
+                warn!(
+                    order_id = %order.order_id,
+                    provider = %created.provider,
+                    "refusing to store or redirect to invalid payment_url scheme"
+                );
+                return (
+                    StatusCode::BAD_GATEWAY,
+                    Json(StartPaymentResponse {
+                        ok: false,
+                        payment_url: None,
+                        error: Some(
+                            "Платёжный шлюз вернул некорректную ссылку. Попробуйте другой способ оплаты."
+                                .into(),
+                        ),
+                    }),
+                );
+            }
             match state
                 .db
                 .attach_payment_session(
@@ -631,27 +717,34 @@ function addCred(host, label, value) {{
 
 async function pollStatus() {{
   try {{
-    const res = await fetch('/v1/guard/orders/' + ORDER_ID, {{ headers: {{ 'Accept': 'application/json' }} }});
+    const res = await fetch('/v1/guard/checkout/' + ORDER_ID + '/info', {{ headers: {{ 'Accept': 'application/json' }} }});
     const data = await res.json();
-    if (data.state === 'paid' && data.item) {{
+    if (data.state === 'fulfilled') {{
       document.getElementById('pay-panel').classList.add('hidden');
       document.getElementById('pending-panel').classList.add('hidden');
       document.getElementById('done-panel').classList.remove('hidden');
       const host = document.getElementById('creds-host');
       host.innerHTML = '';
-      const it = data.item;
-      addCred(host, 'Строка прокси', it.proxyLine);
-      addCred(host, 'Номер карты', it.cardNumber);
-      addCred(host, 'Срок / CVC', it.cardExp ? (it.cardExp + (it.cardCvc ? ' · ' + it.cardCvc : '')) : '');
-      addCred(host, 'Billing Address', it.billingAddress);
-      addCred(host, 'Почта / Логин', it.accountEmail);
-      addCred(host, 'Пароль', it.accountPass);
+      if (data.item) {{
+        const it = data.item;
+        addCred(host, 'Строка прокси', it.proxyLine);
+        addCred(host, 'Номер карты', it.cardNumber);
+        addCred(host, 'Срок / CVC', it.cardExp ? (it.cardExp + (it.cardCvc ? ' · ' + it.cardCvc : '')) : '');
+        addCred(host, 'Billing Address', it.billingAddress);
+        addCred(host, 'Почта / Логин', it.accountEmail);
+        addCred(host, 'Пароль', it.accountPass);
+      }} else {{
+        const note = document.createElement('p');
+        note.className = 'status-box ok';
+        note.textContent = 'Доставлено в AI Exit Guard.';
+        host.appendChild(note);
+      }}
       return;
     }}
-    if (data.state === 'expired' || data.state === 'error') {{
+    if (data.state === 'expired' || data.state === 'failed' || data.state === 'needs_review' || data.state === 'error') {{
       document.getElementById('pay-panel').classList.add('hidden');
       document.getElementById('pending-panel').classList.remove('hidden');
-      document.querySelector('#pending-panel .status-box').textContent = data.detail || 'Заказ закрыт.';
+      document.querySelector('#pending-panel .status-box').textContent = data.state === 'expired' ? 'Время оплаты истекло.' : 'Заказ закрыт.';
       return;
     }}
   }} catch (_) {{}}

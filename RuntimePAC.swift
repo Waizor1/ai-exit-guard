@@ -14,11 +14,66 @@ enum RuntimePAC {
         let name=primaryInterface()
         return name.hasPrefix("utun") || name.hasPrefix("ppp") || name.hasPrefix("ipsec")
     }
+    private static let cacheLock = NSLock()
+    private static var cachedTunnelPrimary = false
+    private static var cachedTunnelInterface = ""
+    private static var cachedTunnelCheckedAt = Date.distantPast
+    private static var tunnelCheckInFlight = false
+    private static let tunnelCacheTTL: TimeInterval = 8
+
     static func isTunnelPrimary()->Bool {
         guard let store=SCDynamicStoreCreate(nil,"AI Exit Guard" as CFString,nil,nil),
               let global=SCDynamicStoreCopyValue(store,"State:/Network/Global/IPv4" as CFString) as? [String:Any],
-              let name=global["PrimaryInterface"] as? String else{return false}
-        guard name.hasPrefix("utun") else{return false}
+              let name=global["PrimaryInterface"] as? String else{
+            cacheLock.lock()
+            cachedTunnelPrimary = false
+            cachedTunnelInterface = ""
+            cachedTunnelCheckedAt = Date()
+            cacheLock.unlock()
+            return false
+        }
+        guard name.hasPrefix("utun") else {
+            cacheLock.lock()
+            cachedTunnelPrimary = false
+            cachedTunnelInterface = name
+            cachedTunnelCheckedAt = Date()
+            cacheLock.unlock()
+            return false
+        }
+        let now = Date()
+        cacheLock.lock()
+        let sameIface = cachedTunnelInterface == name
+        let fresh = sameIface && now.timeIntervalSince(cachedTunnelCheckedAt) < tunnelCacheTTL
+        let cached = sameIface ? cachedTunnelPrimary : false
+        let shouldRefresh = !fresh && !tunnelCheckInFlight
+        if shouldRefresh { tunnelCheckInFlight = true }
+        cacheLock.unlock()
+
+        if shouldRefresh {
+            if Thread.isMainThread {
+                DispatchQueue.global(qos: .utility).async {
+                    let result = queryTunnelPrimary(interface: name)
+                    cacheLock.lock()
+                    cachedTunnelPrimary = result
+                    cachedTunnelInterface = name
+                    cachedTunnelCheckedAt = Date()
+                    tunnelCheckInFlight = false
+                    cacheLock.unlock()
+                }
+            } else {
+                let result = queryTunnelPrimary(interface: name)
+                cacheLock.lock()
+                cachedTunnelPrimary = result
+                cachedTunnelInterface = name
+                cachedTunnelCheckedAt = Date()
+                tunnelCheckInFlight = false
+                cacheLock.unlock()
+                return result
+            }
+        }
+        return cached
+    }
+    private static func queryTunnelPrimary(interface name: String) -> Bool {
         let list=scutil(["--nc","list"])
         guard let entry=list.split(separator:"\n").first(where:{$0.contains("(Connected)") && $0.contains("[VPN:su.ffg.happ]")}),
               let id=entry.split(whereSeparator:{$0.isWhitespace}).first(where:{UUID(uuidString:String($0)) != nil}) else{return false}
@@ -29,8 +84,37 @@ enum RuntimePAC {
     private static func scutil(_ args:[String])->String {
         let p=Process(),out=Pipe();p.executableURL=URL(fileURLWithPath:"/usr/sbin/scutil");p.arguments=args
         p.standardOutput=out;p.standardError=FileHandle.nullDevice
+        let done=DispatchSemaphore(value:0)
+        p.terminationHandler={ _ in done.signal() }
         guard (try? p.run()) != nil else{return ""}
-        let data=out.fileHandleForReading.readDataToEndOfFile();p.waitUntilExit()
+        let readGroup=DispatchGroup()
+        let dataLock=NSLock()
+        var collected=Data()
+        readGroup.enter()
+        DispatchQueue.global(qos:.utility).async {
+            let chunk=out.fileHandleForReading.readDataToEndOfFile()
+            try? out.fileHandleForReading.close()
+            dataLock.lock()
+            collected=chunk
+            dataLock.unlock()
+            readGroup.leave()
+        }
+        var timedOut=false
+        if done.wait(timeout:.now()+5) == .timedOut {
+            timedOut=true
+            if p.isRunning {
+                p.terminate()
+                if done.wait(timeout:.now()+1) == .timedOut && p.isRunning {
+                    Darwin.kill(p.processIdentifier,SIGKILL)
+                    _ = done.wait(timeout:.now()+1)
+                }
+            }
+        }
+        _ = readGroup.wait(timeout:.now()+2)
+        guard !timedOut else {return ""}
+        dataLock.lock()
+        let data=collected
+        dataLock.unlock()
         return String(data:data,encoding:.utf8) ?? ""
     }
     private static func applied(_ token:String)->Bool {

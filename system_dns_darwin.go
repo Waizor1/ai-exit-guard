@@ -210,21 +210,28 @@ func (r *dotResolver) probeAll(parent context.Context) (bool, string) {
 	}
 	wg.Wait()
 	var healthy []probeResult
-	for _, res := range results {
+	healthyIdx := make([]bool, len(r.upstreams))
+	for i, res := range results {
 		if res.ok {
 			healthy = append(healthy, res)
+			healthyIdx[i] = true
 		}
 	}
 	sort.Slice(healthy, func(i, j int) bool { return healthy[i].latency < healthy[j].latency })
-	ordered := make([]dotUpstream, len(healthy))
-	for i, h := range healthy {
-		ordered[i] = h.upstream
+	ordered := make([]dotUpstream, 0, len(r.upstreams))
+	for _, h := range healthy {
+		ordered = append(ordered, h.upstream)
+	}
+	for i, u := range r.upstreams {
+		if !healthyIdx[i] {
+			ordered = append(ordered, u)
+		}
 	}
 	r.ranked.Store(&ordered)
-	if len(ordered) == 0 {
+	if len(healthy) == 0 {
 		return false, ""
 	}
-	return true, ordered[0].label
+	return true, healthy[0].upstream.label
 }
 
 func (r *dotResolver) lookupCache(key dotCacheKey, txid []byte) []byte {

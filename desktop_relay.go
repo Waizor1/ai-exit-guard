@@ -173,19 +173,100 @@ func resultIncomplete(r result, service string) bool {
 	return !valid(r.Trust)
 }
 
+func hostsForService(service string) []string {
+	if service == "Antigravity" {
+		return []string{googleHost}
+	}
+	var group []string
+	for _, t := range targets {
+		if serviceForHost(t.host) == service {
+			group = append(group, t.host)
+		}
+	}
+	return group
+}
+
+func tryRenewDesktopService(c desktopConfig, service string, rows map[string]result, countries map[string]string, relay *serviceRelay, state map[string]desktopRoute, output io.Writer, now time.Time) bool {
+	if c.ProxyOnly || service == "" {
+		return false
+	}
+	if _, active := c.activeEndpoint(service); !active {
+		return false
+	}
+	group := hostsForService(service)
+	if len(group) == 0 {
+		return false
+	}
+	until := now.Add(maxLease)
+	var ip, country, traceCountry, network, trust, risk, detail, riskDetail, infoDetail string
+	for _, host := range group {
+		hr, ok := rows[host]
+		if !ok || c.refusal(hr, countries, now) != "" {
+			return false
+		}
+		checked, err := time.Parse(time.RFC3339, hr.Checked)
+		if err != nil || checked.After(now) || !checked.Add(maxLease).After(now) {
+			return false
+		}
+		if end := checked.Add(maxLease); end.Before(until) {
+			until = end
+		}
+		mIP, mCountry, mTrace, mNet, mTrust, mRisk := routeMeta(hr)
+		if ip == "" && mIP != "" {
+			ip = mIP
+		}
+		if country == "" && mCountry != "" {
+			country = mCountry
+		}
+		if traceCountry == "" && mTrace != "" {
+			traceCountry = mTrace
+		}
+		if network == "" && mNet != "" {
+			network = mNet
+		}
+		if trust == "" && mTrust != "" {
+			trust = mTrust
+		}
+		if risk == "" && mRisk != "" {
+			risk = mRisk
+		}
+		if detail == "" && hr.Detail != "" {
+			detail = hr.Detail
+		}
+		if riskDetail == "" && hr.RiskDetail != "" {
+			riskDetail = hr.RiskDetail
+		}
+		if infoDetail == "" && hr.InfoDetail != "" {
+			infoDetail = hr.InfoDetail
+		}
+	}
+	if relay.control(fmt.Sprintf("%s %d", service, until.Unix())) == "OPEN" {
+		open := desktopRoute{Until: until.Unix(), IP: ip, Country: country, TraceCountry: traceCountry, Network: network, Trust: trust, Risk: risk, Detail: detail, RiskDetail: riskDetail, InfoDetail: infoDetail}
+		if state[service] != open {
+			state[service] = open
+			c.report(output, state)
+		}
+		return true
+	}
+	return false
+}
+
 func refreshDesktop(ctx context.Context, c desktopConfig, relay *serviceRelay, countries map[string]string, state map[string]desktopRoute, output io.Writer) {
 	refreshDesktopWithCache(ctx, c, relay, countries, state, output, nil, false)
 }
 
 func refreshDesktopWithCache(ctx context.Context, c desktopConfig, relay *serviceRelay, countries map[string]string, state map[string]desktopRoute, output io.Writer, cache *reputationCache, forceReputation bool) bool {
+	ctx, cancel := context.WithTimeout(ctx, monitorCycleTimeout)
+	defer cancel()
 	rows := map[string]result{}
 	collectPlanWithCache(ctx, c.proxyPlan, cache, forceReputation, func(r result) error {
 		service := serviceForHost(r.Host)
 		rows[r.Host] = r
+		now := time.Now()
 		// Some checks emit an initial measurement before reputation is available.
 		// A changed exit or a red reading must revoke the *previous* lease now.
-		reason := c.refusal(r, countries, time.Now())
-		if !c.ProxyOnly && reason != "" && !c.temporaryReading(r, service, countries, time.Now()) {
+		reason := c.refusal(r, countries, now)
+		if !c.ProxyOnly && reason != "" && !c.temporaryReading(r, service, countries, now) {
 			relay.control(service + " 0")
 			ip, country, traceCountry, network, trust, risk := routeMeta(r)
 			closed := desktopRoute{Reason: reason, HighRisk: c.highRisk(r, countries), IP: ip, Country: country, TraceCountry: traceCountry, Network: network, Trust: trust, Risk: risk, Detail: r.Detail, RiskDetail: r.RiskDetail, InfoDetail: r.InfoDetail}
@@ -193,6 +274,12 @@ func refreshDesktopWithCache(ctx context.Context, c desktopConfig, relay *servic
 				state[service] = closed
 				c.report(output, state)
 			}
+			return nil
+		}
+		// Renew a healthy service's lease as soon as all of its hosts pass,
+		// without waiting for unrelated slow or stalled services to finish.
+		if reason == "" {
+			tryRenewDesktopService(c, service, rows, countries, relay, state, output, now)
 		}
 		return nil
 	})
@@ -206,16 +293,7 @@ func refreshDesktopWithCache(ctx context.Context, c desktopConfig, relay *servic
 			state[service] = desktopRoute{Reason: "Общий прокси на паузе."}
 			continue
 		}
-		var group []string
-		if service == "Antigravity" {
-			group = []string{googleHost}
-		} else {
-			for _, t := range targets {
-				if serviceForHost(t.host) == service {
-					group = append(group, t.host)
-				}
-			}
-		}
+		group := hostsForService(service)
 		now := time.Now()
 		until := now.Add(maxLease)
 		reason := ""
@@ -400,6 +478,7 @@ func desktopRelay(parent context.Context, input io.Reader, output io.Writer) int
 	}
 	fmt.Fprintln(output, "READY")
 	cache := defaultReputationCache()
+	const maxAdvisoryRetries = 3
 	retryDelays := []time.Duration{5 * time.Second, 15 * time.Second, 30 * time.Second, 60 * time.Second}
 	retryIdx := 0
 	manual := false
@@ -432,6 +511,11 @@ func desktopRelay(parent context.Context, input io.Reader, output io.Writer) int
 			manual = false
 		}
 		if incomplete {
+			if c.ProxyOnly && retryIdx >= maxAdvisoryRetries {
+				retryIdx = 0
+				waitingForCheck = true
+				continue
+			}
 			delay := retryDelays[min(retryIdx, len(retryDelays)-1)]
 			retryIdx++
 			if !c.ProxyOnly {

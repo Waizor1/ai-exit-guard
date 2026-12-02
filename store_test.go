@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strings"
 	"testing"
 )
 
@@ -160,5 +161,49 @@ func TestReadArgOrStdin(t *testing.T) {
 	}
 	if direct := string(readArgOrStdin(`{"ok":true}`)); direct != `{"ok":true}` {
 		t.Fatalf("readArgOrStdin(literal) = %q", direct)
+	}
+}
+
+func TestStoreIDValidationAndIdempotent5xxFailover(t *testing.T) {
+	for _, valid := range []string{"ord_123", "550e8400-e29b-41d4-a716-446655440000", "A-Z_0-9"} {
+		if !isValidStoreID(valid) {
+			t.Errorf("isValidStoreID(%q) = false, want true", valid)
+		}
+	}
+	for _, bad := range []string{"", "../admin", "ord/123", "ord.123", "ord%2f1", "a b", "ord?x=1", strings.Repeat("a", 129)} {
+		if isValidStoreID(bad) {
+			t.Errorf("isValidStoreID(%q) = true, want false", bad)
+		}
+		if rep := storePollOrder(context.Background(), bad); rep.Rc == 0 || rep.State != "error" {
+			t.Errorf("storePollOrder(%q) unexpectedly accepted: %+v", bad, rep)
+		}
+		if rep := storeAuthPoll(context.Background(), bad); rep.Rc == 0 || rep.State != "error" {
+			t.Errorf("storeAuthPoll(%q) unexpectedly accepted: %+v", bad, rep)
+		}
+	}
+
+	var fallbackHits int
+	srv500 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte(`{"detail":"err"}`))
+	}))
+	defer srv500.Close()
+	srvOK := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fallbackHits++
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer srvOK.Close()
+
+	// GET fails over on 5xx.
+	status, _, err := storeDoRequestWithURLs(context.Background(), []string{srv500.URL, srvOK.URL}, http.MethodGet, "/catalog", nil, 0)
+	if err != nil || status != http.StatusOK || fallbackHits != 1 {
+		t.Fatalf("GET 5xx failover failed: status=%d hits=%d err=%v", status, fallbackHits, err)
+	}
+	// POST MUST NOT fail over on 5xx (non-idempotent).
+	fallbackHits = 0
+	status, _, err = storeDoRequestWithURLs(context.Background(), []string{srv500.URL, srvOK.URL}, http.MethodPost, "/orders", []byte(`{}`), 0)
+	if err != nil || status != http.StatusInternalServerError || fallbackHits != 0 {
+		t.Fatalf("POST unexpectedly retried on 5xx: status=%d hits=%d err=%v", status, fallbackHits, err)
 	}
 }

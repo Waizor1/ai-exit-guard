@@ -27,10 +27,25 @@ type precheckRequest struct {
 }
 
 type precheckServiceResult struct {
-	Status  string `json:"status"` // "ok" | "fail" | "changed" | "inconsistent"
+	Status  string `json:"status"` // "ok" | "fail" | "changed" | "inconsistent" | "unsupported"
 	IP      string `json:"ip,omitempty"`
 	Country string `json:"country,omitempty"`
 	Detail  string `json:"detail,omitempty"`
+}
+
+var (
+	precheckCountriesOnce sync.Once
+	precheckCountries     map[string]string
+)
+
+func loadPrecheckCountries() map[string]string {
+	precheckCountriesOnce.Do(func() {
+		var m map[string]string
+		if json.Unmarshal(regionData, &m) == nil {
+			precheckCountries = m
+		}
+	})
+	return precheckCountries
 }
 
 type precheckReport struct {
@@ -104,16 +119,22 @@ func summarizePrecheck(measurements map[string][]profileMeasurement, expected st
 	report := precheckReport{
 		Services: make(map[string]precheckServiceResult, len(services)),
 	}
+	countries := loadPrecheckCountries()
 	okCount := 0
 	for _, name := range services {
 		res := summarizeProfile(measurements[name], expected)
 		svc := precheckServiceResult{Status: "fail"}
 		switch res.Status {
 		case "ok":
-			svc.Status = "ok"
 			svc.IP = res.IP
 			svc.Country = res.Country
-			okCount++
+			if len(countries) > 0 && !isProtectedCountry(name, res.Country, countries) {
+				svc.Status = "unsupported"
+				svc.Detail = "страна не поддерживается"
+			} else {
+				svc.Status = "ok"
+				okCount++
+			}
 		case "changed":
 			svc.Status = "changed"
 			svc.IP = res.IP
@@ -133,7 +154,7 @@ func summarizePrecheck(measurements map[string][]profileMeasurement, expected st
 	default:
 		report.Status = "fail"
 	}
-	for _, want := range []string{"ok", "changed"} {
+	for _, want := range []string{"ok", "unsupported", "changed"} {
 		for _, name := range services {
 			svc := report.Services[name]
 			if svc.Status == want && svc.IP != "" {

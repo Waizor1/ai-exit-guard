@@ -7,7 +7,7 @@ import SystemConfiguration
 struct ProxyEndpoint: Codable,Equatable {
     var Scheme:String, Host:String, Port:Int, User:String, Password:String
 
-    var endpointKey: String { "\(Host.lowercased()):\(Port)" }
+    var endpointKey: String { "\(Scheme.lowercased())://\(Host.lowercased()):\(Port)" }
 
     // URLComponents' userinfo setters differ across Foundation versions for ':'.
     // Encode each credential as a single URI component on every supported macOS.
@@ -16,23 +16,86 @@ struct ProxyEndpoint: Codable,Equatable {
         return text.addingPercentEncoding(withAllowedCharacters: safe) ?? ""
     }
 
+    private static func escapeUserinfoComponent(_ text: String) -> String {
+        let bytes = Array(text.utf8)
+        var out = ""
+        out.reserveCapacity(bytes.count)
+        let hex: (UInt8) -> Bool = { b in
+            (b >= 48 && b <= 57) || (b >= 65 && b <= 70) || (b >= 97 && b <= 102)
+        }
+        let unreserved: (UInt8) -> Bool = { b in
+            (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+            || b == 45 || b == 46 || b == 95 || b == 126
+        }
+        var i = 0
+        while i < bytes.count {
+            let b = bytes[i]
+            if b == 37, i + 2 < bytes.count, hex(bytes[i + 1]), hex(bytes[i + 2]) {
+                out.append(Character(UnicodeScalar(b)))
+                out.append(Character(UnicodeScalar(bytes[i + 1])))
+                out.append(Character(UnicodeScalar(bytes[i + 2])))
+                i += 3
+                continue
+            }
+            if unreserved(b) {
+                out.append(Character(UnicodeScalar(b)))
+            } else {
+                out.append(String(format: "%%%02X", b))
+            }
+            i += 1
+        }
+        return out
+    }
+
     init(_ line:String, scheme:String) throws {
         let raw=line.trimmingCharacters(in:.whitespacesAndNewlines)
         var value=raw
-        if !raw.contains("://") && !raw.contains("@") {
+        if !raw.contains("://") && !raw.hasPrefix("[") {
             let parts=raw.split(separator:":",maxSplits:3,omittingEmptySubsequences:false)
-            if parts.count==4,let port=Int(parts[1]), (1...65535).contains(port), !parts[0].contains("[") {
+            if parts.count==4,
+               !parts[0].contains("@"), !parts[0].contains("["), !parts[0].contains("/"),
+               let port=Int(parts[1]), (1...65535).contains(port),
+               (!raw.contains("@") || !parts[2].contains("@")) {
+                let u = String(parts[2])
+                let pw = String(parts[3])
+                if u.isEmpty && !pw.isEmpty {
+                    throw ProxyIssue("Укажите логин прокси вместе с паролем.")
+                }
                 var c=URLComponents()
-                c.scheme=scheme;c.host=String(parts[0]);c.port=port;c.percentEncodedUser=Self.credential(String(parts[2]));c.percentEncodedPassword=Self.credential(String(parts[3]))
+                c.scheme=scheme;c.host=String(parts[0]);c.port=port
+                if !u.isEmpty || !pw.isEmpty { c.percentEncodedUser=Self.credential(u) }
+                if !pw.isEmpty { c.percentEncodedPassword=Self.credential(pw) }
                 value=c.string ?? ""
             }
         }
         if !value.contains("://"){value=scheme+"://"+value}
+        if let schemeRange = value.range(of: "://") {
+            let protoPart = String(value[..<schemeRange.lowerBound])
+            let remainder = String(value[schemeRange.upperBound...])
+            if let atIdx = remainder.lastIndex(of: "@") {
+                let userinfo = String(remainder[..<atIdx])
+                let hostPort = String(remainder[remainder.index(after: atIdx)...])
+                let encodedUserinfo: String
+                if let colonIdx = userinfo.firstIndex(of: ":") {
+                    let uPart = String(userinfo[..<colonIdx])
+                    let pPart = String(userinfo[userinfo.index(after: colonIdx)...])
+                    encodedUserinfo = Self.escapeUserinfoComponent(uPart) + ":" + Self.escapeUserinfoComponent(pPart)
+                } else {
+                    encodedUserinfo = Self.escapeUserinfoComponent(userinfo)
+                }
+                value = "\(protoPart)://\(encodedUserinfo)@\(hostPort)"
+            }
+        }
         guard raw.utf8.count<=4096, let c=URLComponents(string:value),let h=c.host,!h.isEmpty,
               let p=c.port,(1...65535).contains(p),let proto=c.scheme?.lowercased(),
               ["http","https","socks5","socks5h"].contains(proto),c.path.isEmpty || c.path=="/",
               c.query==nil,c.fragment==nil else {throw ProxyIssue("Вставьте строку логин:пароль@адрес:порт или адрес:порт:логин:пароль.")}
-        Scheme=proto=="socks5h" ? "socks5":proto;Host=h.trimmingCharacters(in:CharacterSet(charactersIn:"[]"));Port=p;User=c.percentEncodedUser?.removingPercentEncoding ?? "";Password=c.percentEncodedPassword?.removingPercentEncoding ?? ""
+        let decodedUser = c.percentEncodedUser?.removingPercentEncoding ?? ""
+        let decodedPass = c.percentEncodedPassword?.removingPercentEncoding ?? ""
+        if decodedUser.isEmpty && !decodedPass.isEmpty {
+            throw ProxyIssue("Укажите логин прокси вместе с паролем.")
+        }
+        Scheme=proto=="socks5h" ? "socks5":proto;Host=h.trimmingCharacters(in:CharacterSet(charactersIn:"[]"));Port=p;User=decodedUser;Password=decodedPass
     }
 }
 struct ProxyIssue:LocalizedError {
@@ -79,13 +142,17 @@ struct SavedProxy:Codable,Identifiable {
     }
     var connectionLine:String {
         let ep=plan.Common
+        if let built = try? ProxyInput(ep).connectionLine() {
+            return built
+        }
         var c=URLComponents()
         c.scheme=ep.Scheme
-        c.host=ep.Host
+        c.percentEncodedHost = ep.Host.contains(":") ? "[\(ep.Host)]" : ep.Host
         c.port=ep.Port
         if !ep.User.isEmpty || !ep.Password.isEmpty { c.percentEncodedUser=ProxyEndpoint.credential(ep.User) }
         if !ep.Password.isEmpty { c.percentEncodedPassword=ProxyEndpoint.credential(ep.Password) }
-        return c.string ?? "\(ep.Scheme)://\(ep.Host):\(ep.Port)"
+        let bracketedHost = ep.Host.contains(":") ? "[\(ep.Host)]" : ep.Host
+        return c.string ?? "\(ep.Scheme)://\(bracketedHost):\(ep.Port)"
     }
 }
 struct ProxyLibrary:Codable {
@@ -195,6 +262,21 @@ struct ProxyPrecheckResult: Codable, Equatable {
             }
             return parts.isEmpty ? "Частично доступен" : parts.joined(separator: " · ")
         default:
+            if services.values.contains(where: { $0.status == "unsupported" }) {
+                return effectiveCountry.isEmpty
+                    ? "✕ Страна не поддерживается"
+                    : "✕ Страна не поддерживается (\(effectiveCountry))"
+            }
+            if services.values.contains(where: { $0.status == "changed" }) {
+                return "! Сменился IP"
+            }
+            if services.values.contains(where: { $0.status == "inconsistent" }) {
+                return "! Выходы различаются"
+            }
+            if let detail = ProxyClient.services.compactMap({ serviceResult($0)?.detail }).first(where: { !$0.isEmpty }) {
+                let cap = detail.prefix(1).uppercased() + detail.dropFirst()
+                return "✕ \(cap)"
+            }
             return "✕ Недоступен"
         }
     }
@@ -208,8 +290,13 @@ struct ProxyPrecheckResult: Codable, Equatable {
             return "! Сменился IP"
         case "inconsistent":
             return "! Выходы различаются"
+        case "unsupported":
+            return "✕ Страна не поддерживается"
         default:
-            if let d = item.detail, !d.isEmpty { return "✕ \(d)" }
+            if let d = item.detail, !d.isEmpty {
+                let cap = d.prefix(1).uppercased() + d.dropFirst()
+                return "✕ \(cap)"
+            }
             return "✕ Недоступен"
         }
     }
@@ -220,8 +307,11 @@ struct ProxyPrecheckResult: Codable, Equatable {
         case "ok": return "\(service) ✓"
         case "changed": return "IP изменился"
         case "inconsistent": return "Выходы различаются"
+        case "unsupported": return "Страна не поддерживается"
         default:
-            if let d = item.detail, !d.isEmpty { return d }
+            if let d = item.detail, !d.isEmpty {
+                return d.prefix(1).uppercased() + d.dropFirst()
+            }
             return "Недоступен"
         }
     }
@@ -437,10 +527,20 @@ enum LocalVault {
         guard let combined = sealed.combined else { throw ProxyIssue("Не удалось зашифровать данные.") }
         let url = try fileURL(for: name)
         let bakURL = try backupURL(for: name)
-        if FileManager.default.fileExists(atPath: url.path),
-           let existing = try? Data(contentsOf: url),
-           (try? decrypt(existing, name: name)) != nil {
-            try? writeAtomicRestricted(existing, to: bakURL)
+        let fm = FileManager.default
+        if fm.fileExists(atPath: url.path) {
+            if let existing = try? Data(contentsOf: url),
+               (try? decrypt(existing, name: name)) != nil {
+                try? writeAtomicRestricted(existing, to: bakURL)
+            } else {
+                let dir = url.deletingLastPathComponent()
+                let ts = Int(Date().timeIntervalSince1970)
+                var dst = dir.appendingPathComponent("\(name).vault.corrupt.\(ts)")
+                if fm.fileExists(atPath: dst.path) {
+                    dst = dir.appendingPathComponent("\(name).vault.corrupt.\(ts)-\(UUID().uuidString.prefix(6))")
+                }
+                try? fm.moveItem(at: url, to: dst)
+            }
         }
         try writeAtomicRestricted(combined, to: url)
     }
@@ -516,6 +616,34 @@ final class ProxyClient:ObservableObject {
     @Published private(set) var vaultWarning=""
     @Published private(set) var prechecks=[String:ProxyPrecheckResult]()
     @Published private(set) var prechecking=Set<String>()
+    private var precheckDates=[String:Date]()
+    private func recordPrecheck(_ result: ProxyPrecheckResult, keys: [String]) {
+        let now = Date()
+        for k in keys where !k.isEmpty {
+            prechecks[k] = result
+            precheckDates[k] = now
+        }
+    }
+    private func freshVerifiedPrecheckIP(for ep: ProxyEndpoint, service: String? = nil, pin: String? = nil, maxAge: TimeInterval = 60) -> String? {
+        let key = ep.endpointKey
+        guard let checkedAt = precheckDates[key],
+              Date().timeIntervalSince(checkedAt) <= maxAge,
+              let pre = prechecks[key] else { return nil }
+        if let service, !service.isEmpty {
+            guard let item = pre.serviceResult(service), item.status == "ok",
+                  let ip = item.ip, !ip.isEmpty else { return nil }
+            if let pin, !pin.isEmpty, ip != pin { return nil }
+            return ip
+        }
+        guard pre.status == "ok" else { return nil }
+        let ip = pre.effectiveIP
+        guard !ip.isEmpty else { return nil }
+        for svc in Self.services {
+            guard let item = pre.serviceResult(svc), item.status == "ok", item.ip == ip else { return nil }
+        }
+        if let pin, !pin.isEmpty, ip != pin { return nil }
+        return ip
+    }
     var profileChanged:((String)->Void)?
     func expectedIP(_ service:String)->String {plan?.Profiles[service]?.Expected ?? expected}
     @Published private(set) var proxyOnly=false
@@ -674,13 +802,27 @@ final class ProxyClient:ObservableObject {
         }
         let started = Date()
         if let payload = try? JSONEncoder().encode(Request(Endpoint: ep, Expected: expected)),
-           let res = try? runCommand("proxy-precheck", payload, timeout: timeout),
-           !res.timedOut, res.status == 0 {
-            let lines = res.data.split(separator: 10)
-            if let last = lines.last,
-               let decoded = try? JSONDecoder().decode(ProxyPrecheckResult.self, from: Data(last)),
-               (!decoded.services.isEmpty || !decoded.status.isEmpty) {
-                return decoded
+           let res = try? runCommand("proxy-precheck", payload, timeout: timeout) {
+            if res.timedOut {
+                let elapsed = Int(Date().timeIntervalSince(started) * 1000)
+                let svcMap = Dictionary(uniqueKeysWithValues: Self.services.map {
+                    ($0, PrecheckService(status: "fail", ip: nil, country: nil, detail: "Превышено время проверки"))
+                })
+                return ProxyPrecheckResult(
+                    status: "fail",
+                    ip: nil,
+                    country: nil,
+                    services: svcMap,
+                    elapsedMs: elapsed
+                )
+            }
+            if res.status == 0 {
+                let lines = res.data.split(separator: 10)
+                if let last = lines.last,
+                   let decoded = try? JSONDecoder().decode(ProxyPrecheckResult.self, from: Data(last)),
+                   (!decoded.services.isEmpty || !decoded.status.isEmpty) {
+                    return decoded
+                }
             }
         }
         // Fallback for mock/older binaries without `proxy-precheck`: probe services in parallel via `proxy-profile-check`.
@@ -725,10 +867,10 @@ final class ProxyClient:ObservableObject {
         let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
         let detected = Self.detectScheme(trimmed, fallback: scheme)
         guard let ep = try? ProxyEndpoint(trimmed, scheme: detected) else {
-            prechecks[key] = ProxyPrecheckResult(
+            recordPrecheck(ProxyPrecheckResult(
                 status: "fail", ip: nil, country: nil,
                 services: [:], elapsedMs: 0
-            )
+            ), keys: [key])
             return
         }
         prechecking.insert(key)
@@ -738,20 +880,37 @@ final class ProxyClient:ObservableObject {
             let timeStr = Date().formatted(date: .omitted, time: .shortened)
             DispatchQueue.main.async {
                 self.prechecking.remove(key)
-                self.prechecks[key] = result
-                if key != epKey {
-                    self.prechecks[epKey] = result
-                }
+                self.recordPrecheck(result, keys: key == epKey ? [key] : [key, epKey])
                 if let entry = self.library.entries.first(where: { $0.plan.Common.endpointKey == epKey }) {
                     self.observations[entry.id] = result.summary + " · " + timeStr
                 }
             }
         }
     }
-    func checkLibrary(){
-        guard !measuring,!library.entries.isEmpty else{return}
-        let entries=library.entries
-        measuring=true
+    func checkLibrary(store: StoreModel? = nil){
+        guard !measuring else{return}
+        let entries = library.entries
+        var seenKeys = Set(entries.map { $0.plan.Common.endpointKey })
+        var extraEndpoints = [(key: String, endpoint: ProxyEndpoint)]()
+        if let purchases = store?.purchases {
+            for p in purchases {
+                guard let line = p.proxyLine?.trimmingCharacters(in: .whitespacesAndNewlines), !line.isEmpty else { continue }
+                let scheme = Self.detectScheme(line, fallback: "socks5")
+                guard let ep = try? ProxyEndpoint(line, scheme: scheme) else { continue }
+                let k = ep.endpointKey
+                if seenKeys.insert(k).inserted {
+                    extraEndpoints.append((key: k, endpoint: ep))
+                }
+            }
+        }
+        guard !entries.isEmpty || !extraEndpoints.isEmpty else { return }
+        measuring = true
+        for entry in entries {
+            prechecking.insert(entry.plan.Common.endpointKey)
+        }
+        for extra in extraEndpoints {
+            prechecking.insert(extra.key)
+        }
         DispatchQueue.global(qos:.utility).async {
             let group = DispatchGroup()
             for entry in entries {
@@ -759,12 +918,13 @@ final class ProxyClient:ObservableObject {
                 DispatchQueue.global(qos: .utility).async {
                     defer { group.leave() }
                     let timeStr = Date().formatted(date:.omitted,time:.shortened)
+                    let epKey = entry.plan.Common.endpointKey
                     if entry.plan.Profiles.isEmpty {
                         let pre = self.runPrecheck(entry.plan.Common, expected: entry.ip, timeout: 12)
-                        let epKey = entry.plan.Common.endpointKey
                         let answer = pre.summary + " · " + timeStr
                         DispatchQueue.main.async {
-                            self.prechecks[epKey] = pre
+                            self.prechecking.remove(epKey)
+                            self.recordPrecheck(pre, keys: [epKey])
                             self.observations[entry.id] = answer
                         }
                     } else {
@@ -815,11 +975,22 @@ final class ProxyClient:ObservableObject {
                             services: svcResults,
                             elapsedMs: nil
                         )
-                        let epKey = entry.plan.Common.endpointKey
                         DispatchQueue.main.async {
-                            if !svcResults.isEmpty { self.prechecks[epKey] = pre }
+                            self.prechecking.remove(epKey)
+                            if !svcResults.isEmpty { self.recordPrecheck(pre, keys: [epKey]) }
                             self.observations[entry.id] = answer
                         }
+                    }
+                }
+            }
+            for extra in extraEndpoints {
+                group.enter()
+                DispatchQueue.global(qos: .utility).async {
+                    defer { group.leave() }
+                    let pre = self.runPrecheck(extra.endpoint, timeout: 12)
+                    DispatchQueue.main.async {
+                        self.prechecking.remove(extra.key)
+                        self.recordPrecheck(pre, keys: [extra.key])
                     }
                 }
             }
@@ -828,13 +999,8 @@ final class ProxyClient:ObservableObject {
         }
     }
     func selectSaved(_ entry:SavedProxy){
-        let targetPlan: ProxyPlan
-        if entry.plan.Profiles.isEmpty {
-            let activeProfiles = plan?.Profiles ?? [:]
-            targetPlan = ProxyPlan(Common: entry.plan.Common, Profiles: activeProfiles, CommonPaused: nil)
-        } else {
-            targetPlan = entry.plan
-        }
+        let profiles = ready ? (plan?.Profiles ?? [:]) : entry.plan.Profiles
+        let targetPlan = ProxyPlan(Common: entry.plan.Common, Profiles: profiles, CommonPaused: nil)
         do {try activate(targetPlan,pin:entry.ip.isEmpty ? nil : entry.ip,id:entry.id,country:entry.country)}catch{message=error.localizedDescription}
     }
     @Published var replacing=false
@@ -897,12 +1063,25 @@ final class ProxyClient:ObservableObject {
         acknowledgment(line,accept:deadline>0 ? ["OPEN","CLOSED"] : ["CLOSED"])
     }
 
+    private static func pollReadable(fd: Int32, timeoutMs: Int32) -> Int32 {
+        let deadline = Date().addingTimeInterval(Double(timeoutMs) / 1000.0)
+        while true {
+            let remainingMs = Int32(max(0, ceil(deadline.timeIntervalSinceNow * 1000.0)))
+            var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+            let rc = poll(&pfd, 1, remainingMs)
+            if rc < 0 && errno == EINTR {
+                if Date() < deadline { continue }
+                return 0
+            }
+            return rc
+        }
+    }
+
     private func acknowledgment(_ line:String,accept:Set<String>)->String? {
         guard let lifetime,let response,let server,server.isRunning else{return nil}
         do {
             try lifetime.fileHandleForWriting.write(contentsOf:Data((line+"\n").utf8))
-            var fd=pollfd(fd:response.fileDescriptor,events:Int16(POLLIN),revents:0)
-            guard poll(&fd,1,1500)>0,
+            guard Self.pollReadable(fd: response.fileDescriptor, timeoutMs: 1500)>0,
                   let reply=String(data:response.availableData,encoding:.utf8),
                   reply.hasSuffix("\n"),accept.contains(String(reply.dropLast())) else {
                 throw ProxyIssue("Прокси не подтвердил маршрут.")
@@ -934,6 +1113,12 @@ final class ProxyClient:ObservableObject {
         guard !busy,let current=plan,Self.services.contains(service) else{return}
         do{
             let ep=try ProxyEndpoint(line,scheme:scheme)
+            if let fastIP = freshVerifiedPrecheckIP(for: ep, service: service) {
+                var next = current
+                next.Profiles[service] = IndividualProxy(Endpoint: ep, Expected: fastIP)
+                apply(next, service: service)
+                return
+            }
             var request=try JSONSerialization.jsonObject(with:JSONEncoder().encode(ep)) as! [String:Any]
             request["CheckService"]=service
             let payload=try JSONSerialization.data(withJSONObject:request)
@@ -1056,8 +1241,7 @@ final class ProxyClient:ObservableObject {
         var started=false
         defer {if !started {clearActivityFolder()}}
         let (p,input,output)=try start("proxy-serve",data)
-        var readyFD=pollfd(fd:output.fileHandleForReading.fileDescriptor,events:Int16(POLLIN),revents:0)
-        guard poll(&readyFD,1,3000)>0,
+        guard Self.pollReadable(fd: output.fileHandleForReading.fileDescriptor, timeoutMs: 3000)>0,
               String(data:output.fileHandleForReading.availableData,encoding:.utf8)=="READY\n" else {
             try? input.fileHandleForWriting.close()
             if p.isRunning {p.terminate()}
@@ -1123,12 +1307,25 @@ final class ProxyClient:ObservableObject {
         let build=Bundle.main.object(forInfoDictionaryKey:"CFBundleVersion") as? String ?? ""
         let update=connected && defaults.string(forKey:"filterProfileBuild") != build
         let task=Process()
+        let errPipe=Pipe()
         task.executableURL=Bundle.main.resourceURL!.appendingPathComponent("guard")
         task.arguments=[connected ? (update ? "filter-refresh" : "filter-resume") : "filter-pause"]
-        task.standardOutput=FileHandle.nullDevice;task.standardError=FileHandle.nullDevice
+        task.standardOutput=FileHandle.nullDevice;task.standardError=errPipe
         let done=DispatchSemaphore(value:0)
         task.terminationHandler={ _ in done.signal() }
         try task.run()
+        let errGroup=DispatchGroup()
+        let errLock=NSLock()
+        var errData=Data()
+        errGroup.enter()
+        DispatchQueue.global(qos:.utility).async {
+            let chunk=errPipe.fileHandleForReading.readDataToEndOfFile()
+            try? errPipe.fileHandleForReading.close()
+            errLock.lock()
+            errData=chunk
+            errLock.unlock()
+            errGroup.leave()
+        }
         if done.wait(timeout:.now()+20) == .timedOut {
             if task.isRunning {
                 task.terminate()
@@ -1137,15 +1334,33 @@ final class ProxyClient:ObservableObject {
                     _ = done.wait(timeout:.now()+1)
                 }
             }
+            _ = errGroup.wait(timeout:.now()+2)
             throw ProxyIssue("Превышено время переключения системного фильтра Guard.")
         }
-        guard task.terminationStatus==0 else {throw ProxyIssue("Не удалось переключить системный фильтр Guard.")}
+        _ = errGroup.wait(timeout:.now()+2)
+        errLock.lock()
+        let capturedErr=errData
+        errLock.unlock()
+        guard task.terminationStatus==0 else {
+            let detail=String(data:capturedErr,encoding:.utf8)?.trimmingCharacters(in:.whitespacesAndNewlines) ?? ""
+            throw ProxyIssue(detail.isEmpty ? "Не удалось переключить системный фильтр Guard." : detail)
+        }
         if update {defaults.set(build,forKey:"filterProfileBuild")}
     }
     private func finishRestore() {
         ready=true;routeWarning="";message=""
         restoreSavedPAC()
-        do {try syncFilter(connected:true)} catch {routeWarning=error.localizedDescription}
+        DispatchQueue.global(qos:.utility).async { [weak self] in
+            guard let self else { return }
+            do {
+                try self.syncFilter(connected:true)
+            } catch {
+                let reason = error.localizedDescription
+                DispatchQueue.main.async {
+                    if self.ready { self.routeWarning = reason }
+                }
+            }
+        }
         if managesDomains && DirectRouteLock.read() != .on {
             busy=true
             domainRoutes.apply(true) { ok in
@@ -1226,6 +1441,13 @@ final class ProxyClient:ObservableObject {
         routeWarning=""
         let switching=ready
         let previousPlan=plan
+        let fastCommonIP = profile.CommonPaused != true ? freshVerifiedPrecheckIP(for: profile.Common, pin: pin) : nil
+        var fastProfileIPs = [String: String]()
+        for (service, route) in profile.Profiles {
+            if let ip = freshVerifiedPrecheckIP(for: route.Endpoint, service: service, pin: route.Expected) {
+                fastProfileIPs[service] = ip
+            }
+        }
         do {
             _ = try JSONEncoder().encode(profile)
             busy=true;message="Проверяем выбранный прокси…"
@@ -1234,11 +1456,15 @@ final class ProxyClient:ObservableObject {
                 var measured = pin ?? ""
                 do {
                     if profile.CommonPaused != true && profile.Profiles.isEmpty && !switching {
-                        let res=try self.runCommand("proxy-check",JSONEncoder().encode(profile.Common))
-                        let value=String(data:res.data,encoding:.utf8)?.trimmingCharacters(in:.whitespacesAndNewlines) ?? ""
-                        guard !res.timedOut else { throw ProxyIssue("Превышено время проверки прокси.") }
-                        guard res.status==0,!value.isEmpty else{throw ProxyIssue(value.isEmpty ? "Проверка не завершилась." : value)}
-                        measured=value
+                        if let fastCommonIP {
+                            measured = fastCommonIP
+                        } else {
+                            let res=try self.runCommand("proxy-check",JSONEncoder().encode(profile.Common))
+                            let value=String(data:res.data,encoding:.utf8)?.trimmingCharacters(in:.whitespacesAndNewlines) ?? ""
+                            guard !res.timedOut else { throw ProxyIssue("Превышено время проверки прокси.") }
+                            guard res.status==0,!value.isEmpty else{throw ProxyIssue(value.isEmpty ? "Проверка не завершилась." : value)}
+                            measured=value
+                        }
                     } else {
                         let group = DispatchGroup()
                         let lock = NSLock()
@@ -1253,42 +1479,24 @@ final class ProxyClient:ObservableObject {
                         }
 
                         if profile.CommonPaused != true {
-                            if switching {
-                                // Fast hot-switch: verify the new Common endpoint once instead of sequential per-service rounds.
-                                group.enter()
-                                DispatchQueue.global(qos: .userInitiated).async {
-                                    defer { group.leave() }
-                                    do {
-                                        let r = try self.measure(profile.Common, service: "", pin: pin ?? "")
-                                        if r.Status == "changed" {
-                                            recordError(ProxyIssue("Выходной IP изменился. Для подключения нового адреса настройте прокси заново."))
-                                            return
-                                        }
-                                        guard r.Status == "ok", !r.IP.isEmpty else {
-                                            recordError(ProxyIssue("Не подтверждён общий выход прокси."))
-                                            return
-                                        }
-                                        lock.lock()
-                                        commonIPs.append(r.IP)
-                                        lock.unlock()
-                                    } catch {
-                                        recordError(error)
-                                    }
-                                }
+                            if let fastCommonIP {
+                                commonIPs.append(fastCommonIP)
                             } else {
-                                let commonServices = Self.services.filter { profile.Profiles[$0] == nil }
-                                for service in commonServices {
+                                let commonServices = switching ? [] : Self.services.filter { profile.Profiles[$0] == nil }
+                                if switching || commonServices.isEmpty {
+                                    // Fast hot-switch OR all 3 services have individual profiles:
+                                    // verify the Common endpoint once so `measured` is populated.
                                     group.enter()
                                     DispatchQueue.global(qos: .userInitiated).async {
                                         defer { group.leave() }
                                         do {
-                                            let r = try self.measure(profile.Common, service: service, pin: pin ?? "")
+                                            let r = try self.measure(profile.Common, service: "", pin: pin ?? "")
                                             if r.Status == "changed" {
                                                 recordError(ProxyIssue("Выходной IP изменился. Для подключения нового адреса настройте прокси заново."))
                                                 return
                                             }
                                             guard r.Status == "ok", !r.IP.isEmpty else {
-                                                recordError(ProxyIssue("Не подтверждён общий выход для \(service)."))
+                                                recordError(ProxyIssue("Не подтверждён общий выход прокси."))
                                                 return
                                             }
                                             lock.lock()
@@ -1296,6 +1504,29 @@ final class ProxyClient:ObservableObject {
                                             lock.unlock()
                                         } catch {
                                             recordError(error)
+                                        }
+                                    }
+                                } else {
+                                    for service in commonServices {
+                                        group.enter()
+                                        DispatchQueue.global(qos: .userInitiated).async {
+                                            defer { group.leave() }
+                                            do {
+                                                let r = try self.measure(profile.Common, service: service, pin: pin ?? "")
+                                                if r.Status == "changed" {
+                                                    recordError(ProxyIssue("Выходной IP изменился. Для подключения нового адреса настройте прокси заново."))
+                                                    return
+                                                }
+                                                guard r.Status == "ok", !r.IP.isEmpty else {
+                                                    recordError(ProxyIssue("Не подтверждён общий выход для \(service)."))
+                                                    return
+                                                }
+                                                lock.lock()
+                                                commonIPs.append(r.IP)
+                                                lock.unlock()
+                                            } catch {
+                                                recordError(error)
+                                            }
                                         }
                                     }
                                 }
@@ -1308,6 +1539,14 @@ final class ProxyClient:ObservableObject {
                                prev.Endpoint == route.Endpoint,
                                !route.Expected.isEmpty,
                                prev.Expected == route.Expected {
+                                continue
+                            }
+                            if let fastIP = fastProfileIPs[service] {
+                                if route.Expected.isEmpty {
+                                    lock.lock()
+                                    resolvedProfiles[service] = IndividualProxy(Endpoint: route.Endpoint, Expected: fastIP)
+                                    lock.unlock()
+                                }
                                 continue
                             }
                             group.enter()
@@ -1392,13 +1631,23 @@ final class ProxyClient:ObservableObject {
                             self.busy=false
                             guard ok else {
                                 let reason=self.domainRoutes.message
-                                self.finishDisconnect()
+                                self.finishDisconnect(rollback: true)
                                 self.routeWarning=reason
                                 return
                             }
                             if !alreadyOn {self.defaults.set(true,forKey:"manageModelDomains")}
                             self.replacing=false;self.paused=false;self.defaults.removeObject(forKey:"proxyPaused");self.routeWarning="";self.vaultWarning=""
-                            do {try self.syncFilter(connected:true)} catch {self.routeWarning=error.localizedDescription}
+                            DispatchQueue.global(qos:.utility).async { [weak proxy = self] in
+                                guard let proxy else { return }
+                                do {
+                                    try proxy.syncFilter(connected:true)
+                                } catch {
+                                    let reason = error.localizedDescription
+                                    DispatchQueue.main.async {
+                                        if proxy.ready { proxy.routeWarning = reason }
+                                    }
+                                }
+                            }
                             self.ready=self.server?.isRunning == true
                             self.message=self.ready ? "Прокси подключён." : "Восстанавливаем подключение…"
                             if self.ready && finalProfile.CommonPaused == true {
@@ -1473,9 +1722,29 @@ final class ProxyClient:ObservableObject {
             }
         } else {finishDisconnect()}
     }
-    private func finishDisconnect() {
-        do {try syncFilter(connected:false);try SystemRoute.change(enable:false);defaults.removeObject(forKey:"manageModelDomains");stop();plan=nil;routeWarning="";paused = !savedIP.isEmpty;defaults.set(paused,forKey:"proxyPaused");defaults.removeObject(forKey:"restoreGuardPAC");expected="";message="Прокси отключён.";routeChanged?()}
-        catch {message=error.localizedDescription}
+    private func finishDisconnect(rollback: Bool = false) {
+        var disconnectError: Error?
+        do { try syncFilter(connected: false) } catch { disconnectError = error }
+        do { try SystemRoute.change(enable: false) } catch { if disconnectError == nil { disconnectError = error } }
+        defaults.removeObject(forKey: "manageModelDomains")
+        stop()
+        plan = nil
+        routeWarning = ""
+        if rollback {
+            paused = false
+            defaults.removeObject(forKey: "proxyPaused")
+        } else {
+            paused = !savedIP.isEmpty
+            defaults.set(paused, forKey: "proxyPaused")
+        }
+        defaults.removeObject(forKey: "restoreGuardPAC")
+        expected = ""
+        if let disconnectError {
+            message = disconnectError.localizedDescription
+        } else if !rollback {
+            message = "Прокси отключён."
+        }
+        routeChanged?()
     }
     func prepareForQuit() -> Bool {
         guard !expected.isEmpty, DirectRouteLock.read() == .off else { return true }
@@ -1496,8 +1765,17 @@ final class ProxyClient:ObservableObject {
             if book.entries.isEmpty {
                 ProxyVault.clear()
                 defaults.removeObject(forKey: "proxyExpected")
+                defaults.removeObject(forKey: "proxyPaused")
             } else {
                 try ProxyVault.save(try JSONEncoder().encode(book))
+                if wasCurrent {
+                    let nextIP = book.entries.first?.ip ?? ""
+                    if nextIP.isEmpty {
+                        defaults.removeObject(forKey: "proxyExpected")
+                    } else {
+                        defaults.set(nextIP, forKey: "proxyExpected")
+                    }
+                }
             }
             library = book
             observations.removeValue(forKey: entry.id)
@@ -1508,6 +1786,12 @@ final class ProxyClient:ObservableObject {
                 paused = false
                 expected = ""
                 plan = nil
+            } else if wasCurrent && !ready {
+                if savedIP.isEmpty {
+                    defaults.removeObject(forKey: "proxyPaused")
+                    paused = false
+                }
+                expected = ""
             }
         } catch { message = error.localizedDescription }
     }
@@ -1523,7 +1807,7 @@ final class ProxyClient:ObservableObject {
         item.setData(Data(), forType: NSPasteboard.PasteboardType("org.nspasteboard.TransientType"))
         pb.writeObjects([item])
     }
-    func syncPurchasedProxies(_ items: [StorePurchased]) {
+    func syncPurchasedProxies(_ items: [StorePurchased], allowQuarantine: Bool = false) {
         let proxyItems = items.compactMap { item -> (StorePurchased, ProxyEndpoint)? in
             guard let line = item.proxyLine?.trimmingCharacters(in: .whitespacesAndNewlines), !line.isEmpty else {
                 return nil
@@ -1533,13 +1817,18 @@ final class ProxyClient:ObservableObject {
             return (item, ep)
         }
         guard !proxyItems.isEmpty else { return }
+        let hadVaultWarning = !vaultWarning.isEmpty
+        var quarantined = false
         var book: ProxyLibrary
         do {
-            book = try loadLibrary()
+            book = try loadLibrary(allowQuarantineIfNotReady: false)
         } catch {
-            return
+            guard allowQuarantine && !ready else { return }
+            LocalVault.quarantineCorrupt(name: "proxy")
+            book = ProxyLibrary(entries: [], current: nil)
+            quarantined = true
         }
-        var changed = false
+        var changed = quarantined
         for (item, ep) in proxyItems {
             let epKey = ep.endpointKey
             let itemCountry = item.country?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1564,7 +1853,7 @@ final class ProxyClient:ObservableObject {
                 changed = true
             }
         }
-        guard changed else { return }
+        guard changed || (allowQuarantine && hadVaultWarning) else { return }
         do {
             try saveLibrary(book)
         } catch {}
@@ -1629,10 +1918,12 @@ final class ProxyClient:ObservableObject {
     func isActiveAsCommon(_ ep: ProxyEndpoint) -> Bool {
         guard ready, let currentPlan = plan, currentPlan.CommonPaused != true else { return false }
         return currentPlan.Common.endpointKey == ep.endpointKey
+            && currentPlan.Common.Scheme.lowercased() == ep.Scheme.lowercased()
     }
     func isAssigned(_ ep: ProxyEndpoint, to service: String) -> Bool {
         guard ready, let currentPlan = plan, let indiv = currentPlan.Profiles[service] else { return false }
         return indiv.Endpoint.endpointKey == ep.endpointKey
+            && indiv.Endpoint.Scheme.lowercased() == ep.Scheme.lowercased()
     }
     func isLineActiveAsCommon(_ line: String) -> Bool {
         let scheme = Self.detectScheme(line, fallback: "socks5")
@@ -1645,8 +1936,95 @@ final class ProxyClient:ObservableObject {
         return isAssigned(ep, to: service)
     }
     func assignedServices(for ep: ProxyEndpoint) -> [String] {
-        guard ready, let currentPlan = plan else { return [] }
-        return Self.services.filter { currentPlan.Profiles[$0]?.Endpoint.endpointKey == ep.endpointKey }
+        guard ready, plan != nil else { return [] }
+        return Self.services.filter { isAssigned(ep, to: $0) }
+    }
+    func replaceEndpoint(oldLine: String, newLine: String, scheme: String, country: String? = nil) {
+        guard !busy else { return }
+        let trimmedNew = newLine.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedNew.isEmpty else { return }
+        let detectedNew = Self.detectScheme(trimmedNew, fallback: scheme)
+        do {
+            let newEp = try ProxyEndpoint(trimmedNew, scheme: detectedNew)
+            let trimmedOld = oldLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            let oldEp: ProxyEndpoint? = trimmedOld.isEmpty ? nil : (try? ProxyEndpoint(trimmedOld, scheme: Self.detectScheme(trimmedOld, fallback: "socks5")))
+            func matchesOld(_ candidate: ProxyEndpoint) -> Bool {
+                guard let oldEp else { return false }
+                return candidate.endpointKey == oldEp.endpointKey
+                    && candidate.Scheme.lowercased() == oldEp.Scheme.lowercased()
+            }
+
+            let resolvedCountry = (country?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
+                ? country?.trimmingCharacters(in: .whitespacesAndNewlines)
+                : nil
+
+            var book = (try? loadLibrary(allowQuarantineIfNotReady: !ready)) ?? ProxyLibrary(entries: [], current: nil)
+            var matchedEntryId: UUID? = nil
+            var updatedEntries = [SavedProxy]()
+            var seenKeys = Set<String>()
+            for var entry in book.entries {
+                var entryProfiles = entry.plan.Profiles
+                for (svc, indiv) in entryProfiles {
+                    if matchesOld(indiv.Endpoint) {
+                        entryProfiles[svc] = IndividualProxy(Endpoint: newEp, Expected: indiv.Expected)
+                    }
+                }
+                let commonMatchesOld = matchesOld(entry.plan.Common)
+                let commonMatchesNew = entry.plan.Common.endpointKey == newEp.endpointKey
+                if commonMatchesOld || commonMatchesNew {
+                    entry.plan = ProxyPlan(Common: newEp, Profiles: entryProfiles, CommonPaused: entry.plan.CommonPaused)
+                    if let resolvedCountry { entry.country = resolvedCountry }
+                    if matchedEntryId == nil { matchedEntryId = entry.id }
+                } else {
+                    entry.plan = ProxyPlan(Common: entry.plan.Common, Profiles: entryProfiles, CommonPaused: entry.plan.CommonPaused)
+                }
+                let dedupKey = "\(entry.plan.Common.Scheme.lowercased())|\(entry.plan.Common.endpointKey)"
+                if seenKeys.insert(dedupKey).inserted {
+                    updatedEntries.append(entry)
+                } else if book.current == entry.id, let keeper = matchedEntryId {
+                    book.current = keeper
+                }
+            }
+            if matchedEntryId == nil {
+                let entry = SavedProxy(
+                    id: UUID(),
+                    plan: ProxyPlan(Common: newEp, Profiles: [:]),
+                    ip: "",
+                    country: resolvedCountry
+                )
+                updatedEntries.append(entry)
+                matchedEntryId = entry.id
+            }
+            book.entries = updatedEntries
+            if let cur = book.current, !book.entries.contains(where: { $0.id == cur }) {
+                book.current = matchedEntryId ?? book.entries.first?.id
+            }
+
+            if ready, let currentPlan = plan {
+                let commonMatched = matchesOld(currentPlan.Common)
+                var nextProfiles = currentPlan.Profiles
+                var profileMatched = false
+                for svc in Self.services {
+                    if let indiv = currentPlan.Profiles[svc], matchesOld(indiv.Endpoint) {
+                        nextProfiles[svc] = IndividualProxy(Endpoint: newEp, Expected: "")
+                        profileMatched = true
+                    }
+                }
+                if commonMatched || profileMatched {
+                    try saveLibrary(book)
+                    let nextCommon = commonMatched ? newEp : currentPlan.Common
+                    let nextPlan = ProxyPlan(Common: nextCommon, Profiles: nextProfiles, CommonPaused: currentPlan.CommonPaused)
+                    let targetId = commonMatched ? (matchedEntryId ?? book.current) : book.current
+                    let targetPin = commonMatched ? nil : (expected.isEmpty ? nil : expected)
+                    let targetCountry = commonMatched ? resolvedCountry : nil
+                    try activate(nextPlan, pin: targetPin, id: targetId, country: targetCountry)
+                    return
+                }
+            }
+            try saveLibrary(book)
+        } catch {
+            message = error.localizedDescription
+        }
     }
     var activeCommonTitle: String {
         guard let currentPlan = plan, currentPlan.CommonPaused != true else { return "" }
@@ -1729,6 +2107,9 @@ struct ProxyInput {
               url.user == nil, url.password == nil else {
             throw ProxyIssue("Введите адрес и порт или вставьте строку прокси целиком.")
         }
+        if username.isEmpty && !password.isEmpty {
+            throw ProxyIssue("Укажите логин прокси вместе с паролем.")
+        }
         if !username.isEmpty || !password.isEmpty { url.percentEncodedUser = ProxyEndpoint.credential(username) }
         if !password.isEmpty { url.percentEncodedPassword = ProxyEndpoint.credential(password) }
         guard let line = url.string else { throw ProxyIssue("Проверьте адрес прокси.") }
@@ -1781,9 +2162,18 @@ struct ProxyPrecheckPillsView: View {
                                 .padding(.vertical, 2)
                                 .background(c.accent.opacity(0.14), in: RoundedRectangle(cornerRadius: VectraTheme.radiusXs, style: .continuous))
                                 .overlay(RoundedRectangle(cornerRadius: VectraTheme.radiusXs, style: .continuous).strokeBorder(c.accent.opacity(0.32), lineWidth: 0.75))
+                                .help(item.detail ?? "")
                         }
                     }
                 }
+            }
+            if result.status != "ok",
+               let reason = ProxyClient.services.compactMap({ result.serviceResult($0)?.detail }).first(where: { !$0.isEmpty }) {
+                let cap = reason.prefix(1).uppercased() + reason.dropFirst()
+                Text(cap)
+                    .font(VectraTheme.ui(compact ? 9.5 : 10, weight: .medium))
+                    .foregroundStyle(VectraTheme.dangerText)
+                    .lineLimit(2)
             }
         }
     }
@@ -1870,7 +2260,13 @@ struct ProxyFields: View {
         VStack(alignment: .leading, spacing: 10) {
             VectraSegmentedControl(
                 options: [("HTTP", "http"), ("HTTPS", "https"), ("SOCKS5", "socks5")],
-                selection: $form.input.scheme
+                selection: Binding(get: { form.input.scheme }, set: { value in
+                    if form.input.scheme != value {
+                        form.input.scheme = value
+                        form.error = ""
+                        form.draftCheckKey = ""
+                    }
+                })
             )
             Grid(alignment: .leading, horizontalSpacing: 8, verticalSpacing: 8) {
                 GridRow {
@@ -1890,7 +2286,9 @@ struct ProxyFields: View {
                     Text("Логин")
                         .font(VectraTheme.ui(11.5, weight: .medium))
                         .foregroundStyle(VectraTheme.textMuted)
-                    TextField("Необязательно", text: $form.input.username)
+                    TextField("Необязательно", text: Binding(get: { form.input.username }, set: { value in
+                        form.input.username = value; form.error = ""; form.draftCheckKey = ""
+                    }))
                         .vectraField()
                         .accessibilityLabel("Логин")
                 }
@@ -1899,9 +2297,12 @@ struct ProxyFields: View {
                         .font(VectraTheme.ui(11.5, weight: .medium))
                         .foregroundStyle(VectraTheme.textMuted)
                     HStack(spacing: 6) {
+                        let passwordBinding = Binding(get: { form.input.password }, set: { value in
+                            form.input.password = value; form.error = ""; form.draftCheckKey = ""
+                        })
                         Group {
-                            if form.showsPassword { TextField("Необязательно", text: $form.input.password) }
-                            else { SecureField("Необязательно", text: $form.input.password) }
+                            if form.showsPassword { TextField("Необязательно", text: passwordBinding) }
+                            else { SecureField("Необязательно", text: passwordBinding) }
                         }
                         .vectraField()
                         .accessibilityLabel("Пароль")
@@ -2037,7 +2438,7 @@ private struct ProxyEditorContent: View {
                                     .buttonStyle(VectraTonalButtonStyle(compact: true))
                                     .disabled(store.authBusy)
                                 } else {
-                                    Button(store.syncing ? "Синхр.…" : "Восстановить") {
+                                    Button(store.syncing ? "Обновляем…" : "Восстановить") {
                                         store.syncVectraPurchases(silent: false)
                                     }
                                     .buttonStyle(VectraTonalButtonStyle(compact: true))
@@ -2059,7 +2460,7 @@ private struct ProxyEditorContent: View {
                         HStack {
                             VectraSectionLabel("Ваши прокси (\(items.count))")
                             Spacer()
-                            Button(proxy.measuring ? "Проверяем…" : "Проверить все") { proxy.checkLibrary() }
+                            Button(proxy.measuring ? "Проверяем…" : "Проверить все") { proxy.checkLibrary(store: store) }
                                 .buttonStyle(VectraInlineButtonStyle())
                                 .disabled(proxy.measuring || proxy.busy)
                         }
@@ -2133,11 +2534,13 @@ private struct ProxyEditorContent: View {
                                                                 .font(VectraTheme.ui(12.5, weight: .semibold))
                                                                 .foregroundStyle(VectraTheme.textStrong)
                                                                 .lineLimit(1)
+                                                                .layoutPriority(1)
                                                             if !item.secondaryAddress.isEmpty {
                                                                 Text(item.secondaryAddress)
                                                                     .font(VectraTheme.mono(10.5, weight: .regular))
                                                                     .foregroundStyle(VectraTheme.textMuted)
                                                                     .lineLimit(1)
+                                                                    .truncationMode(.middle)
                                                             }
                                                         }
                                                         if isPrechecking {
@@ -2174,6 +2577,7 @@ private struct ProxyEditorContent: View {
                                             }
                                             .buttonStyle(.plain)
                                             .disabled(proxy.busy)
+                                            .accessibilityAddTraits(isActiveCommon ? .isSelected : [])
 
                                             Button {
                                                 proxy.precheck(line: item.connectionLine, scheme: item.endpoint.Scheme, key: item.id)
@@ -2186,6 +2590,7 @@ private struct ProxyEditorContent: View {
                                             }
                                             .buttonStyle(VectraInlineButtonStyle())
                                             .disabled(isPrechecking || proxy.busy)
+                                            .accessibilityLabel("Проверить прокси \(item.primaryLabel)")
 
                                             Menu {
                                                 Button(proxy.copiedKey == item.id ? "Скопировано" : "Скопировать строку") {
@@ -2241,7 +2646,8 @@ private struct ProxyEditorContent: View {
                                     ScrollView {
                                         listContent
                                     }
-                                    .frame(maxHeight: 244)
+                                    .scrollIndicators(.visible)
+                                    .frame(maxHeight: 252)
                                 } else {
                                     listContent
                                 }

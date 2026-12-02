@@ -1,95 +1,30 @@
 use crate::countries;
-use crate::crypto::{generate_token_id, sha256_hex};
+use crate::crypto::generate_token_id;
 use crate::db::is_expired_iso;
-use crate::fulfill::{AppState, NormalizedOrderOptions, StorePurchased};
+use crate::fulfill::{format_expiry_short, AppState, NormalizedOrderOptions, StorePurchased};
 use crate::pricing::{self, format_rub};
+use crate::ratelimit::client_ip_bucket_with_trusted;
 use crate::routes::auth::resolve_optional_user;
 use axum::{
     extract::{Path, State},
-    http::{HeaderMap, StatusCode},
-    response::IntoResponse,
+    http::{header, HeaderMap, HeaderValue, StatusCode},
+    response::{IntoResponse, Response},
     Json,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::net::IpAddr;
-use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant};
-use tracing::warn;
+use std::collections::BTreeMap;
+use tracing::{error, warn};
 
-const ORDER_RATE_LIMIT_WINDOW: Duration = Duration::from_secs(3600);
-const ORDER_RATE_LIMIT_MAX_PER_HOUR: usize = 20;
+const MAX_CONCURRENT_UNPAID_PER_IP: i64 = 5;
 
-static ORDER_RATE_LIMITER: OnceLock<Mutex<HashMap<String, VecDeque<Instant>>>> = OnceLock::new();
-
-fn order_rate_limiter() -> &'static Mutex<HashMap<String, VecDeque<Instant>>> {
-    ORDER_RATE_LIMITER.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn client_ip_hash(headers: &HeaderMap) -> Option<String> {
-    let ip = headers
-        .get("x-real-ip")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.trim().parse::<IpAddr>().ok())
-        .or_else(|| {
-            let xff = headers.get("x-forwarded-for")?.to_str().ok()?;
-            for part in xff.rsplit(',') {
-                let trimmed = part.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                return trimmed.parse::<IpAddr>().ok();
-            }
-            None
-        })?;
-    Some(sha256_hex(&ip.to_string())[..16].to_string())
-}
-
-fn is_order_rate_limited(ip_hash: &str) -> bool {
-    let now = Instant::now();
-    let Ok(mut map) = order_rate_limiter().lock() else {
-        return false;
-    };
-    if let Some(q) = map.get_mut(ip_hash) {
-        while let Some(&front) = q.front() {
-            if now.duration_since(front) >= ORDER_RATE_LIMIT_WINDOW {
-                q.pop_front();
-            } else {
-                break;
-            }
-        }
-        q.len() >= ORDER_RATE_LIMIT_MAX_PER_HOUR
-    } else {
-        false
-    }
-}
-
-fn record_order_creation(ip_hash: &str) {
-    let now = Instant::now();
-    let Ok(mut map) = order_rate_limiter().lock() else {
-        return;
-    };
-    if map.len() > 2048 {
-        map.retain(|_, q| {
-            while let Some(&front) = q.front() {
-                if now.duration_since(front) >= ORDER_RATE_LIMIT_WINDOW {
-                    q.pop_front();
-                } else {
-                    break;
-                }
-            }
-            !q.is_empty()
-        });
-    }
-    let q = map.entry(ip_hash.to_string()).or_default();
-    while let Some(&front) = q.front() {
-        if now.duration_since(front) >= ORDER_RATE_LIMIT_WINDOW {
-            q.pop_front();
-        } else {
-            break;
-        }
-    }
-    q.push_back(now);
+fn with_sensitive_headers(mut resp: Response) -> Response {
+    let headers = resp.headers_mut();
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    resp
 }
 
 fn is_proxy_cheap_order(supplier_name: Option<&str>, dry_run: bool) -> bool {
@@ -375,13 +310,18 @@ pub async fn create_order(
     headers: HeaderMap,
     Json(req): Json<CreateOrderRequest>,
 ) -> impl IntoResponse {
-    let ip_hash = if state.cfg.dry_run {
+    let ip_bucket = if state.cfg.dry_run {
         None
     } else {
-        client_ip_hash(&headers)
+        Some(client_ip_bucket_with_trusted(
+            &headers,
+            &state.cfg.trusted_proxy_ips,
+        ))
     };
-    if let Some(ref h) = ip_hash {
-        if is_order_rate_limited(h) {
+    if let Some(ref bucket) = ip_bucket {
+        // Atomic check-and-increment BEFORE any DB or outbound supplier calls (prevents TOCTOU
+        // and protects supplier `/price` APIs from burst abuse).
+        if !state.order_rate_limiter.check_and_record(bucket) {
             return (
                 StatusCode::TOO_MANY_REQUESTS,
                 Json(OrderResponse {
@@ -392,6 +332,25 @@ pub async fn create_order(
                     detail: Some("Слишком много заказов за последний час. Попробуйте позже.".into()),
                 }),
             );
+        }
+        match state.db.count_active_unpaid_orders_for_ip(bucket).await {
+            Ok(active) if active >= MAX_CONCURRENT_UNPAID_PER_IP => {
+                return (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    Json(OrderResponse {
+                        state: "error".into(),
+                        order_id: None,
+                        payment_url: None,
+                        item: None,
+                        detail: Some(
+                            "У вас уже есть несколько неоплаченных заказов. Оплатите существующий или подождите его истечения."
+                                .into(),
+                        ),
+                    }),
+                );
+            }
+            Err(e) => warn!(error = %e, "failed to count active unpaid orders for IP"),
+            _ => {}
         }
     }
 
@@ -429,7 +388,11 @@ pub async fn create_order(
     }
 
     let order_id = generate_token_id("ord");
-    let reserved_usd = state.db.reserved_proxy_usd().await.unwrap_or(0.0);
+    let reserved_usd = state
+        .db
+        .reserved_proxy_usd(state.cfg.claude_account_cost_usd)
+        .await
+        .unwrap_or(0.0);
 
     let (amount_rub, supplier_cost_usd, options, inventory_item_id) = match req.product_id.as_str()
     {
@@ -492,6 +455,7 @@ pub async fn create_order(
                     renew_proxy_id: None,
                     protocol,
                     bind_service,
+                    proxy_cost_usd: None,
                 },
                 None,
             )
@@ -590,6 +554,7 @@ pub async fn create_order(
                     renew_proxy_id: Some(proxy_id.to_string()),
                     protocol: None,
                     bind_service,
+                    proxy_cost_usd: None,
                 },
                 None,
             )
@@ -641,6 +606,7 @@ pub async fn create_order(
                     renew_proxy_id: None,
                     protocol: None,
                     bind_service: None,
+                    proxy_cost_usd: None,
                 },
                 Some(reserved_id),
             )
@@ -728,6 +694,7 @@ pub async fn create_order(
                     renew_proxy_id: None,
                     protocol: None,
                     bind_service: None,
+                    proxy_cost_usd: if with_proxy { Some(proxy_cost) } else { None },
                 },
                 Some(reserved_id),
             )
@@ -742,7 +709,7 @@ pub async fn create_order(
 
     if let Err(e) = state
         .db
-        .create_guard_order(
+        .create_guard_order_with_ip(
             &order_id,
             &req.product_id,
             &options_json,
@@ -751,6 +718,7 @@ pub async fn create_order(
             fx.ask_rate,
             inventory_item_id.as_deref(),
             authed_uid,
+            ip_bucket.as_deref(),
             state.cfg.order_ttl_secs,
         )
         .await
@@ -758,10 +726,6 @@ pub async fn create_order(
         warn!(error = %e, "failed to create guard_order");
         let _ = state.db.release_inventory_for_order(&order_id).await;
         return server_error("Не удалось создать заказ.");
-    }
-
-    if let Some(ref h) = ip_hash {
-        record_order_creation(h);
     }
 
     let payment_url = state.cfg.checkout_url(&order_id);
@@ -778,24 +742,61 @@ pub async fn create_order(
 }
 
 /// Polled every 3s by AI Exit Guard (`Store.swift`).
-/// ALWAYS returns HTTP 200 for known orders (even while fulfilling or awaiting payment) because
-/// AI Exit Guard's `storePollOrder` treats ANY non-200 HTTP status as a fatal polling error.
+/// ALWAYS returns HTTP 200 for known accessible orders (even while fulfilling or awaiting payment)
+/// because AI Exit Guard's `storePollOrder` treats non-200 HTTP status as a fatal polling error.
+/// Vectra ID-owned orders require matching `Authorization: Bearer grd_*` (returns 403 otherwise).
 pub async fn get_order(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Path(order_id): Path<String>,
 ) -> impl IntoResponse {
     let Some(mut order) = state.db.get_guard_order(&order_id).await.ok().flatten() else {
-        return (
-            StatusCode::OK,
-            Json(OrderResponse {
-                state: "error".into(),
-                order_id: Some(order_id),
-                payment_url: None,
-                item: None,
-                detail: Some("Заказ не найден.".into()),
-            }),
+        return with_sensitive_headers(
+            (
+                StatusCode::OK,
+                Json(OrderResponse {
+                    state: "error".into(),
+                    order_id: Some(order_id),
+                    payment_url: None,
+                    item: None,
+                    detail: Some("Заказ не найден.".into()),
+                }),
+            )
+                .into_response(),
         );
     };
+
+    if let Some(owner_uid) = order.vectra_user_id {
+        let authed_uid = resolve_optional_user(&state, &headers)
+            .await
+            .map(|u| u.vectra_user_id);
+        let forbidden = if order.created_with_auth != 0 {
+            authed_uid != Some(owner_uid)
+        } else {
+            // Guest-created order later linked via browser `/bind-user`:
+            // allow the guest desktop app (no Bearer token) or the bound owner,
+            // while rejecting a different authenticated Vectra ID user.
+            authed_uid.is_some() && authed_uid != Some(owner_uid)
+        };
+        if forbidden {
+            return with_sensitive_headers(
+                (
+                    StatusCode::FORBIDDEN,
+                    Json(OrderResponse {
+                        state: "error".into(),
+                        order_id: Some(order.order_id),
+                        payment_url: None,
+                        item: None,
+                        detail: Some(
+                            "Этот заказ привязан к аккаунту Vectra ID. Войдите в AI Exit Guard."
+                                .into(),
+                        ),
+                    }),
+                )
+                    .into_response(),
+            );
+        }
+    }
 
     // Opportunistic authoritative check if payment session exists and still pending
     if order.state == "awaiting_payment" && order.provider_payment_id.is_some() {
@@ -805,8 +806,14 @@ pub async fn get_order(
     }
 
     if order.state == "awaiting_payment" && is_expired_iso(&order.expires_at) {
-        let _ = state.db.mark_order_expired(&order.order_id).await;
-        order.state = "expired".to_string();
+        match state.db.mark_order_expired(&order.order_id).await {
+            Ok(true) => order.state = "expired".to_string(),
+            _ => {
+                if let Ok(Some(fresh)) = state.db.get_guard_order(&order.order_id).await {
+                    order = fresh;
+                }
+            }
+        }
     }
 
     let resp = match order.state.as_str() {
@@ -859,7 +866,7 @@ pub async fn get_order(
         },
     };
 
-    (StatusCode::OK, Json(resp))
+    with_sensitive_headers((StatusCode::OK, Json(resp)).into_response())
 }
 
 #[derive(Debug, Deserialize)]
@@ -876,33 +883,40 @@ pub async fn switch_order_protocol(
 ) -> impl IntoResponse {
     let target = req.protocol.trim().to_ascii_lowercase();
     if target != "socks5" && target != "http" {
-        return bad_request("Доступные протоколы: socks5 или http.");
+        return with_sensitive_headers(
+            bad_request("Доступные протоколы: socks5 или http.").into_response(),
+        );
     }
     let Some(order) = state.db.get_guard_order(&order_id).await.ok().flatten() else {
-        return bad_request("Заказ не найден.");
+        return with_sensitive_headers(bad_request("Заказ не найден.").into_response());
     };
     if let Some(owner_uid) = order.vectra_user_id {
         let authed_uid = resolve_optional_user(&state, &headers)
             .await
             .map(|u| u.vectra_user_id);
         if authed_uid != Some(owner_uid) {
-            return (
-                StatusCode::FORBIDDEN,
-                Json(OrderResponse {
-                    state: "error".into(),
-                    order_id: Some(order.order_id),
-                    payment_url: None,
-                    item: None,
-                    detail: Some("Этот заказ привязан к другому аккаунту Vectra ID.".into()),
-                }),
+            return with_sensitive_headers(
+                (
+                    StatusCode::FORBIDDEN,
+                    Json(OrderResponse {
+                        state: "error".into(),
+                        order_id: Some(order.order_id),
+                        payment_url: None,
+                        item: None,
+                        detail: Some("Этот заказ привязан к другому аккаунту Vectra ID.".into()),
+                    }),
+                )
+                    .into_response(),
             );
         }
     }
     if order.state != "fulfilled" {
-        return bad_request("Заказ ещё не выдан.");
+        return with_sensitive_headers(bad_request("Заказ ещё не выдан.").into_response());
     }
     if !is_proxy_cheap_order(order.supplier_name.as_deref(), state.cfg.dry_run) {
-        return bad_request("Этот прокси не поддерживает переключение протокола.");
+        return with_sensitive_headers(
+            bad_request("Этот прокси не поддерживает переключение протокола.").into_response(),
+        );
     }
     let Some(proxy_id) = order
         .supplier_proxy_id
@@ -910,8 +924,36 @@ pub async fn switch_order_protocol(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     else {
-        return bad_request("Этот прокси не поддерживает переключение протокола.");
+        return with_sensitive_headers(
+            bad_request("Этот прокси не поддерживает переключение протокола.").into_response(),
+        );
     };
+
+    // Decrypt existing delivered item BEFORE calling supplier so corrupted/undecryptable rows
+    // fail safely with HTTP 500 and can NEVER wipe bundled `claude_account` credentials.
+    let mut item = match state.decrypt_delivered_item(&order) {
+        Ok(Some(it)) => it,
+        Ok(None) => {
+            error!(
+                order_id = %order.order_id,
+                "fulfilled order missing delivered payload during switch_order_protocol"
+            );
+            return with_sensitive_headers(
+                server_error("Не удалось прочитать данные заказа.").into_response(),
+            );
+        }
+        Err(e) => {
+            error!(
+                order_id = %order.order_id,
+                error = %e,
+                "decrypt_delivered_item failed during switch_order_protocol"
+            );
+            return with_sensitive_headers(
+                server_error("Не удалось расшифровать данные заказа.").into_response(),
+            );
+        }
+    };
+
     let opts: NormalizedOrderOptions =
         serde_json::from_str(&order.options_json).unwrap_or_default();
     let fallback_cc = opts.country_iso2.as_deref().unwrap_or("NL");
@@ -922,73 +964,77 @@ pub async fn switch_order_protocol(
         .await
     {
         Ok(creds) => {
-            let mut item = state
-                .decrypt_delivered_item(&order)
-                .ok()
-                .flatten()
-                .unwrap_or(StorePurchased {
-                    id: order.order_id.clone(),
-                    kind: "proxy".to_string(),
-                    title: format!("Прокси · {}", countries::display_ru(&creds.country)),
-                    country: Some(countries::display_ru(&creds.country)),
-                    expires_at: None,
-                    proxy_line: None,
-                    card_number: None,
-                    card_exp: None,
-                    card_cvc: None,
-                    billing_address: None,
-                    amount_usd: None,
-                    account_email: None,
-                    account_pass: None,
-                    bind_service: opts.bind_service.clone(),
-                    order_id: Some(order.order_id.clone()),
-                    renewable: Some(true),
-                });
             item.proxy_line = Some(creds.primary_line);
             item.order_id = Some(order.order_id.clone());
             item.renewable = Some(true);
+            if let Some(ref exp) = creds.expires_at {
+                item.expires_at = Some(format_expiry_short(exp));
+            }
             if item.bind_service.is_none() {
                 item.bind_service = opts.bind_service.clone();
             }
-            if let Ok(json_str) = serde_json::to_string(&item) {
-                if let Ok(enc) = state.cipher.encrypt_str(&json_str) {
-                    let _ = state
-                        .db
-                        .mark_order_fulfilled(
-                            &order.order_id,
-                            order.supplier_name.as_deref().unwrap_or("proxy_cheap"),
-                            order.supplier_order_id.as_deref(),
-                            Some(proxy_id),
-                            &enc,
-                        )
-                        .await;
+            let json_str = match serde_json::to_string(&item) {
+                Ok(s) => s,
+                Err(e) => {
+                    error!(order_id = %order.order_id, error = %e, "failed to serialize updated delivered item");
+                    return with_sensitive_headers(
+                        server_error("Не удалось сохранить обновлённые данные заказа.")
+                            .into_response(),
+                    );
                 }
+            };
+            let enc = match state.cipher.encrypt_str(&json_str) {
+                Ok(e) => e,
+                Err(e) => {
+                    error!(order_id = %order.order_id, error = %e, "failed to encrypt updated delivered item");
+                    return with_sensitive_headers(
+                        server_error("Не удалось зашифровать обновлённые данные заказа.")
+                            .into_response(),
+                    );
+                }
+            };
+            if let Err(e) = state
+                .db
+                .update_delivered_payload(&order.order_id, &enc)
+                .await
+            {
+                error!(order_id = %order.order_id, error = %e, "failed to persist updated delivered payload");
+                return with_sensitive_headers(
+                    server_error("Протокол переключён, но не удалось обновить запись заказа.")
+                        .into_response(),
+                );
             }
-            (
-                StatusCode::OK,
-                Json(OrderResponse {
-                    state: "paid".into(),
-                    order_id: Some(order.order_id),
-                    payment_url: None,
-                    item: Some(item),
-                    detail: None,
-                }),
+            with_sensitive_headers(
+                (
+                    StatusCode::OK,
+                    Json(OrderResponse {
+                        state: "paid".into(),
+                        order_id: Some(order.order_id),
+                        payment_url: None,
+                        item: Some(item),
+                        detail: None,
+                    }),
+                )
+                    .into_response(),
             )
         }
         Err(e) => {
             warn!(order_id, proxy_id, target, error = %e, "switch_order_protocol failed");
-            (
-                StatusCode::CONFLICT,
-                Json(OrderResponse {
-                    state: "error".into(),
-                    order_id: Some(order.order_id),
-                    payment_url: None,
-                    item: None,
-                    detail: Some(
-                        "Не удалось переключить протокол (поставщик разрешает смену 1 раз в месяц)."
-                            .into(),
-                    ),
-                }),
+            with_sensitive_headers(
+                (
+                    StatusCode::CONFLICT,
+                    Json(OrderResponse {
+                        state: "error".into(),
+                        order_id: Some(order.order_id),
+                        payment_url: None,
+                        item: None,
+                        detail: Some(
+                            "Не удалось переключить протокол (поставщик разрешает смену 1 раз в месяц)."
+                                .into(),
+                        ),
+                    }),
+                )
+                    .into_response(),
             )
         }
     }

@@ -425,6 +425,63 @@ func TestRunPrecheck(t *testing.T) {
 			t.Fatalf("expected inconsistent Claude: %#v", cl)
 		}
 	})
+
+	t.Run("unsupported country RU fails all services while preserving IP and country", func(t *testing.T) {
+		client := makeClient("192.0.2.50", "RU", "192.0.2.50", "RU", "192.0.2.50", "RU", false, false, "")
+		report := runPrecheck(context.Background(), client, "")
+		if report.Status != "fail" || report.IP != "192.0.2.50" || report.Country != "RU" {
+			t.Fatalf("unexpected report: %#v", report)
+		}
+		for _, svc := range services {
+			got := report.Services[svc]
+			if got.Status != "unsupported" || got.IP != "192.0.2.50" || got.Country != "RU" || got.Detail != "страна не поддерживается" {
+				t.Fatalf("service %s: %#v", svc, got)
+			}
+		}
+	})
+
+	t.Run("unsupported country UA fails all services", func(t *testing.T) {
+		client := makeClient("192.0.2.51", "UA", "192.0.2.51", "UA", "192.0.2.51", "UA", false, false, "")
+		report := runPrecheck(context.Background(), client, "")
+		if report.Status != "fail" || report.IP != "192.0.2.51" || report.Country != "UA" {
+			t.Fatalf("unexpected report: %#v", report)
+		}
+		for _, svc := range services {
+			if got := report.Services[svc]; got.Status != "unsupported" || got.Detail != "страна не поддерживается" {
+				t.Fatalf("service %s: %#v", svc, got)
+			}
+		}
+	})
+
+	t.Run("partial country support MD ok for Claude/ChatGPT unsupported for Antigravity", func(t *testing.T) {
+		client := makeClient("192.0.2.52", "MD", "192.0.2.52", "MD", "192.0.2.52", "MD", false, false, "")
+		report := runPrecheck(context.Background(), client, "")
+		if report.Status != "partial" || report.IP != "192.0.2.52" || report.Country != "MD" {
+			t.Fatalf("unexpected report: %#v", report)
+		}
+		if report.Services["Claude"].Status != "ok" || report.Services["ChatGPT"].Status != "ok" {
+			t.Fatalf("expected Claude and ChatGPT ok: %#v", report.Services)
+		}
+		if ag := report.Services["Antigravity"]; ag.Status != "unsupported" || ag.Country != "MD" || ag.Detail != "страна не поддерживается" {
+			t.Fatalf("expected Antigravity unsupported: %#v", ag)
+		}
+	})
+
+	t.Run("partial country support VE ok for Antigravity unsupported for Claude/ChatGPT", func(t *testing.T) {
+		client := makeClient("192.0.2.53", "VE", "192.0.2.53", "VE", "192.0.2.53", "VE", false, false, "")
+		report := runPrecheck(context.Background(), client, "")
+		if report.Status != "partial" || report.IP != "192.0.2.53" || report.Country != "VE" {
+			t.Fatalf("unexpected report: %#v", report)
+		}
+		if report.Services["Antigravity"].Status != "ok" {
+			t.Fatalf("expected Antigravity ok: %#v", report.Services)
+		}
+		for _, svc := range []string{"Claude", "ChatGPT"} {
+			if got := report.Services[svc]; got.Status != "unsupported" || got.Country != "VE" || got.Detail != "страна не поддерживается" {
+				t.Fatalf("expected %s unsupported: %#v", svc, got)
+			}
+		}
+	})
 }
 
 func TestPrecheckCommandInvalidInput(t *testing.T) {

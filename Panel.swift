@@ -565,6 +565,7 @@ struct VectraBadge: View {
             }
             Text(text)
                 .font(VectraTheme.ui(10.5, weight: .semibold))
+                .lineLimit(1)
         }
         .foregroundStyle(textColor ?? (muted ? VectraTheme.textMuted : accent))
         .padding(.horizontal, 8)
@@ -585,6 +586,7 @@ struct VectraBadge: View {
                 lineWidth: 1
             )
         )
+        .fixedSize()
         .animation(VectraMotion.card, value: text)
     }
 }
@@ -1037,12 +1039,56 @@ struct VectraTextLinkButtonStyle: ButtonStyle {
     }
 }
 
+struct VectraToggleStyle: ToggleStyle {
+    @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    func makeBody(configuration: Configuration) -> some View {
+        let on = configuration.isOn
+        Button {
+            if reduceMotion {
+                configuration.isOn.toggle()
+            } else {
+                withAnimation(VectraMotion.control) {
+                    configuration.isOn.toggle()
+                }
+            }
+        } label: {
+            ZStack(alignment: on ? .trailing : .leading) {
+                Capsule()
+                    .fill(on ? VectraTheme.cyanDark : VectraTheme.bgDeep)
+                    .overlay(
+                        Capsule().strokeBorder(
+                            on ? VectraTheme.cyan.opacity(0.85) : VectraTheme.border,
+                            lineWidth: 1
+                        )
+                    )
+                Circle()
+                    .fill(Color.white)
+                    .shadow(color: Color.black.opacity(0.32), radius: 1.5, x: 0, y: 1)
+                    .frame(width: 14, height: 14)
+                    .padding(3)
+            }
+            .frame(width: 34, height: 20)
+            .opacity(isEnabled ? 1 : 0.45)
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .accessibilityRepresentation {
+            Toggle(isOn: configuration.$isOn) {
+                configuration.label
+            }
+        }
+    }
+}
+
 struct VectraFieldStyle: ViewModifier {
+    var mono: Bool = true
     func body(content: Content) -> some View {
         let shape = RoundedRectangle(cornerRadius: VectraTheme.radiusMd, style: .continuous)
         content
             .textFieldStyle(.plain)
-            .font(VectraTheme.mono(12, weight: .regular))
+            .font(mono ? VectraTheme.mono(12, weight: .regular) : VectraTheme.ui(12, weight: .regular))
             .foregroundStyle(VectraTheme.textStrong)
             .padding(.horizontal, 10)
             .padding(.vertical, 7)
@@ -1052,8 +1098,50 @@ struct VectraFieldStyle: ViewModifier {
 }
 
 extension View {
-    func vectraField() -> some View {
-        modifier(VectraFieldStyle())
+    func vectraField(mono: Bool = true) -> some View {
+        modifier(VectraFieldStyle(mono: mono))
+    }
+}
+
+private struct VectraFlowLayout: Layout {
+    var spacing: CGFloat = 5
+    var rowSpacing: CGFloat = 5
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let maxWidth = proposal.width ?? .infinity
+        var x: CGFloat = 0
+        var y: CGFloat = 0
+        var rowHeight: CGFloat = 0
+        var maxRowWidth: CGFloat = 0
+        for view in subviews {
+            let size = view.sizeThatFits(.unspecified)
+            if x > 0 && x + size.width > maxWidth {
+                x = 0
+                y += rowHeight + rowSpacing
+                rowHeight = 0
+            }
+            maxRowWidth = max(maxRowWidth, x + size.width)
+            x += size.width + spacing
+            rowHeight = max(rowHeight, size.height)
+        }
+        return CGSize(width: maxRowWidth, height: y + rowHeight)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        var x = bounds.minX
+        var y = bounds.minY
+        var rowHeight: CGFloat = 0
+        for view in subviews {
+            let size = view.sizeThatFits(.unspecified)
+            if x > bounds.minX && x + size.width > bounds.maxX {
+                x = bounds.minX
+                y += rowHeight + rowSpacing
+                rowHeight = 0
+            }
+            view.place(at: CGPoint(x: x, y: y), proposal: ProposedViewSize(size))
+            x += size.width + spacing
+            rowHeight = max(rowHeight, size.height)
+        }
     }
 }
 
@@ -1199,21 +1287,14 @@ struct GuardPanel: View {
     private func friendlyExplanation(for hosts: [String]) -> String {
         let raw = model.explanation(for: hosts)
         if !raw.contains("IP123") && !raw.contains("IPinfo") { return raw }
-        let worst = hosts.map { model.displayedFinding($0) }.max { $0.rawValue < $1.rawValue }
-        switch worst {
-        case .reputationOnly: return "Страна и репутация адреса проверены, но оценка для ИИ пришла для другого выхода."
-        case .trustUnavailable: return "Проверка репутации пока не ответила. Guard повторит её автоматически."
-        case .infoUnavailable: return "Сведения об адресе пока не подтверждены. Guard повторит проверку."
-        case .regionConflict: return "Сервисы определяют разные страны для этого IP. Уточните выход перед входом."
-        case .moderateIP: return "У адреса средний риск. Лучше сменить выход перед входом."
-        case .riskyIP: return "У адреса высокий риск блокировки. Смените выход перед входом."
-        case .riskyAI: return "Этот IP помечен как опасный для ИИ. Смените выход перед входом."
-        default:
-            return raw
-                .replacingOccurrences(of: "по IP123", with: "по проверке")
-                .replacingOccurrences(of: "IP123", with: "Проверка репутации")
-                .replacingOccurrences(of: "IPinfo", with: "Проверка адреса")
+        if let worst = hosts.map({ model.displayedFinding($0) }).max(by: { $0.rawValue < $1.rawValue }) {
+            let friendly = worst.friendlyExplanation
+            if !friendly.contains("IP123") && !friendly.contains("IPinfo") { return friendly }
         }
+        return raw
+            .replacingOccurrences(of: "по IP123", with: "по проверке")
+            .replacingOccurrences(of: "IP123", with: "Проверка репутации")
+            .replacingOccurrences(of: "IPinfo", with: "Проверка адреса")
     }
     private func paused(_ service:String?) -> Bool {
         if proxy.paused {return true}
@@ -1274,7 +1355,7 @@ struct GuardPanel: View {
         if model.proxySettings { return "Общий прокси" }
         if model.permissions { return "Настройки" }
         if model.showHistory { return "История IP" }
-        if model.technical { return "Диагностика" }
+        if model.technical { return "Технические сведения" }
         if let service = model.selectedService { return service }
         return "AI Exit Guard"
     }
@@ -1560,7 +1641,7 @@ struct GuardPanel: View {
                             quickBuyProxy()
                         }
                         .buttonStyle(VectraPrimaryButtonStyle(fullWidth: true))
-                        .disabled(store.busy)
+                        .disabled(store.busy || store.isAwaitingPayment)
                         if model.selectedService != nil && !store.statusMessage.isEmpty {
                             Text(store.statusMessage)
                                 .font(VectraTheme.ui(11, weight: .medium))
@@ -1613,7 +1694,7 @@ struct GuardPanel: View {
                 }
                 Spacer(minLength:4)
                 Toggle("Защищённый DNS",isOn:Binding(get:{ model.systemDNSEnabled },set:{ model.setSystemDNSEnabled($0) }))
-                    .labelsHidden().toggleStyle(.switch).controlSize(.small)
+                    .labelsHidden().toggleStyle(VectraToggleStyle())
             }
         }
 
@@ -1777,8 +1858,27 @@ struct GuardPanel: View {
 
     @ViewBuilder
     private func technicalPage(_ service: String) -> some View {
-        ForEach(hosts(service),id:\.self){host in
-            diagnostics(host,service)
+        let serviceHosts = hosts(service)
+        let hasData = serviceHosts.contains { model.rows[$0] != nil }
+        if !hasData {
+            VectraCard(padding: 14) {
+                HStack(spacing: 10) {
+                    VectraIconWell(symbol: "terminal", tint: VectraTheme.textMuted, backgroundTint: VectraTheme.textMuted, size: 28)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Данных проверки пока нет")
+                            .font(VectraTheme.ui(12.5, weight: .semibold))
+                            .foregroundStyle(VectraTheme.textStrong)
+                        Text("Подключите прокси или нажмите «Проверить адрес», чтобы увидеть технические сведения.")
+                            .font(VectraTheme.ui(11, weight: .regular))
+                            .foregroundStyle(VectraTheme.textMuted)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+            }
+        } else {
+            ForEach(serviceHosts, id: \.self) { host in
+                diagnostics(host, service)
+            }
         }
         Button(model.reportCopied ? "Отчёт скопирован" : "Скопировать отчёт") {
             model.copyDiagnosticReport()
@@ -1825,7 +1925,7 @@ struct GuardPanel: View {
                 ?? proxy.prechecks[epKey]?.localizedCountry
                 ?? ""
             let ip = !indiv.Expected.isEmpty ? indiv.Expected : "\(indiv.Endpoint.Host):\(indiv.Endpoint.Port)"
-            return country.isEmpty ? "Свой прокси · \(ip)" : "Свой прокси · \(country) · \(ip)"
+            return country.isEmpty ? "Свой прокси · \(ip)" : "Свой прокси · \(country)\n\(ip)"
         }
         if currentPlan.CommonPaused != true {
             return "Общий прокси"
@@ -1913,6 +2013,29 @@ struct GuardPanel: View {
         }
     }
 
+    private func humanizeSignals(_ tags: [String]) -> String {
+        tags.map { tag in
+            switch tag.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+            case "proxy": return "прокси"
+            case "hosting": return "дата-центр"
+            case "vpn": return "VPN"
+            case "tor": return "Tor"
+            case "relay": return "ретранслятор"
+            case "mobile": return "мобильная сеть"
+            case "residential": return "домашняя сеть"
+            default: return tag
+            }
+        }.joined(separator: ", ")
+    }
+
+    private func humanizeDetail(_ raw: String) -> String {
+        raw
+            .replacingOccurrences(of: "IP123: ", with: "")
+            .replacingOccurrences(of: "IP123", with: "Проверка репутации")
+            .replacingOccurrences(of: "IPinfo: ", with: "")
+            .replacingOccurrences(of: "IPinfo", with: "Проверка сети")
+    }
+
     @ViewBuilder func diagnostics(_ host:String,_ name:String)->some View {
         if let r=model.rows[host]{
             let current=model.fresh.contains(host)
@@ -1921,24 +2044,25 @@ struct GuardPanel: View {
                     Text(r.Host)
                         .font(VectraTheme.mono(12.5, weight: .bold))
                         .foregroundStyle(VectraTheme.cyanLight)
-                    Text(current ? model.finding(r.Host).explanation : "Предыдущая проверка")
+                    Text(current ? model.finding(r.Host).friendlyExplanation : "Предыдущая проверка")
                         .font(VectraTheme.ui(11.5, weight: .regular))
                         .foregroundStyle(VectraTheme.text)
                         .fixedSize(horizontal: false, vertical: true)
                     VectraDivider(verticalPadding: 3)
                     Group {
-                        if !r.Detail.isEmpty { diagRow("Подробности", r.Detail) }
+                        if !r.Detail.isEmpty { diagRow("Подробности", humanizeDetail(r.Detail)) }
                         if let code=r.TraceCountry, !code.isEmpty { diagRow("Страна выхода", Locale(identifier:"ru").localizedString(forRegionCode:code) ?? code) }
                         if !r.IP.isEmpty { diagRow("IP проверки домена", r.IP, mono: true) }
-                        if !r.AssessmentIP.isEmpty { diagRow("IP соединения IP123", r.AssessmentIP, mono: true) }
+                        if !r.AssessmentIP.isEmpty { diagRow("IP проверки репутации", r.AssessmentIP, mono: true) }
                         if let trust=r.Trust { diagRow("Доверие "+name, String(format:"%.1f/100", trust), mono: true) }
-                        if let risk=r.Risk { diagRow("Общий риск IP123", String(format:"%.1f/100", risk), mono: true) }
-                        else if !r.RiskDetail.isEmpty { diagRow("Общий риск", r.RiskDetail) }
+                        if let risk=r.Risk { diagRow("Общий риск адреса", String(format:"%.1f/100", risk), mono: true) }
+                        else if !r.RiskDetail.isEmpty { diagRow("Общий риск", humanizeDetail(r.RiskDetail)) }
                         if !r.Network.isEmpty || !r.Country.isEmpty {
-                            diagRow("IPinfo", [r.Country, r.Network].filter{!$0.isEmpty}.joined(separator:" · "))
+                            let cName = r.Country.isEmpty ? "" : (Locale(identifier: "ru").localizedString(forRegionCode: r.Country) ?? r.Country)
+                            diagRow("Сеть и провайдер", [cName, r.Network].filter{!$0.isEmpty}.joined(separator:" · "))
                         }
-                        if let tags=r.Signals,!tags.isEmpty { diagRow("Признаки IPinfo", tags.joined(separator:", ")) }
-                        if !r.InfoDetail.isEmpty { diagRow("IPinfo заметка", r.InfoDetail) }
+                        if let tags=r.Signals,!tags.isEmpty { diagRow("Признаки сети", humanizeSignals(tags)) }
+                        if !r.InfoDetail.isEmpty { diagRow("Сведения о сети", humanizeDetail(r.InfoDetail)) }
                     }
                 }.textSelection(.enabled)
             }
@@ -1950,11 +2074,13 @@ struct GuardPanel: View {
             Text(label)
                 .font(VectraTheme.ui(11, weight: .regular))
                 .foregroundStyle(VectraTheme.textMuted)
+                .fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 6)
             Text(value)
                 .font(mono ? VectraTheme.mono(11, weight: .semibold) : VectraTheme.ui(11, weight: .medium))
                 .foregroundStyle(VectraTheme.textStrong)
                 .multilineTextAlignment(.trailing)
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
 }
@@ -2034,10 +2160,10 @@ private struct DiagnosticsReportCard:View {
 
             VStack(spacing: 6) {
                 TextField("Что пошло не так? (необязательно)", text: $model.diagNote)
-                    .vectraField()
+                    .vectraField(mono: false)
                     .disabled(model.diagBusy)
                 TextField("Ваш Telegram @username (необязательно)", text: $model.diagContact)
-                    .vectraField()
+                    .vectraField(mono: false)
                     .disabled(model.diagBusy)
             }
             .padding(.bottom, 8)
@@ -2073,10 +2199,14 @@ private struct DiagnosticsReportCard:View {
                             .foregroundStyle(VectraTheme.textMuted)
                     }
                     Spacer(minLength: 4)
-                    Button(model.diagCodeCopied ? "Скопировано" : "Код") {
+                    Button {
                         model.copyDiagReportID()
+                    } label: {
+                        Text(model.diagCodeCopied ? "Скопировано" : "Копировать код")
+                            .lineLimit(1)
                     }
                     .buttonStyle(VectraTonalButtonStyle(compact: true, positive: model.diagCodeCopied))
+                    .accessibilityLabel("Копировать код отчёта")
                 }
                 .padding(8)
                 .background(VectraTheme.teal.opacity(0.11), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
@@ -2096,74 +2226,89 @@ private struct DiagnosticsReportCard:View {
 private struct AntigravityPatchRow:View {
     @ObservedObject var patch:AntigravityPatch
     var body:some View {
-        HStack(alignment:.top,spacing:10) {
-            VectraIconWell(symbol: "wrench.and.screwdriver.fill", tint: patch.tint, backgroundTint: patch.tint, size: 28)
-            VStack(alignment:.leading,spacing:2) {
-                Text("Патч Antigravity")
-                    .font(VectraTheme.ui(12.5, weight: .semibold))
-                    .foregroundStyle(VectraTheme.textStrong)
-                Label(patch.title,systemImage:patch.symbol)
-                    .font(VectraTheme.ui(11, weight: .medium))
-                    .foregroundStyle(patch.tint)
-                if !patch.subtitle.isEmpty {
-                    Text(patch.subtitle)
-                        .font(VectraTheme.ui(10.5, weight: .regular))
-                        .foregroundStyle(VectraTheme.textMuted)
-                        .fixedSize(horizontal:false,vertical:true)
-                }
-                if !patch.actionError.isEmpty {
-                    Text(patch.actionError)
-                        .font(VectraTheme.ui(10.5, weight: .medium))
-                        .foregroundStyle(VectraTheme.dangerText)
-                        .fixedSize(horizontal:false,vertical:true)
-                }
-                if !patch.updateNote.isEmpty {
-                    Text(patch.updateNote)
-                        .font(VectraTheme.ui(10.5, weight: .regular))
-                        .foregroundStyle(patch.update=="error" ? VectraTheme.dangerText : VectraTheme.textMuted)
-                        .fixedSize(horizontal:false,vertical:true)
-                }
-                if patch.state == "partial" {
-                    HStack(spacing: 6) {
-                        Button("Восстановить"){ patch.restore() }
-                            .buttonStyle(VectraNeutralButtonStyle(compact: true))
-                            .disabled(patch.busy)
-                        if patch.canInstallUpdate {
-                            Button("Обновить патчер"){ patch.installUpdate() }
-                                .buttonStyle(VectraTonalButtonStyle(compact: true))
-                        }
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment:.top,spacing:10) {
+                VectraIconWell(symbol: "wrench.and.screwdriver.fill", tint: patch.tint, backgroundTint: patch.tint, size: 28)
+                VStack(alignment:.leading,spacing:2) {
+                    Text("Патч Antigravity")
+                        .font(VectraTheme.ui(12.5, weight: .semibold))
+                        .foregroundStyle(VectraTheme.textStrong)
+                    Label(patch.title,systemImage:patch.symbol)
+                        .font(VectraTheme.ui(11, weight: .medium))
+                        .foregroundStyle(patch.tint)
+                        .fixedSize(horizontal: false, vertical: true)
+                    if !patch.subtitle.isEmpty {
+                        Text(patch.subtitle)
+                            .font(VectraTheme.ui(10.5, weight: .regular))
+                            .foregroundStyle(VectraTheme.textMuted)
+                            .fixedSize(horizontal:false,vertical:true)
                     }
-                    .padding(.top, 4)
-                } else if patch.canInstallUpdate {
-                    Button("Обновить патчер"){ patch.installUpdate() }
-                        .buttonStyle(VectraTonalButtonStyle(compact: true))
-                        .padding(.top, 4)
+                    if !patch.actionError.isEmpty {
+                        Text(patch.actionError)
+                            .font(VectraTheme.ui(10.5, weight: .medium))
+                            .foregroundStyle(VectraTheme.dangerText)
+                            .fixedSize(horizontal:false,vertical:true)
+                    }
+                    if !patch.updateNote.isEmpty {
+                        Text(patch.updateNote)
+                            .font(VectraTheme.ui(10.5, weight: .regular))
+                            .foregroundStyle(patch.update=="error" ? VectraTheme.dangerText : VectraTheme.textMuted)
+                            .fixedSize(horizontal:false,vertical:true)
+                    }
                 }
-            }
-            Spacer(minLength:4)
-            HStack(spacing:6) {
-                Button { patch.checkUpdate() } label:{
-                    Image(systemName:"arrow.triangle.2.circlepath")
-                        .font(.system(size: 11.5, weight: .semibold))
-                        .foregroundStyle(VectraTheme.textMuted)
-                }
-                .buttonStyle(.plain).disabled(patch.busy)
-                .accessibilityLabel("Проверить обновление патчера")
-                Button { patch.refresh() } label:{
-                    Image(systemName:"arrow.clockwise")
-                        .font(.system(size: 11.5, weight: .semibold))
-                        .foregroundStyle(VectraTheme.textMuted)
-                }
-                .buttonStyle(.plain).disabled(patch.busy)
-                .accessibilityLabel("Проверить состояние патча")
-                if patch.canRestore && !patch.canPatch {
-                    Button("Восстановить"){ patch.restore() }
+                Spacer(minLength:4)
+                HStack(spacing:6) {
+                    Button { patch.checkUpdate() } label:{
+                        Image(systemName:"arrow.triangle.2.circlepath")
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .frame(width: 14, height: 14)
+                    }
+                    .buttonStyle(VectraInlineButtonStyle(horizontalPadding: 6))
+                    .disabled(patch.busy)
+                    .help("Проверить обновление патчера")
+                    .accessibilityLabel("Проверить обновление патчера")
+                    Button { patch.refresh() } label:{
+                        Image(systemName:"arrow.clockwise")
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .frame(width: 14, height: 14)
+                    }
+                    .buttonStyle(VectraInlineButtonStyle(horizontalPadding: 6))
+                    .disabled(patch.busy)
+                    .help("Проверить состояние патча")
+                    .accessibilityLabel("Проверить состояние патча")
+                    if patch.canRestore && !patch.canPatch {
+                        Button { patch.restore() } label: {
+                            Text("Восстановить").lineLimit(1).fixedSize()
+                        }
                         .buttonStyle(VectraNeutralButtonStyle(compact: true))
                         .disabled(patch.busy)
-                } else {
-                    Button("Пропатчить"){ patch.apply() }
+                    } else {
+                        Button { patch.apply() } label: {
+                            Text("Пропатчить").lineLimit(1).fixedSize()
+                        }
                         .buttonStyle(VectraPrimaryButtonStyle(compact: true))
                         .disabled(!patch.canPatch)
+                    }
+                }
+                .fixedSize()
+                .layoutPriority(1)
+            }
+            if patch.state == "partial" || patch.canInstallUpdate {
+                HStack(spacing: 8) {
+                    if patch.state == "partial" {
+                        Button { patch.restore() } label: {
+                            Text("Восстановить").lineLimit(1)
+                        }
+                        .buttonStyle(VectraNeutralButtonStyle(compact: true, fullWidth: true))
+                        .disabled(patch.busy)
+                    }
+                    if patch.canInstallUpdate {
+                        Button { patch.installUpdate() } label: {
+                            Text("Обновить патчер").lineLimit(1)
+                        }
+                        .buttonStyle(VectraTonalButtonStyle(compact: true, fullWidth: true))
+                        .disabled(patch.busy)
+                    }
                 }
             }
         }
@@ -2219,8 +2364,7 @@ private struct MainProxyCard:View {
                 set: { monitor.setIPProtection($0) }
             ))
             .labelsHidden()
-            .toggleStyle(.switch)
-            .controlSize(.small)
+            .toggleStyle(VectraToggleStyle())
         }
     }
 
@@ -2300,7 +2444,7 @@ private struct MainProxyCard:View {
                                 Text("Ждём подтверждения оплаты")
                                     .font(VectraTheme.ui(12, weight: .semibold))
                                     .foregroundStyle(VectraTheme.textStrong)
-                                Text("После оплаты прокси подключится автоматически.")
+                                Text(store.pendingIsRenew ? "После оплаты срок прокси продлится автоматически." : "После оплаты прокси подключится автоматически.")
                                     .font(VectraTheme.ui(10.5, weight: .regular))
                                     .foregroundStyle(VectraTheme.textMuted)
                                     .fixedSize(horizontal: false, vertical: true)
@@ -2311,7 +2455,7 @@ private struct MainProxyCard:View {
                                 Button("Открыть оплату") {
                                     store.openPendingPayment()
                                 }
-                                .buttonStyle(VectraTonalButtonStyle(compact: true, fullWidth: true))
+                                .buttonStyle(VectraPrimaryButtonStyle(compact: true, fullWidth: true))
                             }
                             Button("Отменить") {
                                 store.cancelPendingOrder()
@@ -2361,11 +2505,12 @@ private struct MainProxyCard:View {
                 // Case 2: Connected
                 if proxy.ready {
                     if !individuals.isEmpty {
-                        HStack(spacing: 5) {
+                        VectraFlowLayout(spacing: 5, rowSpacing: 5) {
                             ForEach(individuals, id: \.service) { item in
                                 Text("\(item.service): свой IP")
                                     .font(VectraTheme.ui(10, weight: .semibold))
                                     .foregroundStyle(VectraTheme.cyanLight)
+                                    .lineLimit(1)
                                     .padding(.horizontal, 7)
                                     .padding(.vertical, 3)
                                     .background(VectraTheme.cyan.opacity(0.12), in: RoundedRectangle(cornerRadius: VectraTheme.radiusXs, style: .continuous))
@@ -2387,11 +2532,13 @@ private struct MainProxyCard:View {
                                         .font(VectraTheme.ui(13, weight: .semibold))
                                         .foregroundStyle(VectraTheme.textStrong)
                                         .lineLimit(1)
+                                        .layoutPriority(1)
                                     if !primary.secondaryAddress.isEmpty {
                                         Text(primary.secondaryAddress)
                                             .font(VectraTheme.mono(11, weight: .regular))
                                             .foregroundStyle(VectraTheme.textMuted)
                                             .lineLimit(1)
+                                            .truncationMode(.middle)
                                     }
                                 }
                                 if isPrechecking {
@@ -2415,11 +2562,20 @@ private struct MainProxyCard:View {
                                 }
                             }
                             Spacer(minLength: 4)
-                            Button("Подключить") {
-                                connectItem(primary)
+                            HStack(spacing: 6) {
+                                Button(isPrechecking ? "…" : "Тест") {
+                                    proxy.precheck(line: primary.connectionLine, scheme: primary.endpoint.Scheme, key: primary.id)
+                                }
+                                .buttonStyle(VectraNeutralButtonStyle(compact: true))
+                                .disabled(isPrechecking || proxy.busy)
+                                .accessibilityLabel("Проверить прокси \(primary.primaryLabel)")
+
+                                Button("Подключить") {
+                                    connectItem(primary)
+                                }
+                                .buttonStyle(VectraPrimaryButtonStyle(compact: true))
+                                .disabled(proxy.busy)
                             }
-                            .buttonStyle(VectraPrimaryButtonStyle(compact: true))
-                            .disabled(proxy.busy)
                         }
                         .padding(.horizontal, 10)
                         .padding(.vertical, 8)
@@ -2480,67 +2636,69 @@ private struct MainProxyCard:View {
                     ipProtectionRow
                 } else if !isBroken {
                     // Case 4: Brand new user (0 proxies) — calm, minimal, 1 clear primary CTA
-                    VectraDivider()
-                    VStack(alignment: .leading, spacing: 8) {
-                        HStack(spacing: 6) {
-                            Text("Чистый IP · \(store.selectedCountry) · \(store.selectedMonths) мес")
-                                .font(VectraTheme.ui(11.5, weight: .regular))
-                                .foregroundStyle(VectraTheme.textMuted)
-                                .lineLimit(1)
-                            Spacer(minLength: 4)
-                            Button("Изменить") {
-                                monitor.store.open("proxy")
+                    if !store.isAwaitingPayment {
+                        VectraDivider()
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack(spacing: 6) {
+                                Text("Чистый IP · \(store.selectedCountry) · \(store.selectedMonths) мес")
+                                    .font(VectraTheme.ui(11.5, weight: .regular))
+                                    .foregroundStyle(VectraTheme.textMuted)
+                                    .lineLimit(1)
+                                Spacer(minLength: 4)
+                                Button("Изменить") {
+                                    monitor.store.open("proxy")
+                                }
+                                .buttonStyle(VectraTextLinkButtonStyle())
                             }
-                            .buttonStyle(VectraTextLinkButtonStyle())
-                        }
 
-                        Button {
-                            if proxyAvailable {
-                                monitor.store.createOrder([
-                                    "productId": "proxy",
-                                    "country": monitor.store.selectedCountry,
-                                    "months": monitor.store.selectedMonths,
-                                    "protocol": monitor.store.selectedProtocol
-                                ])
-                            } else {
-                                monitor.store.open("proxy")
+                            Button {
+                                if proxyAvailable {
+                                    monitor.store.createOrder([
+                                        "productId": "proxy",
+                                        "country": monitor.store.selectedCountry,
+                                        "months": monitor.store.selectedMonths,
+                                        "protocol": monitor.store.selectedProtocol
+                                    ])
+                                } else {
+                                    monitor.store.open("proxy")
+                                }
+                            } label: {
+                                Text(proxyAvailable ? "Купить чистый IP\(priceSuffix)" : "Выбрать чистый IP")
                             }
-                        } label: {
-                            Text(proxyAvailable ? "Купить чистый IP\(priceSuffix)" : "Выбрать чистый IP")
-                        }
-                        .buttonStyle(VectraPrimaryButtonStyle(fullWidth: true))
-                        .disabled(store.busy)
+                            .buttonStyle(VectraPrimaryButtonStyle(fullWidth: true))
+                            .disabled(store.busy || store.isAwaitingPayment)
 
-                        if !store.isAwaitingPayment && !store.statusMessage.isEmpty {
-                            Text(store.statusMessage)
-                                .font(VectraTheme.ui(11, weight: .medium))
-                                .foregroundStyle(VectraTheme.cyanLight)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-
-                        if store.auth == nil && store.authBusy {
-                            HStack(spacing: 8) {
-                                ProgressView().controlSize(.small)
-                                Text("Ждём вход через Vectra ID…")
+                            if !store.statusMessage.isEmpty {
+                                Text(store.statusMessage)
                                     .font(VectraTheme.ui(11, weight: .medium))
                                     .foregroundStyle(VectraTheme.cyanLight)
-                                Spacer()
-                                Button("Отменить") { store.cancelVectraLogin() }
-                                    .buttonStyle(VectraInlineButtonStyle())
+                                    .fixedSize(horizontal: false, vertical: true)
                             }
-                        } else {
-                            HStack(spacing: 8) {
-                                Button("Свой прокси") {
-                                    proxy.replacing = true
-                                    monitor.proxySettings = true
-                                }
-                                .buttonStyle(VectraNeutralButtonStyle(compact: true, fullWidth: true))
 
-                                if store.auth == nil {
-                                    Button("Войти · Vectra ID") {
-                                        store.startVectraLogin()
+                            if store.auth == nil && store.authBusy {
+                                HStack(spacing: 8) {
+                                    ProgressView().controlSize(.small)
+                                    Text("Ждём вход через Vectra ID…")
+                                        .font(VectraTheme.ui(11, weight: .medium))
+                                        .foregroundStyle(VectraTheme.cyanLight)
+                                    Spacer()
+                                    Button("Отменить") { store.cancelVectraLogin() }
+                                        .buttonStyle(VectraInlineButtonStyle())
+                                }
+                            } else {
+                                HStack(spacing: 8) {
+                                    Button("Свой прокси") {
+                                        proxy.replacing = true
+                                        monitor.proxySettings = true
                                     }
                                     .buttonStyle(VectraNeutralButtonStyle(compact: true, fullWidth: true))
+
+                                    if store.auth == nil {
+                                        Button("Войти · Vectra ID") {
+                                            store.startVectraLogin()
+                                        }
+                                        .buttonStyle(VectraNeutralButtonStyle(compact: true, fullWidth: true))
+                                    }
                                 }
                             }
                         }
@@ -2707,7 +2865,7 @@ private struct ServiceProxyEditor:View {
                         .overlay(RoundedRectangle(cornerRadius: VectraTheme.radiusSm, style: .continuous).strokeBorder(VectraTheme.border, lineWidth: 1))
 
                         Button(proxy.measuring ? "Проверяем…" : "Проверить все") {
-                            proxy.checkLibrary()
+                            proxy.checkLibrary(store: store)
                         }
                         .buttonStyle(VectraNeutralButtonStyle(compact: true))
                         .disabled(proxy.measuring || proxy.busy)
@@ -2717,7 +2875,7 @@ private struct ServiceProxyEditor:View {
                         VectraSectionLabel("Выберите прокси")
                         Spacer()
                         Button(proxy.measuring ? "Проверяем…" : "Проверить все") {
-                            proxy.checkLibrary()
+                            proxy.checkLibrary(store: store)
                         }
                         .buttonStyle(VectraInlineButtonStyle())
                         .disabled(proxy.measuring || proxy.busy)
@@ -2767,6 +2925,7 @@ private struct ServiceProxyEditor:View {
                             }
                             .buttonStyle(.plain)
                             .disabled(proxy.busy)
+                            .accessibilityAddTraits(usingCommon ? .isSelected : [])
                         }
 
                         ForEach(Array(filtered.enumerated()), id: \.element.id) { idx, item in
@@ -2796,11 +2955,13 @@ private struct ServiceProxyEditor:View {
                                                     .font(VectraTheme.ui(12.5, weight: .semibold))
                                                     .foregroundStyle(VectraTheme.textStrong)
                                                     .lineLimit(1)
+                                                    .layoutPriority(1)
                                                 if !item.secondaryAddress.isEmpty {
                                                     Text(item.secondaryAddress)
                                                         .font(VectraTheme.mono(10.5, weight: .regular))
                                                         .foregroundStyle(VectraTheme.textMuted)
                                                         .lineLimit(1)
+                                                        .truncationMode(.middle)
                                                 }
                                             }
                                             if isPrechecking {
@@ -2833,6 +2994,7 @@ private struct ServiceProxyEditor:View {
                                 }
                                 .buttonStyle(.plain)
                                 .disabled(proxy.busy)
+                                .accessibilityAddTraits(assigned ? .isSelected : [])
 
                                 Button {
                                     proxy.precheck(line: item.connectionLine, scheme: item.endpoint.Scheme, key: item.id)
@@ -2845,6 +3007,7 @@ private struct ServiceProxyEditor:View {
                                 }
                                 .buttonStyle(VectraInlineButtonStyle())
                                 .disabled(isPrechecking || proxy.busy)
+                                .accessibilityLabel("Проверить прокси \(item.primaryLabel)")
                             }
                             .padding(.horizontal, 10)
                             .padding(.vertical, 2)
@@ -2856,7 +3019,8 @@ private struct ServiceProxyEditor:View {
                             ScrollView {
                                 listRows
                             }
-                            .frame(maxHeight: 224)
+                            .scrollIndicators(.visible)
+                            .frame(maxHeight: 208)
                         } else {
                             listRows
                         }
@@ -2889,11 +3053,23 @@ private struct ServiceProxyEditor:View {
 
             // Clean, equal-height action footer
             if available.isEmpty {
+                HStack(spacing: 6) {
+                    Text("\(store.selectedCountry) · \(service == "Antigravity" ? 1 : store.selectedMonths) мес")
+                        .font(VectraTheme.ui(11, weight: .regular))
+                        .foregroundStyle(VectraTheme.textMuted)
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                    Button("Изменить") {
+                        store.open("proxy")
+                    }
+                    .buttonStyle(VectraTextLinkButtonStyle())
+                }
+
                 Button("Купить IP для \(service)\(proxyAvailable ? (service == "Antigravity" ? oneMonthPriceSuffix : proxyPriceSuffix) : "")") {
                     if service == "Antigravity" { buyIndividualProxy() } else { buyGeneralProxy() }
                 }
                 .buttonStyle(VectraPrimaryButtonStyle(fullWidth: true))
-                .disabled(store.busy)
+                .disabled(store.busy || store.isAwaitingPayment)
 
                 if store.auth == nil && store.authBusy {
                     HStack(spacing: 8) {
@@ -2935,7 +3111,7 @@ private struct ServiceProxyEditor:View {
                         buyIndividualProxy()
                     }
                     .buttonStyle(VectraTonalButtonStyle(compact: true, fullWidth: true))
-                    .disabled(store.busy)
+                    .disabled(store.busy || store.isAwaitingPayment)
                 }
             }
 

@@ -138,12 +138,29 @@ func storeAuthToken() string {
 	return strings.TrimSpace(os.Getenv("GUARD_STORE_TOKEN"))
 }
 
+func isValidStoreID(id string) bool {
+	if len(id) == 0 || len(id) > 128 {
+		return false
+	}
+	for i := 0; i < len(id); i++ {
+		c := id[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-') {
+			return false
+		}
+	}
+	return true
+}
+
 // storeDoRequest tries the geo-split Vectra Pay edge first and transparently fails over
-// to api-app.vectra-pro.net on network error, timeout, or 5xx so Russian and EU users
-// stay resilient even if one edge hiccups.
+// to api-app.vectra-pro.net on network error, timeout, or 5xx (for idempotent requests)
+// so Russian and EU users stay resilient even if one edge hiccups.
 func storeDoRequest(ctx context.Context, method, path string, payload []byte, timeout time.Duration) (int, []byte, error) {
-	urls := storeBaseURLs()
+	return storeDoRequestWithURLs(ctx, storeBaseURLs(), method, path, payload, timeout)
+}
+
+func storeDoRequestWithURLs(ctx context.Context, urls []string, method, path string, payload []byte, timeout time.Duration) (int, []byte, error) {
 	token := storeAuthToken()
+	idempotent := method == http.MethodGet || method == http.MethodHead
 	var lastErr error
 	var lastStatus int
 	var lastBody []byte
@@ -180,7 +197,7 @@ func storeDoRequest(ctx context.Context, method, path string, payload []byte, ti
 		}
 		lastStatus = resp.StatusCode
 		lastBody = body
-		if resp.StatusCode >= 500 && idx+1 < len(urls) {
+		if idempotent && resp.StatusCode >= 500 && idx+1 < len(urls) {
 			lastErr = fmt.Errorf("HTTP %d", resp.StatusCode)
 			continue
 		}
@@ -289,14 +306,22 @@ func storeCreateOrder(ctx context.Context, payload []byte) storeOrderReport {
 
 func storePollOrder(ctx context.Context, orderID string) storeOrderReport {
 	cleanID := strings.TrimSpace(orderID)
-	if cleanID == "" || strings.ContainsAny(cleanID, "/\\?# ") {
+	if !isValidStoreID(cleanID) {
 		return storeOrderReport{State: "error", Detail: "Некорректный номер заказа.", Rc: 1}
 	}
-	status, body, err := storeDoRequest(ctx, http.MethodGet, "/orders/"+cleanID, nil, 15*time.Second)
+	status, body, err := storeDoRequest(ctx, http.MethodGet, "/orders/"+url.PathEscape(cleanID), nil, 15*time.Second)
 	if err != nil {
 		return storeOrderReport{State: "error", Detail: err.Error(), Rc: 1}
 	}
 	if status != http.StatusOK {
+		var errBody struct {
+			Detail string `json:"detail"`
+		}
+		if json.Unmarshal(body, &errBody) == nil {
+			if detail := strings.TrimSpace(errBody.Detail); detail != "" {
+				return storeOrderReport{State: "error", Detail: detail, Rc: 1}
+			}
+		}
 		return storeOrderReport{State: "error", Detail: fmt.Sprintf("Сервер ответил HTTP %d", status), Rc: 1}
 	}
 	var report storeOrderReport
@@ -318,11 +343,11 @@ func storeSwitchProtocol(ctx context.Context, payload []byte) storeOrderReport {
 	}
 	cleanID := strings.TrimSpace(req.OrderID)
 	proto := strings.ToLower(strings.TrimSpace(req.Protocol))
-	if cleanID == "" || strings.ContainsAny(cleanID, "/\\?# ") || (proto != "socks5" && proto != "http") {
+	if !isValidStoreID(cleanID) || (proto != "socks5" && proto != "http") {
 		return storeOrderReport{State: "error", Detail: "Некорректный заказ или протокол.", Rc: 1}
 	}
 	bodyBytes, _ := json.Marshal(map[string]string{"protocol": proto})
-	status, body, err := storeDoRequest(ctx, http.MethodPost, "/orders/"+cleanID+"/protocol", bodyBytes, 30*time.Second)
+	status, body, err := storeDoRequest(ctx, http.MethodPost, "/orders/"+url.PathEscape(cleanID)+"/protocol", bodyBytes, 30*time.Second)
 	if err != nil {
 		return storeOrderReport{State: "error", Detail: err.Error(), Rc: 1}
 	}
@@ -361,10 +386,10 @@ func storeAuthStart(ctx context.Context) storeAuthStartReport {
 
 func storeAuthPoll(ctx context.Context, sessionID string) storeAuthPollReport {
 	cleanID := strings.TrimSpace(sessionID)
-	if cleanID == "" || strings.ContainsAny(cleanID, "/\\?# ") {
+	if !isValidStoreID(cleanID) {
 		return storeAuthPollReport{State: "error", Detail: "Некорректная сессия входа.", Rc: 1}
 	}
-	status, body, err := storeDoRequest(ctx, http.MethodGet, "/auth/poll/"+cleanID, nil, 12*time.Second)
+	status, body, err := storeDoRequest(ctx, http.MethodGet, "/auth/poll/"+url.PathEscape(cleanID), nil, 12*time.Second)
 	if err != nil {
 		return storeAuthPollReport{State: "error", Detail: err.Error(), Rc: 1}
 	}

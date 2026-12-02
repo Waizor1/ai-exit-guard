@@ -177,12 +177,27 @@ func antigravityDownloadedEngine() (string, antigravityEngineState, bool) {
 		return "", antigravityEngineState{}, false
 	}
 	script := filepath.Join(dir, "antigravity_patcher.py")
-	if info, err := os.Stat(script); err != nil || info.IsDir() {
+	if info, err := os.Lstat(script); err != nil || !info.Mode().IsRegular() {
 		return "", antigravityEngineState{}, false
 	}
 	var state antigravityEngineState
-	if data, err := os.ReadFile(filepath.Join(dir, "state.json")); err == nil {
-		_ = json.Unmarshal(data, &state)
+	stateData, err := os.ReadFile(filepath.Join(dir, "state.json"))
+	if err != nil || json.Unmarshal(stateData, &state) != nil {
+		return "", antigravityEngineState{}, false
+	}
+	if !isHexSHA256(state.SHA256) {
+		return "", antigravityEngineState{}, false
+	}
+	data, err := os.ReadFile(script)
+	if err != nil {
+		return "", antigravityEngineState{}, false
+	}
+	sum := sha256.Sum256(data)
+	if !strings.EqualFold(hex.EncodeToString(sum[:]), state.SHA256) {
+		return "", antigravityEngineState{}, false
+	}
+	if validateAntigravityScript(data) != nil {
+		return "", antigravityEngineState{}, false
 	}
 	return script, state, true
 }

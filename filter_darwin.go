@@ -38,7 +38,7 @@ func filterCommand(ctx context.Context, mode string) error {
 		cmd.WaitDelay = 5 * time.Second
 		return cmd.Run()
 	}
-	ctx, cancel := context.WithTimeout(ctx, 6*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	home, err := os.UserHomeDir()
 	if err != nil {
@@ -55,6 +55,16 @@ func filterCommand(ctx context.Context, mode string) error {
 		if err := filterLifecycle("filter-pause", file, paused, domain, ctl); err != nil {
 			return err
 		}
+		st, err := os.Lstat(paused)
+		if os.IsNotExist(err) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if !st.Mode().IsRegular() {
+			return fmt.Errorf("изменённый файл системного фильтра")
+		}
 		previous, err := os.ReadFile(paused)
 		if os.IsNotExist(err) {
 			return nil
@@ -64,7 +74,10 @@ func filterCommand(ctx context.Context, mode string) error {
 		}
 		return os.Remove(paused)
 	}
-	if _, err := os.Lstat(paused); err == nil {
+	if st, err := os.Lstat(paused); err == nil {
+		if !st.Mode().IsRegular() {
+			return fmt.Errorf("изменённый файл системного фильтра")
+		}
 		return filterLifecycle("filter-resume", file, paused, domain, ctl)
 	} else if !os.IsNotExist(err) {
 		return err
@@ -77,8 +90,19 @@ func filterCommand(ctx context.Context, mode string) error {
 		return err
 	}
 
-	if old, err := os.ReadFile(file); err == nil && string(old) != agent {
-		return fmt.Errorf("файл автозапуска изменён вручную")
+	if st, err := os.Lstat(file); err == nil {
+		if !st.Mode().IsRegular() {
+			return fmt.Errorf("изменённый файл системного фильтра")
+		}
+		old, err := os.ReadFile(file)
+		if err != nil {
+			return err
+		}
+		if string(old) != agent {
+			return fmt.Errorf("файл автозапуска изменён вручную")
+		}
+	} else if !os.IsNotExist(err) {
+		return err
 	}
 	if err = os.WriteFile(file, []byte(agent), 0600); err != nil {
 		return err

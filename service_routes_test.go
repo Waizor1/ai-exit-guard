@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -310,5 +311,76 @@ func TestModeGuardedDeadlinesUpdateWhenAlreadyGuarded(t *testing.T) {
 	}
 	if relay.routes["ChatGPT"].gate.current() == nil {
 		t.Fatal("ChatGPT gate not opened on second guarded deadline update")
+	}
+}
+
+func TestServiceRelayRejectsNon443BeforePausedCheck(t *testing.T) {
+	relay := &serviceRelay{activity: &liveFlows{peers: map[string]string{}, recordEvents: true}}
+	relay.configure(proxyPlan{Common: proxySpec{Scheme: "http", Host: "127.0.0.1", Port: 1}, CommonPaused: true})
+	defer relay.close()
+
+	req := httptest.NewRequest("CONNECT", "http://localhost", nil)
+	req.Host = "claude.ai:22"
+	w := httptest.NewRecorder()
+	relay.ServeHTTP(w, req)
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("CONNECT claude.ai:22 on paused common returned %d, want 403", w.Code)
+	}
+	if flows := relay.activity.desktopSnapshot(); len(flows) != 0 {
+		t.Fatalf("non-443 request recorded fake blocked flow: %+v", flows)
+	}
+}
+
+func TestTryRenewDesktopServiceOpensHealthyServiceImmediately(t *testing.T) {
+	var countries map[string]string
+	if err := json.Unmarshal(regionData, &countries); err != nil {
+		t.Fatal(err)
+	}
+	cfg := desktopConfig{
+		proxyPlan:      proxyPlan{Common: proxySpec{Scheme: "http", Host: "127.0.0.1", Port: 1}},
+		Expected:       "198.51.100.10",
+		DetailedStatus: true,
+	}
+	relay := &serviceRelay{}
+	relay.configure(cfg.proxyPlan)
+	defer relay.close()
+	state := map[string]desktopRoute{}
+	var out bytes.Buffer
+	now := time.Now()
+	trust, risk := 92.0, 4.0
+	mkRow := func(host string) result {
+		return result{
+			Host:         host,
+			IP:           "198.51.100.10",
+			AssessmentIP: "198.51.100.10",
+			Status:       "green",
+			Checked:      now.UTC().Format(time.RFC3339),
+			TraceCountry: "DE",
+			Country:      "DE",
+			Trust:        &trust,
+			Risk:         &risk,
+			InfoChecked:  true,
+		}
+	}
+
+	// Only 1 of 2 Claude hosts received -> must NOT renew yet.
+	rows := map[string]result{"claude.ai": mkRow("claude.ai")}
+	if tryRenewDesktopService(cfg, "Claude", rows, countries, relay, state, &out, now) {
+		t.Fatal("renewed Claude before all hosts finished")
+	}
+	if relay.routes["Claude"].gate.current() != nil {
+		t.Fatal("Claude gate opened prematurely")
+	}
+
+	// Both Claude hosts passed while ChatGPT/Antigravity haven't finished -> MUST renew Claude immediately!
+	rows["api.anthropic.com"] = mkRow("api.anthropic.com")
+	if !tryRenewDesktopService(cfg, "Claude", rows, countries, relay, state, &out, now) {
+		t.Fatal("failed to renew Claude immediately when both Claude hosts passed")
+	}
+	if relay.routes["Claude"].gate.current() == nil || state["Claude"].Until <= now.Unix() {
+		t.Fatalf("Claude gate or state not renewed: state=%+v", state["Claude"])
+	}
+	if relay.routes["ChatGPT"].gate.current() != nil || relay.routes["Antigravity"].gate.current() != nil {
+		t.Fatal("unrelated services unexpectedly opened")
 	}
 }

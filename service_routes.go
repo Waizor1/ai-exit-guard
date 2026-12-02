@@ -160,7 +160,12 @@ func (r *serviceRelay) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	if servePAC(w, req) {
 		return
 	}
-	host, _, _ := net.SplitHostPort(req.Host)
+	host, port, e := net.SplitHostPort(req.Host)
+	if req.Method != "CONNECT" || e != nil || port != "443" || !validHostname(host) {
+		http.Error(w, "Destination outside AI route", 403)
+		return
+	}
+	host = strings.ToLower(strings.TrimSuffix(host, "."))
 	r.mu.RLock()
 	identity, identityOK := r.identity, r.identityOK
 	service := serviceForHost(host)
@@ -321,6 +326,12 @@ func formatGoogleRegionErr(err error) error {
 	if errors.Is(err, errProxyAuth) {
 		return errProxyAuth
 	}
+	if isProxyRefusal(err) {
+		if strings.Contains(err.Error(), "SOCKS authentication method") {
+			return errors.New("Прокси отклонил метод авторизации SOCKS. Проверьте логин, пароль и протокол.")
+		}
+		return fmt.Errorf("Проверка страны Google: %s.", describe(err))
+	}
 	// URL errors may contain a redirect URL or private upstream address.
 	var requestError *url.Error
 	if errors.As(err, &requestError) {
@@ -456,21 +467,48 @@ func measureGoogle(parent context.Context, probe *http.Client) (profileMeasureme
 	return row, primary, nil
 }
 
+const monitorCycleTimeout = 75 * time.Second
+
 func checkGoogle(ctx context.Context, ep proxySpec, cache *reputationCache, forceReputation bool) result {
+	return checkGoogleWithObserver(ctx, ep, cache, forceReputation, nil)
+}
+
+func checkGoogleWithObserver(ctx context.Context, ep proxySpec, cache *reputationCache, forceReputation bool, observed func(result)) result {
 	probe := ep.probeClient()
 	defer probe.CloseIdleConnections()
 	direct := newClient()
 	defer direct.CloseIdleConnections()
-	return checkGoogleWithClients(ctx, probe, direct, cache, forceReputation)
+	return checkGoogleObserved(ctx, probe, direct, cache, forceReputation, observed)
 }
 
 func checkGoogleWithClients(ctx context.Context, probe, direct *http.Client, cache *reputationCache, forceReputation bool) result {
-	r := result{Host: googleHost, Status: "unknown", Checked: time.Now().UTC().Format(time.RFC3339)}
+	return checkGoogleObserved(ctx, probe, direct, cache, forceReputation, nil)
+}
+
+func checkGoogleObserved(ctx context.Context, probe, direct *http.Client, cache *reputationCache, forceReputation bool, observed func(result)) (r result) {
+	r = result{Host: googleHost, Status: "unknown"}
+	defer func() {
+		r.Checked = time.Now().UTC().Format(time.RFC3339)
+	}()
 	var primary bool
 	var assessmentIP string
 
+	emitMeasuring := func(ip, traceCountry string) {
+		if observed == nil || ip == "" {
+			return
+		}
+		observed(result{
+			Host:         googleHost,
+			IP:           ip,
+			TraceCountry: traceCountry,
+			Status:       "measuring",
+			Checked:      time.Now().UTC().Format(time.RFC3339),
+		})
+	}
+
 	if cache != nil && !forceReputation {
 		mCtx, cancel := context.WithTimeout(ctx, googleMeasurementTimeout)
+		defer cancel()
 		type regionResult struct {
 			country string
 			err     error
@@ -480,19 +518,24 @@ func checkGoogleWithClients(ctx context.Context, probe, direct *http.Client, cac
 			country, err := googleRegionResilient(mCtx, probe)
 			regions <- regionResult{country, err}
 		}()
-		cfIP, traceInvalid, cfErr := googleExitIPCloudflare(mCtx, probe)
-		region := <-regions
 
-		if errors.Is(cfErr, errProxyAuth) || errors.Is(region.err, errProxyAuth) {
+		// Probe Cloudflare trace and check cache immediately in parallel with googleRegionResilient.
+		cfIP, traceInvalid, cfErr := googleExitIPCloudflare(mCtx, probe)
+		if errors.Is(cfErr, errProxyAuth) {
 			cancel()
-			r.TraceCountry, r.IP = region.country, cfIP
 			r.Detail = errProxyAuth.Error()
 			return r
 		}
 		if cfErr == nil && cfIP != "" {
 			if hit, ok := cache.GetGoogle(cfIP); ok {
+				emitMeasuring(cfIP, "")
+				region := <-regions
 				cancel()
 				r.TraceCountry, r.IP = region.country, cfIP
+				if errors.Is(region.err, errProxyAuth) {
+					r.Detail = errProxyAuth.Error()
+					return r
+				}
 				if region.err != nil {
 					r.Detail = formatGoogleRegionErr(region.err).Error()
 					return r
@@ -501,49 +544,92 @@ func checkGoogleWithClients(ctx context.Context, probe, direct *http.Client, cac
 				return r
 			}
 		}
-		if region.err != nil {
-			cancel()
-			r.TraceCountry, r.IP = region.country, cfIP
-			r.Detail = formatGoogleRegionErr(region.err).Error()
-			return r
+
+		// Cache miss: verify IP via IP123 in parallel with <-regions using a fresh bounded sub-context.
+		var ip123IP string
+		var ip123Err error
+		if !isProxyRefusal(cfErr) {
+			ip123Ctx, cancelIP123 := context.WithTimeout(ctx, 10*time.Second)
+			ip123IP, ip123Err = googleExitIPPrimary(ip123Ctx, probe)
+			cancelIP123()
 		}
-		// Cache miss (new IP or first check): verify IP via IP123 without repeating googleRegion.
-		ip123IP, ip123Err := googleExitIPPrimary(mCtx, probe)
 		if errors.Is(ip123Err, errProxyAuth) {
 			cancel()
-			r.TraceCountry, r.IP = region.country, cfIP
+			r.IP = cfIP
 			r.Detail = errProxyAuth.Error()
 			return r
 		}
+
 		var ip string
 		switch {
 		case ip123Err == nil && ip123IP != "":
-			if cfErr == nil && cfIP != "" && cfIP != ip123IP {
-				ip = cfIP
-				assessmentIP = ip123IP
-				primary = false
-			} else {
+			// Prefer IP123's IPv4 over Cloudflare's IPv6 on dual-stack exits (matching measureGoogle),
+			// as well as when Cloudflare failed or matched IP123.
+			preferIP123 := cfErr != nil || cfIP == "" || cfIP == ip123IP || (isIPv6(cfIP) && isIPv4(ip123IP))
+			if preferIP123 {
 				ip = ip123IP
 				assessmentIP = ip123IP
 				primary = true
+				if hit, ok := cache.GetGoogle(ip123IP); ok {
+					emitMeasuring(ip, "")
+					region := <-regions
+					cancel()
+					r.TraceCountry, r.IP = region.country, ip
+					if errors.Is(region.err, errProxyAuth) {
+						r.Detail = errProxyAuth.Error()
+						return r
+					}
+					if region.err != nil {
+						r.Detail = formatGoogleRegionErr(region.err).Error()
+						return r
+					}
+					applyCachedGoogle(&r, hit)
+					return r
+				}
+			} else {
+				ip = cfIP
+				assessmentIP = ip123IP
+				primary = false
 			}
 		case cfErr == nil && cfIP != "":
 			ip = cfIP
-		case !traceInvalid && !isProxyRefusal(cfErr) && shouldFallbackToIpify(probe, cfErr) && mCtx.Err() == nil:
-			if ip3, err3 := googleExitIPIpify(mCtx, probe); err3 == nil && ip3 != "" {
+		case !traceInvalid && !isProxyRefusal(cfErr) && shouldFallbackToIpify(probe, cfErr) && ctx.Err() == nil:
+			ipifyCtx, cancelIpify := context.WithTimeout(ctx, 6*time.Second)
+			ip3, err3 := googleExitIPIpify(ipifyCtx, probe)
+			cancelIpify()
+			if err3 == nil && ip3 != "" {
 				ip = ip3
 			} else if errors.Is(err3, errProxyAuth) {
 				cancel()
-				r.TraceCountry = region.country
 				r.Detail = errProxyAuth.Error()
 				return r
 			}
 		}
+
+		if ip != "" {
+			emitMeasuring(ip, "")
+		}
+		region := <-regions
 		cancel()
 		r.TraceCountry, r.IP = region.country, ip
+		if errors.Is(region.err, errProxyAuth) {
+			r.Detail = errProxyAuth.Error()
+			return r
+		}
+		if region.err != nil {
+			r.Detail = formatGoogleRegionErr(region.err).Error()
+			return r
+		}
 		if ip == "" {
+			if isProxyRefusal(cfErr) {
+				r.Detail = formatGoogleRegionErr(cfErr).Error()
+				return r
+			}
 			r.Detail = "IP123 и Cloudflare не подтвердили внешний IP через прокси."
 			return r
+		}
+		if r.TraceCountry != "" {
+			emitMeasuring(r.IP, r.TraceCountry)
 		}
 	} else {
 		row, okPrimary, err := measureGoogle(ctx, probe)
@@ -556,6 +642,7 @@ func checkGoogleWithClients(ctx context.Context, probe, direct *http.Client, cac
 		if primary {
 			assessmentIP = row.IP
 		}
+		emitMeasuring(r.IP, r.TraceCountry)
 	}
 
 	r.AssessmentIP = assessmentIP
@@ -596,6 +683,8 @@ func collectPlan(ctx context.Context, p proxyPlan, emit func(result) error) int 
 }
 
 func collectPlanWithCache(ctx context.Context, p proxyPlan, cache *reputationCache, forceReputation bool, emit func(result) error) int {
+	ctx, cancel := context.WithTimeout(ctx, monitorCycleTimeout)
+	defer cancel()
 	out := make(chan result, 16)
 	var wg sync.WaitGroup
 	// Share IP123 trust and IPinfo lookups for services using the same endpoint.
@@ -630,7 +719,10 @@ func collectPlanWithCache(ctx context.Context, p proxyPlan, cache *reputationCac
 	}
 	if ep, active := p.activeEndpoint("Antigravity"); active {
 		wg.Add(1)
-		go func() { defer wg.Done(); out <- checkGoogle(ctx, ep, cache, forceReputation) }()
+		go func() {
+			defer wg.Done()
+			out <- checkGoogleWithObserver(ctx, ep, cache, forceReputation, func(r result) { out <- r })
+		}()
 	}
 	go func() { wg.Wait(); close(out) }()
 	failed := 0

@@ -1,8 +1,14 @@
 use crate::db::is_expired_iso;
 use crate::fulfill::AppState;
+use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
 use tokio::time::sleep;
 use tracing::{error, info, warn};
+
+const RECONCILE_CONCURRENCY: usize = 4;
+const EXPIRED_PAYMENT_GRACE_SECS: i64 = 1800;
 
 /// Spawn background maintenance loops (FX refresh, supplier catalog refresh, payment/order reconciler).
 pub fn spawn_background_workers(state: AppState) {
@@ -72,22 +78,55 @@ pub async fn reconcile_once(state: &AppState) {
         warn!(error = %e, "failed to release expired inventory reservations");
     }
 
-    // Check awaiting_payment orders against providers (catches missed webhooks or shared creds).
+    // Prune expired/consumed auth sessions to keep `guard_auth_sessions` bounded.
+    if let Err(e) = state.db.prune_guard_auth_sessions().await {
+        warn!(error = %e, "failed to prune guard auth sessions");
+    }
+
+    // Bulk-expire abandoned unpaid orders that never started a payment session.
+    if let Err(e) = state.db.expire_abandoned_unpaid_orders(200).await {
+        warn!(error = %e, "failed to expire abandoned unpaid orders");
+    }
+
+    // Check awaiting_payment orders with active payment sessions AND recently-expired orders
+    // (30-min grace window for late SBP/bank settlements) with bounded concurrency.
+    let mut to_poll = Vec::new();
     if let Ok(pending) = state.db.list_pending_payment_orders(25).await {
-        for order in pending {
-            if order.provider_payment_id.is_some() {
-                if let Err(e) = state.poll_payment_and_maybe_fulfill(&order).await {
-                    warn!(order_id = %order.order_id, error = %e, "payment poll failed");
-                }
-            }
-            if is_expired_iso(&order.expires_at) {
-                if let Ok(Some(fresh)) = state.db.get_guard_order(&order.order_id).await {
-                    if fresh.state == "awaiting_payment" {
-                        let _ = state.db.mark_order_expired(&order.order_id).await;
+        to_poll.extend(pending);
+    }
+    if let Ok(recently_expired) = state
+        .db
+        .list_recently_expired_payment_orders(EXPIRED_PAYMENT_GRACE_SECS, 25)
+        .await
+    {
+        to_poll.extend(recently_expired);
+    }
+
+    if !to_poll.is_empty() {
+        let sem = Arc::new(Semaphore::new(RECONCILE_CONCURRENCY));
+        let mut set = JoinSet::new();
+        for order in to_poll {
+            let st = state.clone();
+            let sem = Arc::clone(&sem);
+            set.spawn(async move {
+                let Ok(_permit) = sem.acquire_owned().await else {
+                    return;
+                };
+                if order.provider_payment_id.is_some() {
+                    if let Err(e) = st.poll_payment_and_maybe_fulfill_unthrottled(&order).await {
+                        warn!(order_id = %order.order_id, error = %e, "payment poll failed");
                     }
                 }
-            }
+                if order.state == "awaiting_payment" && is_expired_iso(&order.expires_at) {
+                    if let Ok(Some(fresh)) = st.db.get_guard_order(&order.order_id).await {
+                        if fresh.state == "awaiting_payment" {
+                            let _ = st.db.mark_order_expired(&order.order_id).await;
+                        }
+                    }
+                }
+            });
         }
+        while set.join_next().await.is_some() {}
     }
 
     // Recover orders wedged in `fulfilling` (e.g. after crash/OOM) older than 90 seconds.
@@ -108,12 +147,24 @@ pub async fn reconcile_once(state: &AppState) {
         Err(e) => warn!(error = %e, "failed to recover stuck fulfilling orders"),
     }
 
-    // Drain any paid_pending_fulfillment orders (e.g. after a restart or manual retry).
+    // Drain any paid_pending_fulfillment orders with bounded concurrency.
     if let Ok(paid) = state.db.list_paid_unfulfilled_orders(20).await {
-        for order in paid {
-            if let Err(e) = state.fulfill_order(&order.order_id).await {
-                warn!(order_id = %order.order_id, error = %e, "reconciler fulfill failed");
+        if !paid.is_empty() {
+            let sem = Arc::new(Semaphore::new(RECONCILE_CONCURRENCY));
+            let mut set = JoinSet::new();
+            for order in paid {
+                let st = state.clone();
+                let sem = Arc::clone(&sem);
+                set.spawn(async move {
+                    let Ok(_permit) = sem.acquire_owned().await else {
+                        return;
+                    };
+                    if let Err(e) = st.fulfill_order(&order.order_id).await {
+                        warn!(order_id = %order.order_id, error = %e, "reconciler fulfill failed");
+                    }
+                });
             }
+            while set.join_next().await.is_some() {}
         }
     }
 }

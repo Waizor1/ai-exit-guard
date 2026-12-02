@@ -194,7 +194,9 @@ impl CyberYozhClient {
             if iso2.len() != 2 {
                 continue;
             }
-            let price = extract_price(&p).unwrap_or(5.39);
+            let Some(price) = extract_price(&p) else {
+                continue;
+            };
             by_country
                 .entry(iso2)
                 .and_modify(|cur| {
@@ -218,7 +220,9 @@ impl CyberYozhClient {
     }
 
     pub async fn find_cheapest_sku(&self, country: &str, months: u32) -> Result<ShopProduct> {
-        let target_days = months * 30;
+        let target_days = months
+            .checked_mul(30)
+            .ok_or_else(|| anyhow!("invalid duration: {months} months"))?;
         let target_cc = country.trim().to_ascii_uppercase();
         let products = self.get_residential_static_products().await?;
         let mut matches: Vec<(f64, ShopProduct)> = products
@@ -240,10 +244,15 @@ impl CyberYozhClient {
             .ok_or_else(|| anyhow!("cyberyozh has no in-stock {target_cc} {target_days}d SKU"))
     }
 
-    pub async fn buy_product(
-        &self,
-        product: &ShopProduct,
-    ) -> Result<(SupplierOrderCreated, Option<ProxyCredentials>)> {
+    /// Execute the CyberYozh purchase and return immediately with `supplier_order_id`
+    /// so the caller can persist it in SQLite BEFORE looking up credentials.
+    pub async fn buy_product_only(&self, product: &ShopProduct) -> Result<SupplierOrderCreated> {
+        let cost = extract_price(product).ok_or_else(|| {
+            anyhow!(
+                "cyberyozh SKU {} missing valid positive USD price",
+                product.id
+            )
+        })?;
         let url = format!("{}/api/v1/proxies/shop/buy_proxies/", self.cfg.base_url);
         let payload = serde_json::json!([{
             "id": product.id,
@@ -271,7 +280,6 @@ impl CyberYozhClient {
             .or_else(|| first.get("proxy_id").and_then(|v| v.as_str()))
             .map(|s| s.to_string())
             .unwrap_or_else(|| format!("cy_{}", uuid::Uuid::new_v4()));
-        let cost = extract_price(product).unwrap_or(5.39);
         let country = product
             .location_country_code
             .clone()
@@ -286,15 +294,29 @@ impl CyberYozhClient {
             "purchased CyberYozh fallback proxy"
         );
 
-        let creds = self.lookup_proxy_by_id(&proxy_id, &country).await.ok().flatten();
-        Ok((
-            SupplierOrderCreated {
-                supplier: "cyberyozh".to_string(),
-                supplier_order_id: proxy_id,
-                total_price_usd: cost,
-            },
-            creds,
-        ))
+        Ok(SupplierOrderCreated {
+            supplier: "cyberyozh".to_string(),
+            supplier_order_id: proxy_id,
+            total_price_usd: cost,
+        })
+    }
+
+    pub async fn buy_product(
+        &self,
+        product: &ShopProduct,
+    ) -> Result<(SupplierOrderCreated, Option<ProxyCredentials>)> {
+        let created = self.buy_product_only(product).await?;
+        let country = product
+            .location_country_code
+            .clone()
+            .unwrap_or_else(|| "US".to_string())
+            .to_ascii_uppercase();
+        let creds = self
+            .lookup_proxy_by_id(&created.supplier_order_id, &country)
+            .await
+            .ok()
+            .flatten();
+        Ok((created, creds))
     }
 
     pub async fn lookup_proxy_by_id(
@@ -358,14 +380,70 @@ impl CyberYozhClient {
     }
 }
 
-fn extract_price(p: &ShopProduct) -> Option<f64> {
-    let parse = |v: &serde_json::Value| match v {
-        serde_json::Value::Number(n) => n.as_f64(),
-        serde_json::Value::String(s) => s.trim().trim_start_matches('$').parse::<f64>().ok(),
-        _ => None,
+pub(crate) fn extract_price(p: &ShopProduct) -> Option<f64> {
+    let parse = |v: &serde_json::Value| -> Option<f64> {
+        let n = match v {
+            serde_json::Value::Number(n) => n.as_f64(),
+            serde_json::Value::String(s) => {
+                s.trim().trim_start_matches('$').trim().parse::<f64>().ok()
+            }
+            _ => None,
+        }?;
+        if n.is_finite() && n > 0.0 {
+            Some(n)
+        } else {
+            None
+        }
     };
     p.discounted_price
         .as_ref()
         .and_then(parse)
         .or_else(|| p.price_usd.as_ref().and_then(parse))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn sku(discounted: Option<serde_json::Value>, price: Option<serde_json::Value>) -> ShopProduct {
+        ShopProduct {
+            id: "sku_1".into(),
+            name: None,
+            proxy_category: Some("residential_static".into()),
+            location_country_code: Some("NL".into()),
+            stock_status: Some("in_stock".into()),
+            days: Some(30),
+            price_usd: price,
+            discounted_price: discounted,
+        }
+    }
+
+    #[test]
+    fn extract_price_rejects_invalid_and_falls_back_to_price_usd() {
+        assert_eq!(
+            extract_price(&sku(Some(json!("$4.99")), Some(json!("6.00")))),
+            Some(4.99)
+        );
+        // Empty / zero / negative / NaN discounted_price falls back to valid price_usd
+        assert_eq!(
+            extract_price(&sku(Some(json!("")), Some(json!("$5.50")))),
+            Some(5.50)
+        );
+        assert_eq!(
+            extract_price(&sku(Some(json!(0)), Some(json!(5.80)))),
+            Some(5.80)
+        );
+        assert_eq!(
+            extract_price(&sku(Some(json!("NaN")), Some(json!("$7.25")))),
+            Some(7.25)
+        );
+        assert_eq!(
+            extract_price(&sku(Some(json!(-1.0)), Some(json!("6.10")))),
+            Some(6.10)
+        );
+        // Both invalid -> None (never hardcoded 5.39)
+        assert_eq!(extract_price(&sku(Some(json!("0")), Some(json!("NaN")))), None);
+        assert_eq!(extract_price(&sku(None, None)), None);
+    }
 }

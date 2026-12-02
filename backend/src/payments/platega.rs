@@ -1,6 +1,8 @@
 use crate::config::PlategaConfig;
 use crate::crypto::ct_eq;
-use crate::payments::{NormalizedPaymentStatus, PaymentCreateResult, PaymentStatusResult};
+use crate::payments::{
+    parse_finite_amount, NormalizedPaymentStatus, PaymentCreateResult, PaymentStatusResult,
+};
 use anyhow::{anyhow, bail, Context, Result};
 use serde_json::json;
 
@@ -139,11 +141,19 @@ impl PlategaClient {
             .get("paymentDetails")
             .and_then(|pd| pd.get("amount"))
             .or_else(|| data.get("amount"))
-            .and_then(|v| v.as_f64().or_else(|| v.as_str()?.parse().ok()));
+            .and_then(parse_finite_amount);
+        let currency = data
+            .get("paymentDetails")
+            .and_then(|pd| pd.get("currency"))
+            .or_else(|| data.get("currency"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
 
         Ok(PaymentStatusResult {
             status: normalized,
             amount_rub,
+            currency,
         })
     }
 }

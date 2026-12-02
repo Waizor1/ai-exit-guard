@@ -28,6 +28,62 @@ pub struct PaymentCreateResult {
 pub struct PaymentStatusResult {
     pub status: NormalizedPaymentStatus,
     pub amount_rub: Option<f64>,
+    pub currency: Option<String>,
+}
+
+/// Parse a JSON numeric or string payment amount, rejecting NaN, Inf, zero, and negative values.
+pub fn parse_finite_amount(v: &serde_json::Value) -> Option<f64> {
+    let n = match v {
+        serde_json::Value::Number(n) => n.as_f64(),
+        serde_json::Value::String(s) => s.trim().parse::<f64>().ok(),
+        _ => None,
+    }?;
+    if n.is_finite() && n > 0.0 {
+        Some(n)
+    } else {
+        None
+    }
+}
+
+/// Fail-closed validation of reported payment amount and currency (`RUB`).
+/// For RUB-only gateways (Antilopay, Platega, RollyPay), an absent/empty currency field
+/// defaults to `RUB`, while any non-empty non-`RUB` currency fails closed into `needs_review`.
+/// Returns a concise failure reason suitable for `guard_orders.failure_reason` when invalid.
+pub fn validate_payment_amount_and_currency(
+    provider: &str,
+    expected_rub: i64,
+    paid_amount: Option<f64>,
+    currency: Option<&str>,
+) -> std::result::Result<(), String> {
+    if let Some(curr) = currency.map(str::trim).filter(|s| !s.is_empty()) {
+        if !curr.eq_ignore_ascii_case("RUB") {
+            return Err(format!("{provider}_currency_mismatch"));
+        }
+    }
+    let Some(paid) = paid_amount else {
+        return Err(format!("{provider}_missing_amount"));
+    };
+    if !paid.is_finite() || paid <= 0.0 {
+        return Err(format!("{provider}_invalid_amount"));
+    }
+    if paid + 1.0 < expected_rub as f64 {
+        return Err(format!("{provider}_underpaid"));
+    }
+    Ok(())
+}
+
+/// Validate a provider-returned payment redirect URL before storing or returning to clients.
+/// Requires `https://` in production; allows `http://` only in `dry_run` or localhost/loopback tests.
+pub fn is_valid_payment_url(raw: &str, dry_run: bool) -> bool {
+    let Ok(parsed) = url::Url::parse(raw.trim()) else {
+        return false;
+    };
+    match parsed.scheme() {
+        "https" => parsed.host_str().is_some(),
+        "http" if dry_run => parsed.host_str().is_some(),
+        "http" => matches!(parsed.host_str(), Some("localhost" | "127.0.0.1" | "::1")),
+        _ => false,
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -43,6 +99,7 @@ pub struct PaymentGateways {
     pub antilopay: Option<AntilopayClient>,
     pub platega: Option<PlategaClient>,
     pub rollypay: Option<RollyPayClient>,
+    pub dry_run: bool,
 }
 
 impl PaymentGateways {
@@ -60,6 +117,7 @@ impl PaymentGateways {
             antilopay,
             platega,
             rollypay,
+            dry_run: cfg.dry_run,
         })
     }
 
@@ -193,14 +251,14 @@ impl PaymentGateways {
         fail_url: &str,
         customer_email: Option<&str>,
     ) -> Result<PaymentCreateResult> {
-        match provider {
+        let res = match provider {
             "antilopay" => {
                 let Some(client) = &self.antilopay else {
                     bail!("antilopay gateway is not enabled");
                 };
                 client
                     .create_payment(order_id, amount_rub, return_url, fail_url, customer_email)
-                    .await
+                    .await?
             }
             "platega" => {
                 let Some(client) = &self.platega else {
@@ -208,7 +266,7 @@ impl PaymentGateways {
                 };
                 client
                     .create_payment(order_id, amount_rub, return_url, fail_url)
-                    .await
+                    .await?
             }
             "rollypay" => {
                 let Some(client) = &self.rollypay else {
@@ -216,10 +274,17 @@ impl PaymentGateways {
                 };
                 client
                     .create_payment(order_id, amount_rub, return_url, fail_url)
-                    .await
+                    .await?
             }
             other => bail!("unknown payment provider: {other}"),
+        };
+        if !is_valid_payment_url(&res.payment_url, self.dry_run) {
+            bail!(
+                "provider {provider} returned disallowed payment_url scheme: {}",
+                res.payment_url
+            );
         }
+        Ok(res)
     }
 
     pub async fn check_payment(

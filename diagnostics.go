@@ -144,12 +144,83 @@ type diagCommandResult struct {
 }
 
 var (
-	credsInURLPattern     = regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]*://)([^\s/?#]+)@`)
-	sensitiveTokenPattern = regexp.MustCompile(`(?i)((?:^|[?&;/\s])(?:[a-z0-9_-]*[_-])?(?:key|token|auth|pass|password|secret)=)([^&#;\s/]*)`)
+	credsInURLPattern      = regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]*://)([^\s/?#]+)@`)
+	sensitiveTokenPattern  = regexp.MustCompile(`(?i)((?:^|[?&;#/\s])[a-z0-9_-]*(?:key|token|auth|pass|passwd|password|pwd|secret)=)([^&#;\s/]*)`)
+	wininetProxySepPattern = regexp.MustCompile(`(?i);(?:(?:https?|socks[45]?|ftp)=|[a-z][a-z0-9+.-]*://)`)
 )
 
 func redactSensitiveTokens(s string) string {
 	return sensitiveTokenPattern.ReplaceAllString(s, `${1}redacted`)
+}
+
+func isPortDigits(s string) bool {
+	if len(s) == 0 || len(s) > 5 {
+		return false
+	}
+	n := 0
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c < '0' || c > '9' {
+			return false
+		}
+		n = n*10 + int(c-'0')
+	}
+	return n >= 1 && n <= 65535
+}
+
+func looksLikeUnclosedCreds(seg, rest string) bool {
+	restEnd := strings.IndexAny(rest, "/?# \t\r\n")
+	if restEnd < 0 {
+		restEnd = len(rest)
+	}
+	if !strings.Contains(rest[:restEnd], "@") {
+		return false
+	}
+	tail := strings.TrimSpace(seg)
+	if eq := strings.IndexByte(tail, '='); eq >= 0 {
+		before := tail[:eq]
+		token := before
+		if ws := strings.LastIndexAny(before, " \t"); ws >= 0 {
+			token = before[ws+1:]
+		}
+		if !strings.ContainsAny(before, "/?#@") && !strings.ContainsAny(token, ":") {
+			tail = tail[eq+1:]
+		}
+	}
+	if idx := strings.Index(tail, "://"); idx >= 0 {
+		tail = tail[idx+3:]
+	}
+	if strings.ContainsAny(tail, "@/ ?#\t\r\n") {
+		return false
+	}
+	colon := strings.LastIndexByte(tail, ':')
+	if colon < 0 {
+		return false
+	}
+	if !isPortDigits(tail[colon+1:]) {
+		return true
+	}
+	hostPart := tail[:colon]
+	return !strings.ContainsAny(hostPart, ".[]") && !strings.EqualFold(hostPart, "localhost")
+}
+
+func splitWinINetProxyEntries(s string) []string {
+	matches := wininetProxySepPattern.FindAllStringIndex(s, -1)
+	if len(matches) == 0 {
+		return []string{s}
+	}
+	var parts []string
+	last := 0
+	for _, m := range matches {
+		pos := m[0]
+		if looksLikeUnclosedCreds(s[last:pos], s[pos+1:]) {
+			continue
+		}
+		parts = append(parts, s[last:pos])
+		last = pos + 1
+	}
+	parts = append(parts, s[last:])
+	return parts
 }
 
 func sanitizeSingleProxyEntry(s string) string {
@@ -160,7 +231,11 @@ func sanitizeSingleProxyEntry(s string) string {
 	val := s
 	if eq := strings.IndexByte(s, '='); eq >= 0 {
 		before := s[:eq]
-		if !strings.ContainsAny(before, "/?#") && !sensitiveTokenPattern.MatchString(s[:eq+1]) {
+		token := before
+		if ws := strings.LastIndexAny(before, " \t"); ws >= 0 {
+			token = before[ws+1:]
+		}
+		if !strings.ContainsAny(before, "/?#@") && !strings.ContainsAny(token, ":") && !sensitiveTokenPattern.MatchString(s[:eq+1]) {
 			prefix = s[:eq+1]
 			val = s[eq+1:]
 		}
@@ -188,8 +263,8 @@ func sanitizeProxyValue(raw string) string {
 	if s == "" {
 		return ""
 	}
-	if strings.Contains(s, ";") {
-		parts := strings.Split(s, ";")
+	parts := splitWinINetProxyEntries(s)
+	if len(parts) > 1 {
 		for i, part := range parts {
 			parts[i] = sanitizeSingleProxyEntry(part)
 		}
@@ -536,6 +611,10 @@ func collectDiagnosticReport(ctx context.Context, input diagInput) diagReport {
 }
 
 func uploadDiagnosticReport(ctx context.Context, rep diagReport, reportBytes []byte) diagCommandResult {
+	return uploadDiagnosticReportToURLs(ctx, rep, reportBytes, storeBaseURLs())
+}
+
+func uploadDiagnosticReportToURLs(ctx context.Context, rep diagReport, reportBytes []byte, urls []string) diagCommandResult {
 	envelope := map[string]any{
 		"platform":   rep.Platform,
 		"appVersion": rep.AppVersion,
@@ -548,31 +627,64 @@ func uploadDiagnosticReport(ctx context.Context, rep diagReport, reportBytes []b
 	if err != nil {
 		return diagCommandResult{State: "error", Detail: "Не удалось сериализовать отчёт.", ReportJSON: string(reportBytes), Rc: 1}
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, storeBaseURL()+"/diagnostics", bytes.NewReader(body))
-	if err != nil {
-		return diagCommandResult{State: "error", Detail: err.Error(), ReportJSON: string(reportBytes), Rc: 1}
-	}
-	req.Header.Set("User-Agent", "AI-Exit-Guard/"+rep.AppVersion)
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Accept", "application/json")
+	var lastErr error
+	var lastStatus int
+	var lastStatusText string
+	var lastBody []byte
+	for idx, base := range urls {
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/diagnostics", bytes.NewReader(body))
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		req.Header.Set("User-Agent", "AI-Exit-Guard/"+rep.AppVersion)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "application/json")
 
-	resp, err := (&http.Client{Timeout: 15 * time.Second}).Do(req)
-	if err != nil {
+		resp, err := (&http.Client{Timeout: 15 * time.Second}).Do(req)
+		if err != nil {
+			lastErr = err
+			if ctx.Err() != nil {
+				break
+			}
+			continue
+		}
+		respBody, readErr := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		resp.Body.Close()
+		if readErr != nil {
+			lastErr = readErr
+			if ctx.Err() != nil {
+				break
+			}
+			continue
+		}
+		lastStatus = resp.StatusCode
+		lastStatusText = resp.Status
+		lastBody = respBody
+		if resp.StatusCode >= 500 && idx+1 < len(urls) {
+			lastErr = fmt.Errorf("HTTP %d", resp.StatusCode)
+			continue
+		}
+		break
+	}
+	if lastStatus == 0 {
+		detail := "Не удалось связаться с сервером диагностики. Можно сохранить или скопировать отчёт вручную."
+		if lastErr != nil && ctx.Err() != nil {
+			detail = "Отправка отчёта отменена."
+		}
 		return diagCommandResult{
 			State:      "error",
-			Detail:     "Не удалось связаться с сервером диагностики. Можно сохранить или скопировать отчёт вручную.",
+			Detail:     detail,
 			ReportJSON: string(reportBytes),
 			Rc:         1,
 		}
 	}
-	defer resp.Body.Close()
-	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusOK {
-		detail := fmt.Sprintf("Сервер ответил %s", resp.Status)
+	if lastStatus != http.StatusCreated && lastStatus != http.StatusOK {
+		detail := fmt.Sprintf("Сервер ответил %s", lastStatusText)
 		var parsedErr struct {
 			Error string `json:"error"`
 		}
-		if json.Unmarshal(respBody, &parsedErr) == nil && parsedErr.Error != "" {
+		if json.Unmarshal(lastBody, &parsedErr) == nil && parsedErr.Error != "" {
 			detail = parsedErr.Error
 		}
 		return diagCommandResult{
@@ -585,7 +697,7 @@ func uploadDiagnosticReport(ctx context.Context, rep diagReport, reportBytes []b
 	var parsed struct {
 		ReportID string `json:"reportId"`
 	}
-	if err := json.Unmarshal(respBody, &parsed); err != nil || parsed.ReportID == "" {
+	if err := json.Unmarshal(lastBody, &parsed); err != nil || parsed.ReportID == "" {
 		return diagCommandResult{
 			State:      "error",
 			Detail:     "Некорректный ответ сервера диагностики.",

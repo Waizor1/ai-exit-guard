@@ -16,6 +16,7 @@ pub struct Config {
     pub payload_secret_old: Vec<String>,
     pub admin_token: String,
     pub internal_token: String,
+    pub trusted_proxy_ips: HashSet<IpAddr>,
 
     // FX (Rapira)
     pub rapira_url: String,
@@ -125,6 +126,16 @@ impl Config {
 
         let admin_token = env::var("GUARD_ADMIN_TOKEN").unwrap_or_default();
         let internal_token = env::var("GUARD_INTERNAL_TOKEN").unwrap_or_default();
+        let raw_trusted_proxies = env_str("GUARD_TRUSTED_PROXY_IPS", "185.4.65.6,38.244.215.38");
+        let mut trusted_proxy_ips = HashSet::new();
+        for part in raw_trusted_proxies.split(',') {
+            let p = part.trim();
+            if !p.is_empty() {
+                if let Ok(ip) = p.parse::<IpAddr>() {
+                    trusted_proxy_ips.insert(ip);
+                }
+            }
+        }
 
         let proxy_cheap = match (
             env_opt("PROXY_CHEAP_API_KEY"),
@@ -246,6 +257,7 @@ impl Config {
             payload_secret_old,
             admin_token,
             internal_token,
+            trusted_proxy_ips,
             rapira_url: env_str("RAPIRA_RATES_URL", "https://api.rapira.net/open/market/rates"),
             fx_refresh_secs: env_u64("GUARD_FX_REFRESH_SECS", 300)?,
             fx_max_age_secs: env_i64("GUARD_FX_MAX_AGE_SECS", 48 * 3600)?,

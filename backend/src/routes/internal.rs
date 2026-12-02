@@ -5,7 +5,7 @@
 //! Vectra Pay gets «Чистые прокси» cleanly without duplicating supplier clients in Python.
 
 use crate::countries;
-use crate::crypto::ct_eq;
+use crate::crypto::{ct_eq, sha256_hex};
 use crate::fulfill::AppState;
 use crate::suppliers::ProxyCredentials;
 use axum::{
@@ -16,7 +16,12 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use tracing::{info, warn};
+use std::time::Duration;
+use tracing::{error, info, warn};
+
+/// Cap synchronous activation polling well below the 45s `TimeoutLayer` so callers receive
+/// `"status": "pending"` with a persisted `supplier_order_id` instead of losing a paid order.
+const INTERNAL_SYNC_POLL_CAP: Duration = Duration::from_secs(20);
 
 fn check_internal_auth(
     state: &AppState,
@@ -142,13 +147,23 @@ pub async fn proxy_quote(
     if let Err(resp) = check_internal_auth(&state, &headers) {
         return resp;
     }
+    if !matches!(req.months, 1 | 3 | 6) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "invalid_months"})),
+        );
+    }
     let Some(iso2) = countries::resolve_to_iso2(&req.country) else {
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({"error": "invalid_country"})),
         );
     };
-    let reserved = state.db.reserved_proxy_usd().await.unwrap_or(0.0);
+    let reserved = state
+        .db
+        .reserved_proxy_usd(state.cfg.claude_account_cost_usd)
+        .await
+        .unwrap_or(0.0);
     match state
         .suppliers
         .live_quote_and_check_balance(&iso2, req.months, reserved)
@@ -203,11 +218,22 @@ pub async fn proxy_create_order(
             Json(json!({"error": "invalid_reference"})),
         );
     }
+    if !matches!(req.months, 1 | 3 | 6) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "invalid_months"})),
+        );
+    }
     let Some(iso2) = countries::resolve_to_iso2(&req.country) else {
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({"error": "invalid_country"})),
         );
+    };
+
+    let protocol = match req.protocol.as_deref().map(|s| s.trim().to_ascii_lowercase()) {
+        Some(ref p) if p == "http" => "http",
+        _ => "socks5",
     };
 
     // Atomic idempotency claim on `reference`.
@@ -219,6 +245,7 @@ pub async fn proxy_create_order(
             i64::from(req.months),
             0.0,
             req.vectra_user_id,
+            protocol,
         )
         .await
     {
@@ -236,79 +263,149 @@ pub async fn proxy_create_order(
         return render_existing_internal_order(&state, reference).await;
     }
 
-    let protocol = match req.protocol.as_deref().map(|s| s.trim().to_ascii_lowercase()) {
-        Some(ref p) if p == "http" => "http",
-        _ => "socks5",
-    };
-
-    match state
+    let (created, dry_creds) = match state
         .suppliers
-        .purchase_and_wait(&iso2, req.months, None, protocol)
+        .place_order(&iso2, req.months, None, protocol, None)
         .await
     {
-        Ok((created, maybe_creds)) => {
-            let (status, enc) = if let Some(creds) = &maybe_creds {
-                match serde_json::to_string(creds)
-                    .ok()
-                    .and_then(|s| state.cipher.encrypt_str(&s).ok())
-                {
-                    Some(e) => ("completed", Some(e)),
-                    None => ("pending", None),
-                }
-            } else {
-                ("pending", None)
-            };
-
-            let _ = state
-                .db
-                .update_internal_proxy_order(
-                    reference,
-                    &created.supplier,
-                    &created.supplier_order_id,
-                    created.total_price_usd,
-                    status,
-                    enc.as_deref(),
-                    None,
-                )
-                .await;
-
-            info!(
-                reference,
-                supplier = %created.supplier,
-                supplier_order_id = %created.supplier_order_id,
-                status,
-                "fulfilled internal Vectra Pay proxy order"
-            );
-
-            (
-                StatusCode::OK,
-                Json(json!({
-                    "reference": reference,
-                    "supplier": created.supplier,
-                    "supplier_order_id": created.supplier_order_id,
-                    "cost_usd": created.total_price_usd,
-                    "status": status,
-                    "proxy": maybe_creds
-                })),
-            )
-        }
+        Ok(res) => res,
         Err(e) => {
             let msg = e.to_string();
             warn!(reference, error = %msg, "internal Vectra Pay proxy order failed");
-            let _ = state
+            if let Err(db_err) = state
                 .db
                 .update_internal_proxy_order(reference, "", "", 0.0, "failed", None, Some(&msg))
-                .await;
-            (
+                .await
+            {
+                error!(reference, error = %db_err, "failed to record failed internal proxy order in DB");
+            }
+            return (
                 StatusCode::BAD_GATEWAY,
                 Json(json!({
                     "reference": reference,
                     "status": "failed",
                     "error": msg
                 })),
+            );
+        }
+    };
+
+    // IMMEDIATELY persist `supplier_order_id` as `pending` BEFORE polling activation so a crash
+    // or timeout can NEVER lose track of the paid supplier order!
+    if let Err(db_err) = state
+        .db
+        .update_internal_proxy_order(
+            reference,
+            &created.supplier,
+            &created.supplier_order_id,
+            created.total_price_usd,
+            "pending",
+            None,
+            None,
+        )
+        .await
+    {
+        error!(
+            reference,
+            supplier = %created.supplier,
+            supplier_order_id = %created.supplier_order_id,
+            error = %db_err,
+            "CRITICAL: failed to persist supplier_order_id after placing internal proxy order"
+        );
+        state
+            .notify_admin(&format!(
+                "🚨 Guard Store: не удалось записать internal proxy order {reference} (supplier={} oid={}): {db_err}",
+                created.supplier, created.supplier_order_id
+            ))
+            .await;
+    }
+
+    let maybe_creds = if dry_creds.is_some() {
+        dry_creds
+    } else {
+        match state
+            .suppliers
+            .wait_for_order_active(
+                &created.supplier,
+                &created.supplier_order_id,
+                &iso2,
+                protocol,
+                INTERNAL_SYNC_POLL_CAP,
+                || async {},
             )
+            .await
+        {
+            Ok(c) => c,
+            Err(e) => {
+                warn!(
+                    reference,
+                    supplier_order_id = %created.supplier_order_id,
+                    error = %e,
+                    "internal proxy activation poll errored; returning pending so caller can poll status"
+                );
+                None
+            }
+        }
+    };
+
+    let (status, enc) = if let Some(creds) = &maybe_creds {
+        match serde_json::to_string(creds).map(|s| state.cipher.encrypt_str(&s)) {
+            Ok(Ok(e)) => ("completed", Some(e)),
+            Ok(Err(e)) => {
+                error!(reference, error = %e, "failed to encrypt internal proxy credentials");
+                ("pending", None)
+            }
+            Err(e) => {
+                error!(reference, error = %e, "failed to serialize internal proxy credentials");
+                ("pending", None)
+            }
+        }
+    } else {
+        ("pending", None)
+    };
+
+    if status == "completed" {
+        if let Err(db_err) = state
+            .db
+            .update_internal_proxy_order(
+                reference,
+                &created.supplier,
+                &created.supplier_order_id,
+                created.total_price_usd,
+                status,
+                enc.as_deref(),
+                None,
+            )
+            .await
+        {
+            error!(
+                reference,
+                supplier_order_id = %created.supplier_order_id,
+                error = %db_err,
+                "failed to persist completed internal proxy credentials in DB"
+            );
         }
     }
+
+    info!(
+        reference,
+        supplier = %created.supplier,
+        supplier_order_id = %created.supplier_order_id,
+        status,
+        "processed internal Vectra Pay proxy order"
+    );
+
+    (
+        StatusCode::OK,
+        Json(json!({
+            "reference": reference,
+            "supplier": created.supplier,
+            "supplier_order_id": created.supplier_order_id,
+            "cost_usd": created.total_price_usd,
+            "status": status,
+            "proxy": maybe_creds
+        })),
+    )
 }
 
 #[derive(Debug, Deserialize)]
@@ -326,6 +423,12 @@ pub async fn proxy_extend_quote(
     if let Err(resp) = check_internal_auth(&state, &headers) {
         return resp;
     }
+    if !matches!(req.months, 1 | 3 | 6) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "invalid_months"})),
+        );
+    }
     let proxy_id = req.proxy_id.trim();
     if proxy_id.is_empty()
         || proxy_id.len() > 64
@@ -338,7 +441,11 @@ pub async fn proxy_extend_quote(
             Json(json!({"error": "invalid_proxy_id"})),
         );
     }
-    let reserved = state.db.reserved_proxy_usd().await.unwrap_or(0.0);
+    let reserved = state
+        .db
+        .reserved_proxy_usd(state.cfg.claude_account_cost_usd)
+        .await
+        .unwrap_or(0.0);
     match state
         .suppliers
         .live_extend_quote_and_check_balance(proxy_id, req.months, reserved)
@@ -389,6 +496,12 @@ pub async fn proxy_extend_order(
             Json(json!({"error": "invalid_reference"})),
         );
     }
+    if !matches!(req.months, 1 | 3 | 6) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "invalid_months"})),
+        );
+    }
     let proxy_id = req.proxy_id.trim();
     if proxy_id.is_empty()
         || proxy_id.len() > 64
@@ -415,6 +528,7 @@ pub async fn proxy_extend_order(
             i64::from(req.months),
             0.0,
             req.vectra_user_id,
+            "socks5",
         )
         .await
     {
@@ -431,68 +545,139 @@ pub async fn proxy_extend_order(
         return render_existing_internal_order(&state, reference).await;
     }
 
-    match state
+    let (created, direct_expires, dry_creds) = match state
         .suppliers
-        .extend_and_fetch(proxy_id, req.months, &fallback_cc)
+        .place_extension(proxy_id, req.months, &fallback_cc)
         .await
     {
-        Ok((created, maybe_creds)) => {
-            let enc = maybe_creds
-                .as_ref()
-                .and_then(|c| serde_json::to_string(c).ok())
-                .and_then(|s| state.cipher.encrypt_str(&s).ok());
-
-            let _ = state
-                .db
-                .update_internal_proxy_order(
-                    reference,
-                    &created.supplier,
-                    &created.supplier_order_id,
-                    created.total_price_usd,
-                    "completed",
-                    enc.as_deref(),
-                    None,
-                )
-                .await;
-
-            info!(
-                reference,
-                proxy_id,
-                months = req.months,
-                supplier = %created.supplier,
-                supplier_order_id = %created.supplier_order_id,
-                "extended internal Vectra Pay proxy in place"
-            );
-
-            (
-                StatusCode::OK,
-                Json(json!({
-                    "reference": reference,
-                    "supplier": created.supplier,
-                    "supplier_order_id": created.supplier_order_id,
-                    "cost_usd": created.total_price_usd,
-                    "status": "completed",
-                    "proxy": maybe_creds
-                })),
-            )
-        }
+        Ok(res) => res,
         Err(e) => {
             let msg = e.to_string();
             warn!(reference, proxy_id, error = %msg, "internal Vectra Pay proxy extend failed");
-            let _ = state
+            if let Err(db_err) = state
                 .db
                 .update_internal_proxy_order(reference, "", "", 0.0, "failed", None, Some(&msg))
-                .await;
-            (
+                .await
+            {
+                error!(reference, error = %db_err, "failed to record failed internal proxy extend in DB");
+            }
+            return (
                 StatusCode::BAD_GATEWAY,
                 Json(json!({
                     "reference": reference,
                     "status": "failed",
                     "error": msg
                 })),
-            )
+            );
         }
+    };
+
+    // IMMEDIATELY persist `supplier_order_id` BEFORE fetching updated proxy metadata!
+    if let Err(db_err) = state
+        .db
+        .update_internal_proxy_order(
+            reference,
+            &created.supplier,
+            &created.supplier_order_id,
+            created.total_price_usd,
+            "pending",
+            None,
+            None,
+        )
+        .await
+    {
+        error!(
+            reference,
+            proxy_id,
+            supplier = %created.supplier,
+            supplier_order_id = %created.supplier_order_id,
+            error = %db_err,
+            "CRITICAL: failed to persist supplier_order_id after internal proxy extension"
+        );
+        state
+            .notify_admin(&format!(
+                "🚨 Guard Store: не удалось записать internal proxy extend {reference} (proxy={proxy_id} oid={}): {db_err}",
+                created.supplier_order_id
+            ))
+            .await;
     }
+
+    let maybe_creds = if dry_creds.is_some() {
+        dry_creds
+    } else {
+        let mut fetched = match tokio::time::timeout(
+            INTERNAL_SYNC_POLL_CAP,
+            state
+                .suppliers
+                .fetch_proxy_by_id(&created.supplier, proxy_id, &fallback_cc),
+        )
+        .await
+        {
+            Ok(Ok(c)) => c,
+            Ok(Err(e)) => {
+                warn!(reference, proxy_id, error = %e, "post-extend proxy fetch failed");
+                None
+            }
+            Err(_) => {
+                warn!(reference, proxy_id, "post-extend proxy fetch timed out");
+                None
+            }
+        };
+        if let (Some(c), Some(exp)) = (fetched.as_mut(), direct_expires) {
+            if c.expires_at.is_none() {
+                c.expires_at = Some(exp);
+            }
+        }
+        fetched
+    };
+
+    let enc = maybe_creds
+        .as_ref()
+        .and_then(|c| serde_json::to_string(c).ok())
+        .and_then(|s| state.cipher.encrypt_str(&s).ok());
+
+    if let Err(db_err) = state
+        .db
+        .update_internal_proxy_order(
+            reference,
+            &created.supplier,
+            &created.supplier_order_id,
+            created.total_price_usd,
+            "completed",
+            enc.as_deref(),
+            None,
+        )
+        .await
+    {
+        error!(
+            reference,
+            proxy_id,
+            supplier_order_id = %created.supplier_order_id,
+            error = %db_err,
+            "failed to mark internal proxy extension completed in DB"
+        );
+    }
+
+    info!(
+        reference,
+        proxy_id,
+        months = req.months,
+        supplier = %created.supplier,
+        supplier_order_id = %created.supplier_order_id,
+        "extended internal Vectra Pay proxy in place"
+    );
+
+    (
+        StatusCode::OK,
+        Json(json!({
+            "reference": reference,
+            "supplier": created.supplier,
+            "supplier_order_id": created.supplier_order_id,
+            "cost_usd": created.total_price_usd,
+            "status": "completed",
+            "proxy": maybe_creds
+        })),
+    )
 }
 
 #[derive(Debug, Deserialize)]
@@ -590,8 +775,9 @@ pub async fn approve_guard_auth(
         .await
     {
         Ok(true) => {
+            let sid_prefix = &sha256_hex(sid)[..8];
             info!(
-                session_id = sid,
+                session_id_hash = sid_prefix,
                 vectra_user_id = req.vectra_user_id,
                 "approved Guard Vectra ID device-link session"
             );
@@ -673,12 +859,17 @@ async fn render_existing_internal_order(
     if row.status == "pending" && !row.supplier_order_id.is_empty() {
         if let Ok(Some(creds)) = state
             .suppliers
-            .fetch_existing_order_proxy(&row.supplier_name, &row.supplier_order_id, &row.country)
+            .fetch_existing_order_proxy(
+                &row.supplier_name,
+                &row.supplier_order_id,
+                &row.country,
+                &row.protocol,
+            )
             .await
         {
-            if let Ok(s) = serde_json::to_string(&creds) {
-                if let Ok(enc) = state.cipher.encrypt_str(&s) {
-                    let _ = state
+            match serde_json::to_string(&creds).map(|s| state.cipher.encrypt_str(&s)) {
+                Ok(Ok(enc)) => {
+                    if let Err(db_err) = state
                         .db
                         .update_internal_proxy_order(
                             &row.reference,
@@ -689,9 +880,23 @@ async fn render_existing_internal_order(
                             Some(&enc),
                             None,
                         )
-                        .await;
-                    row.status = "completed".to_string();
-                    row.payload_enc = Some(enc);
+                        .await
+                    {
+                        error!(
+                            reference = %row.reference,
+                            error = %db_err,
+                            "failed to persist completed internal proxy order during poll"
+                        );
+                    } else {
+                        row.status = "completed".to_string();
+                        row.payload_enc = Some(enc);
+                    }
+                }
+                Ok(Err(e)) => {
+                    error!(reference = %row.reference, error = %e, "failed to encrypt polled internal proxy credentials");
+                }
+                Err(e) => {
+                    error!(reference = %row.reference, error = %e, "failed to serialize polled internal proxy credentials");
                 }
             }
         }

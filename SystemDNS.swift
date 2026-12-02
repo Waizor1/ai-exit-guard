@@ -10,9 +10,9 @@ enum SystemDNSState: Equatable {
     var label: String {
         switch self {
         case .off: return "Выключен"
-        case .starting: return "Подключаем DoT…"
-        case .active(let upstream): return upstream.isEmpty ? "Включён (DoT)" : "Работает · \(upstream)"
-        case .unavailable: return "DoT недоступен в этой сети"
+        case .starting: return "Подключаем защищённый DNS…"
+        case .active(let upstream): return upstream.isEmpty ? "Включён" : "Работает · \(upstream)"
+        case .unavailable: return "Защищённый DNS недоступен в этой сети"
         }
     }
 }

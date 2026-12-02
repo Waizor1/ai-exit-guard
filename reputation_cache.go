@@ -226,7 +226,7 @@ func (c *reputationCache) GetTarget(ip, product string) (cachedReputation, bool)
 		return cachedReputation{}, false
 	}
 	score, hasTrust := e.Trust[product]
-	if !hasTrust || score < 0 || score > 100 {
+	if !hasTrust || !(score >= 0 && score <= 100) {
 		return cachedReputation{}, false
 	}
 	if !valid(e.Risk) || !e.InfoChecked || !validCountry(e.Country) {
@@ -263,7 +263,7 @@ func (c *reputationCache) PutTarget(ip, product string, trustScore, riskScore fl
 	if err != nil {
 		return
 	}
-	if trustScore < 0 || trustScore > 100 || riskScore < 0 || riskScore > 100 {
+	if !(trustScore >= 0 && trustScore <= 100) || !(riskScore >= 0 && riskScore <= 100) {
 		return
 	}
 	country = strings.ToUpper(strings.TrimSpace(country))
@@ -303,7 +303,7 @@ func (c *reputationCache) PutGoogle(ip string, riskScore float64, country, netwo
 	if err != nil {
 		return
 	}
-	if riskScore < 0 || riskScore > 100 {
+	if !(riskScore >= 0 && riskScore <= 100) {
 		return
 	}
 	country = strings.ToUpper(strings.TrimSpace(country))

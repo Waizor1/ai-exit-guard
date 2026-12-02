@@ -1,4 +1,5 @@
 use crate::fulfill::AppState;
+use crate::ratelimit::client_ip_bucket_with_trusted;
 use axum::{
     extract::State,
     http::{HeaderMap, StatusCode},
@@ -8,8 +9,6 @@ use axum::{
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
-use std::net::IpAddr;
 use tracing::warn;
 
 const MAX_DIAG_PAYLOAD_BYTES: usize = 200 * 1024;
@@ -41,31 +40,6 @@ fn generate_report_id() -> String {
     let mut bytes = [0u8; 3];
     rand::thread_rng().fill_bytes(&mut bytes);
     format!("DBG-{}", hex::encode_upper(bytes))
-}
-
-/// Extract client IP from trusted reverse-proxy headers (`X-Real-IP` first, else rightmost
-/// non-empty `X-Forwarded-For` entry) and hash it for rate limiting. Never trusts spoofable
-/// `CF-Connecting-IP` or leftmost `X-Forwarded-For`.
-fn client_ip_hash(headers: &HeaderMap) -> Option<String> {
-    let ip = headers
-        .get("x-real-ip")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.trim().parse::<IpAddr>().ok())
-        .or_else(|| {
-            let xff = headers.get("x-forwarded-for")?.to_str().ok()?;
-            for part in xff.rsplit(',') {
-                let trimmed = part.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                return trimmed.parse::<IpAddr>().ok();
-            }
-            None
-        })?;
-    let mut hasher = Sha256::new();
-    hasher.update(ip.to_string().as_bytes());
-    let digest = hex::encode(hasher.finalize());
-    Some(digest[..16].to_string())
 }
 
 fn clean_opt(raw: Option<String>, max_chars: usize) -> Option<String> {
@@ -122,22 +96,26 @@ pub async fn submit_diagnostic(
         );
     }
 
-    let ip_hash = client_ip_hash(&headers);
-    if let Some(ref h) = ip_hash {
-        match state
-            .db
-            .count_recent_diagnostics_by_ip_hash(h, RATE_LIMIT_WINDOW_SECS)
-            .await
-        {
-            Ok(n) if n >= RATE_LIMIT_MAX_PER_HOUR => {
-                return (
-                    StatusCode::TOO_MANY_REQUESTS,
-                    Json(json!({"error": "Слишком много отчётов за последний час. Попробуйте позже."})),
-                );
-            }
-            Err(e) => warn!(error = %e, "diagnostic rate limit check failed"),
-            _ => {}
+    let ip_bucket = client_ip_bucket_with_trusted(&headers, &state.cfg.trusted_proxy_ips);
+    if !state.diag_rate_limiter.check_and_record(&ip_bucket) {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({"error": "Слишком много отчётов за последний час. Попробуйте позже."})),
+        );
+    }
+    match state
+        .db
+        .count_recent_diagnostics_by_ip_hash(&ip_bucket, RATE_LIMIT_WINDOW_SECS)
+        .await
+    {
+        Ok(n) if n >= RATE_LIMIT_MAX_PER_HOUR => {
+            return (
+                StatusCode::TOO_MANY_REQUESTS,
+                Json(json!({"error": "Слишком много отчётов за последний час. Попробуйте позже."})),
+            );
         }
+        Err(e) => warn!(error = %e, "diagnostic rate limit check failed"),
+        _ => {}
     }
 
     let platform = clean_opt(req.platform, 32)
@@ -155,12 +133,13 @@ pub async fn submit_diagnostic(
         .take(40)
         .collect();
 
-    let payload_json = match serde_json::to_string_pretty(&req.report) {
+    // Compact JSON serialization avoids pretty-print indentation expansion OOM DoS on deeply nested payloads.
+    let payload_json = match serde_json::to_string(&req.report) {
         Ok(s) => s,
-        Err(e) => {
+        Err(_) => {
             return (
                 StatusCode::BAD_REQUEST,
-                Json(json!({"error": format!("invalid report json: {e}")})),
+                Json(json!({"error": "invalid report json"})),
             );
         }
     };
@@ -185,7 +164,7 @@ pub async fn submit_diagnostic(
                 contact.as_deref(),
                 &findings_json,
                 &payload_json,
-                ip_hash.as_deref(),
+                Some(ip_bucket.as_str()),
             )
             .await
         {

@@ -94,6 +94,12 @@ func cloneClientHTTP11(base *http.Client, ipv4Only bool) *http.Client {
 	tr := src.Clone()
 	tr.ForceAttemptHTTP2 = false
 	tr.TLSNextProto = make(map[string]func(string, *tls.Conn) http.RoundTripper)
+	if tr.TLSClientConfig != nil {
+		tr.TLSClientConfig = tr.TLSClientConfig.Clone()
+	} else {
+		tr.TLSClientConfig = &tls.Config{}
+	}
+	tr.TLSClientConfig.NextProtos = []string{"http/1.1"}
 	if ipv4Only {
 		origDial := tr.DialContext
 		if origDial == nil {
@@ -260,6 +266,9 @@ func probeGET(ctx context.Context, c *http.Client, addr string, ip123 bool) ([]b
 		conn = active
 		return b, e
 	}, func(err error) bool {
+		if errors.Is(err, errProxyAuth) || isProxyRefusal(err) {
+			return false
+		}
 		var status probeStatus
 		if errors.As(err, &status) {
 			return status.retryable() && (ip123 || status.code == http.StatusGatewayTimeout)
@@ -294,8 +303,18 @@ func traceExit(b []byte, host string) (string, string, error) {
 	ip, err := canonical(fields["ip"])
 	return ip, fields["loc"], err
 }
-func trustAt(ctx context.Context, c *http.Client, base string) (v trustResult) {
-	b, first, err := probeGET(ctx, c, base+"/ip.json", true)
+func trustAt(ctx context.Context, c *http.Client, base string) trustResult {
+	return trustAtWithRetry(ctx, c, base, true)
+}
+
+func trustAtWithRetry(ctx context.Context, c *http.Client, base string, retry bool) (v trustResult) {
+	fetch := func(addr string) ([]byte, net.Conn, error) {
+		if retry {
+			return probeGET(ctx, c, addr, true)
+		}
+		return get(ctx, c, addr)
+	}
+	b, first, err := fetch(base + "/ip.json")
 	if err != nil {
 		v.err = err
 		return
@@ -309,7 +328,7 @@ func trustAt(ctx context.Context, c *http.Client, base string) (v trustResult) {
 		v.err = err
 		return
 	}
-	b, second, err := probeGET(ctx, c, base+"/ai_trust", true)
+	b, second, err := fetch(base + "/ai_trust")
 	if err != nil {
 		v.err = err
 		return
@@ -322,15 +341,20 @@ func trustAt(ctx context.Context, c *http.Client, base string) (v trustResult) {
 	return
 }
 
-var trustRetryBackoffs = []time.Duration{
-	400 * time.Millisecond,
-	1000 * time.Millisecond,
-	1800 * time.Millisecond,
-}
+var (
+	trustPhaseBudget   = 25 * time.Second
+	trustRetryBackoffs = []time.Duration{
+		400 * time.Millisecond,
+		1000 * time.Millisecond,
+		1800 * time.Millisecond,
+	}
+)
 
 func trustAtResilient(ctx context.Context, baseClient *http.Client, baseURL string) trustResult {
-	res := trustAt(ctx, baseClient, baseURL)
-	if res.err == nil || errors.Is(res.err, errProxyAuth) || ctx.Err() != nil {
+	phaseCtx, cancel := context.WithTimeout(ctx, trustPhaseBudget)
+	defer cancel()
+	res := trustAtWithRetry(phaseCtx, baseClient, baseURL, true)
+	if res.err == nil || errors.Is(res.err, errProxyAuth) || isProxyRefusal(res.err) || phaseCtx.Err() != nil {
 		return res
 	}
 	strategies := []struct {
@@ -342,16 +366,16 @@ func trustAtResilient(ctx context.Context, baseClient *http.Client, baseURL stri
 		{trustRetryBackoffs[2], true},
 	}
 	for _, st := range strategies {
-		if !sleepWithContext(ctx, st.backoff) {
+		if !sleepWithContext(phaseCtx, st.backoff) {
 			return res
 		}
 		client := cloneClientHTTP11(baseClient, st.ipv4Only)
-		attempt := trustAt(ctx, client, baseURL)
+		attempt := trustAtWithRetry(phaseCtx, client, baseURL, false)
 		if client != baseClient {
 			client.CloseIdleConnections()
 		}
 		res = attempt
-		if res.err == nil || errors.Is(res.err, errProxyAuth) || ctx.Err() != nil {
+		if res.err == nil || errors.Is(res.err, errProxyAuth) || isProxyRefusal(res.err) || phaseCtx.Err() != nil {
 			return res
 		}
 	}
@@ -496,8 +520,15 @@ func (c *checker) trustClient() (*http.Client, bool) {
 	return newClient(), true
 }
 
-func (c *checker) queryRisk(client *http.Client, address, ip string) riskReport {
-	b, err := probeBody(c.ctx, client, address)
+var (
+	generalPhaseBudget   = 25 * time.Second
+	generalAttemptBudget = 6 * time.Second
+)
+
+func (c *checker) queryRisk(ctx context.Context, client *http.Client, address, ip string) riskReport {
+	attemptCtx, cancel := context.WithTimeout(ctx, generalAttemptBudget)
+	defer cancel()
+	b, _, err := get(attemptCtx, client, address)
 	if err != nil {
 		return riskReport{err: err}
 	}
@@ -507,29 +538,31 @@ func (c *checker) queryRisk(client *http.Client, address, ip string) riskReport 
 
 func (c *checker) general(ip string) riskReport {
 	raw, _ := c.risk.LoadOrStore(ip, sync.OnceValue(func() riskReport {
+		phaseCtx, cancel := context.WithTimeout(c.ctx, generalPhaseBudget)
+		defer cancel()
 		address := api + "/search_ip_page?ip=" + url.QueryEscape(ip)
 		// Strategy 1: direct client.
 		var res riskReport
 		if c.client != nil {
-			res = c.queryRisk(c.client, address, ip)
-			if res.err == nil || c.ctx.Err() != nil {
+			res = c.queryRisk(phaseCtx, c.client, address, ip)
+			if res.err == nil || phaseCtx.Err() != nil {
 				return res
 			}
 		}
 		// Strategy 2: via upstream proxy (bypasses direct ISP blocks or rate-limits).
 		proxyAuthFailed := false
 		if c.upstream != nil {
-			r2 := c.queryRisk(c.upstream, address, ip)
+			r2 := c.queryRisk(phaseCtx, c.upstream, address, ip)
 			if r2.err == nil {
 				return r2
 			}
 			if res.err == nil {
 				res = r2
 			}
-			if errors.Is(r2.err, errProxyAuth) {
+			if errors.Is(r2.err, errProxyAuth) || isProxyRefusal(r2.err) {
 				proxyAuthFailed = true
 			}
-			if c.ctx.Err() != nil {
+			if phaseCtx.Err() != nil {
 				return res
 			}
 		}
@@ -537,10 +570,10 @@ func (c *checker) general(ip string) riskReport {
 		if c.client != nil && isStdTransport(c.client) {
 			h1 := cloneClientHTTP11(c.client, true)
 			defer h1.CloseIdleConnections()
-			if r3 := c.queryRisk(h1, address, ip); r3.err == nil {
+			if r3 := c.queryRisk(phaseCtx, h1, address, ip); r3.err == nil {
 				return r3
 			}
-			if c.ctx.Err() != nil {
+			if phaseCtx.Err() != nil {
 				return res
 			}
 		}
@@ -548,7 +581,7 @@ func (c *checker) general(ip string) riskReport {
 		if c.upstream != nil && !proxyAuthFailed && isStdTransport(c.upstream) {
 			h1Proxy := cloneClientHTTP11(c.upstream, true)
 			defer h1Proxy.CloseIdleConnections()
-			if r4 := c.queryRisk(h1Proxy, address, ip); r4.err == nil {
+			if r4 := c.queryRisk(phaseCtx, h1Proxy, address, ip); r4.err == nil {
 				return r4
 			}
 		}
@@ -632,7 +665,7 @@ func (c *checker) run(dst target) (r result) {
 
 	traceURL := "https://" + dst.host + "/cdn-cgi/trace"
 	b, err := c.trace(c.ctx, traceURL)
-	if c.viaLocal && err != nil && c.ctx.Err() == nil {
+	if c.viaLocal && err != nil && !errors.Is(err, errProxyAuth) && !isProxyRefusal(err) && c.ctx.Err() == nil {
 		// Retry an unanswered request on the same route. A returned address is always evaluated.
 		b, err = c.trace(c.ctx, traceURL)
 	}
@@ -675,7 +708,9 @@ func (c *checker) run(dst target) (r result) {
 			if h1v4 != tc || closeTC {
 				defer h1v4.CloseIdleConnections()
 			}
-			c.trustIPv4 = trustAt(c.ctx, h1v4, api)
+			v4Ctx, v4Cancel := context.WithTimeout(c.ctx, 12*time.Second)
+			defer v4Cancel()
+			c.trustIPv4 = trustAtWithRetry(v4Ctx, h1v4, api, false)
 		})
 		if c.trustIPv4.err == nil && c.trustIPv4.ip != "" {
 			trust = c.trustIPv4
@@ -714,6 +749,12 @@ func (n networkInfo) signals() []string {
 	return labels
 }
 
+var (
+	errGeoUnavailable       = errors.New("сервис геолокации временно недоступен")
+	enrichmentPhaseBudget   = 18 * time.Second
+	enrichmentAttemptBudget = 4 * time.Second
+)
+
 func decodeInfo(b []byte, requested string) (networkInfo, error) {
 	var info networkInfo
 	if err := json.Unmarshal(b, &info); err != nil {
@@ -723,8 +764,10 @@ func decodeInfo(b []byte, requested string) (networkInfo, error) {
 	if err != nil || ip != requested {
 		return networkInfo{}, errors.New("IPinfo вернул другой адрес")
 	}
-	if info.Org == "" && info.Country == "" {
-		return networkInfo{}, errors.New("нет сведений о сети")
+	info.Country = strings.ToUpper(strings.TrimSpace(info.Country))
+	info.Org = strings.TrimSpace(info.Org)
+	if !validCountry(info.Country) {
+		return networkInfo{}, errors.New("нет сведений о стране")
 	}
 	return info, nil
 }
@@ -743,7 +786,7 @@ func decodeIPWhois(b []byte, requested string) (networkInfo, error) {
 		return networkInfo{}, err
 	}
 	if !raw.Success {
-		return networkInfo{}, errors.New("ipwho.is не вернул сведения")
+		return networkInfo{}, errGeoUnavailable
 	}
 	ip, err := canonical(raw.IP)
 	if err != nil || ip != requested {
@@ -797,7 +840,7 @@ type enrichment struct {
 }
 
 func fetchEnrichment(parentCtx context.Context, client *http.Client, endpoint, ip string, decode func([]byte, string) (networkInfo, error)) (networkInfo, bool, error) {
-	ctx, cancel := context.WithTimeout(parentCtx, 6*time.Second)
+	ctx, cancel := context.WithTimeout(parentCtx, enrichmentAttemptBudget)
 	defer cancel()
 	body, err := probeBody(ctx, client, endpoint)
 	if err != nil {
@@ -805,7 +848,7 @@ func fetchEnrichment(parentCtx context.Context, client *http.Client, endpoint, i
 	}
 	info, err := decode(body, ip)
 	if err != nil {
-		return networkInfo{}, false, err
+		return networkInfo{}, errors.Is(err, errGeoUnavailable), err
 	}
 	return info, false, nil
 }
@@ -815,20 +858,22 @@ func (e *enrichment) lookup(ctx context.Context, client *http.Client, ip string)
 }
 
 func (e *enrichment) lookupWithFallback(ctx context.Context, directClient, upstreamClient *http.Client, ip string) {
+	phaseCtx, cancel := context.WithTimeout(ctx, enrichmentPhaseBudget)
+	defer cancel()
 	var firstErr error
 	allUnavailable := true
 	attempted := false
 	proxyAuthFailed := false
 
 	try := func(client *http.Client, isUpstream bool, endpoint string, decode func([]byte, string) (networkInfo, error)) bool {
-		if client == nil || ctx.Err() != nil {
+		if client == nil || phaseCtx.Err() != nil {
 			return false
 		}
 		if isUpstream && proxyAuthFailed {
 			return false
 		}
 		attempted = true
-		info, unavail, err := fetchEnrichment(ctx, client, endpoint, ip, decode)
+		info, unavail, err := fetchEnrichment(phaseCtx, client, endpoint, ip, decode)
 		if err == nil {
 			e.info, e.err, e.unavailable = info, nil, false
 			return true
@@ -839,7 +884,7 @@ func (e *enrichment) lookupWithFallback(ctx context.Context, directClient, upstr
 		if !unavail {
 			allUnavailable = false
 		}
-		if isUpstream && errors.Is(err, errProxyAuth) {
+		if isUpstream && (errors.Is(err, errProxyAuth) || isProxyRefusal(err)) {
 			proxyAuthFailed = true
 		}
 		return false
@@ -872,7 +917,7 @@ func (e *enrichment) lookupWithFallback(ctx context.Context, directClient, upstr
 	}
 
 	if firstErr == nil {
-		firstErr = ctx.Err()
+		firstErr = phaseCtx.Err()
 		if firstErr == nil {
 			firstErr = errors.New("нет сведений о сети")
 		}

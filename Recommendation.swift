@@ -150,6 +150,19 @@ enum Finding: Int {
         case .unsupportedCountry: return "Сервис не поддерживает страну выхода. Не входите с этого адреса."
         }
     }
+
+    var friendlyExplanation: String {
+        switch self {
+        case .reputationOnly: return "Страна и репутация адреса проверены, но оценка для ИИ пришла для другого выхода."
+        case .trustUnavailable: return "Проверка репутации пока не ответила. Guard повторит её автоматически."
+        case .infoUnavailable: return "Сведения об адресе пока не подтверждены. Guard повторит проверку."
+        case .regionConflict: return "Сервисы определяют разные страны для этого IP. Уточните выход перед входом."
+        case .moderateIP: return "У адреса средний риск. Лучше сменить выход перед входом."
+        case .riskyIP: return "У адреса высокий риск блокировки. Смените выход перед входом."
+        case .riskyAI: return "Этот IP помечен как опасный для ИИ. Смените выход перед входом."
+        default: return explanation
+        }
+    }
 }
 
 enum RegionPolicy {

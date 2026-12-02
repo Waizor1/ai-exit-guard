@@ -67,6 +67,9 @@ sealed class GuardWindow : Form {
     }
     List<Dictionary<string,object>> storeCatalog=new List<Dictionary<string,object>>();
     bool storeBusy, storeAuthBusy, storeSyncing, storeSwitchingProto, storePollInFlight, storeAuthPollInFlight;
+    int storeSyncGen;
+    int svcAssignSeq;
+    bool svcAssignOk;
     string storeStatusMessage="";
     string storePendingOrderId="";
     string storePendingPaymentUrl="";
@@ -307,7 +310,9 @@ sealed class GuardWindow : Form {
     string lastDiagJson="";
     TaskCompletionSource<string> pendingRelayDiag;
     readonly string savedLibrary;
+    readonly string dismissedStoreProxiesFile;
     readonly List<SavedProxyItem> savedProxies=new List<SavedProxyItem>();
+    readonly HashSet<string> dismissedStoreProxies=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
     readonly Dictionary<string,object> proxyPrechecks=new Dictionary<string,object>();
     readonly HashSet<string> precheckBusyKeys=new HashSet<string>();
     readonly System.Threading.SemaphoreSlim precheckGate=new System.Threading.SemaphoreSlim(3,3);
@@ -729,6 +734,7 @@ sealed class GuardWindow : Form {
         saved=Path.Combine(dataDirectory,"routes.bin");
         protectionPrefFile=Path.Combine(dataDirectory,"protection-pref.txt");
         savedLibrary=Path.Combine(dataDirectory,"proxy-library.bin");
+        dismissedStoreProxiesFile=Path.Combine(dataDirectory,"dismissed-store-proxies.txt");
         savedPurchasesFile=Path.Combine(dataDirectory,"store-purchases.bin");
         savedStoreAuthFile=Path.Combine(dataDirectory,"store-auth.bin");
         pendingOrderFile=Path.Combine(dataDirectory,"store-pending-order.json");
@@ -942,6 +948,7 @@ sealed class GuardWindow : Form {
         LoadStorePurchases();
         LoadStoreAuth();
         LoadSavedProxies();
+        LoadDismissedStoreProxies();
         SyncPurchasedProxiesToSaved();
         if(!smokeMode)LoadPendingOrder();
         Shown+=(sender,e)=>{if(!smokeMode){RunAppUpdate("check");RefreshStoreCatalog();if(storeAuth!=null)SyncVectraPurchases(true);}};
@@ -961,18 +968,18 @@ sealed class GuardWindow : Form {
         State("Откройте настройки, чтобы подключить прокси.",false);
         loadingSaved=true;
         try {
-            if(File.Exists(protectionPrefFile)) {
-                try { protection.Checked=File.ReadAllText(protectionPrefFile).Trim()=="1"; }catch{}
-            }
             if(File.Exists(saved)) {
                 try {
                     byte[] bytes=ProtectedData.Unprotect(File.ReadAllBytes(saved),null,DataProtectionScope.CurrentUser);
                     var r=json.Deserialize<Route[]>(Encoding.UTF8.GetString(bytes));
-                    if(r.Length!=4)throw new InvalidDataException();
+                    if(r==null || r.Length!=4)throw new InvalidDataException();
                     for(int i=0;i<4;i++){urls[i].Text=r[i].Address;pins[i]=r[i].IP;reveal[i].Checked=String.IsNullOrEmpty(r[i].Address);}
                     allowMismatch.Checked=r[0].AllowGoogleCountryMismatch;protection.Checked=!r[0].ProxyOnly;
                     if(!File.Exists(Path.Combine(dataDirectory,"paused")))Shown+=(s,e)=>Connect();
                 }catch{State("Не удалось прочитать сохранённые прокси.",false);}
+            }
+            if(File.Exists(protectionPrefFile)) {
+                try { protection.Checked=File.ReadAllText(protectionPrefFile).Trim()=="1"; }catch{}
             }
         }finally{loadingSaved=false;}
         UpdateModeHint();
@@ -1147,6 +1154,7 @@ sealed class GuardWindow : Form {
             var savedList=new List<object>();
             for(int si=0;si<savedProxies.Count;si++){
                 var sp=savedProxies[si];
+                if(sp==null)continue;
                 string spScheme=NormalizeScheme(sp.Scheme);
                 string spHp=ExtractHostPort(sp.Line);
                 var slotsUsing=new List<string>();
@@ -1179,6 +1187,7 @@ sealed class GuardWindow : Form {
             var precheckBusyList=new List<string>(precheckBusyKeys);
             var purchaseList=new List<object>();
             foreach(var pr in storePurchases){
+                if(pr==null)continue;
                 string effOrderId=!String.IsNullOrEmpty(pr.OrderId)?pr.OrderId:(pr.Id!=null && pr.Id.StartsWith("ord_")?pr.Id:"");
                 purchaseList.Add(new Dictionary<string,object>{
                     {"id",pr.Id??""},{"kind",pr.Kind??""},{"title",pr.Title??"Покупка"},
@@ -1222,6 +1231,8 @@ sealed class GuardWindow : Form {
                 {"startText",start.Text},
                 {"relayActive",relay!=null || retrying},
                 {"inputFeedback",inputFeedback.Visible?inputFeedback.Text:""},
+                {"svcAssignSeq",svcAssignSeq},
+                {"svcAssignOk",svcAssignOk},
                 {"savedProxies",savedList},
                 {"proxyPrechecks",prechecksCopy},
                 {"precheckBusy",precheckBusyList},
@@ -1284,6 +1295,7 @@ sealed class GuardWindow : Form {
                 break;
             case "nav":{
                 selectedService="";
+                inputFeedback.Visible=false;inputFeedback.Text="";
                 string p=msg.ContainsKey("page")?Convert.ToString(msg["page"]):"home";
                 if(p=="proxy")pages.SelectedIndex=1;
                 else if(p=="connections"){pages.SelectedIndex=2;nextFlows=DateTime.MinValue;}
@@ -1295,18 +1307,21 @@ sealed class GuardWindow : Form {
             }
             case "open-service":{
                 selectedService=msg.ContainsKey("service")?Convert.ToString(msg["service"]):"";
+                inputFeedback.Visible=false;inputFeedback.Text="";
                 pages.SelectedIndex=0;
                 SyncWebUi(true);
                 break;
             }
             case "open-proxy":{
                 selectedService="";
+                inputFeedback.Visible=false;inputFeedback.Text="";
                 pages.SelectedIndex=1;
                 SyncWebUi(true);
                 break;
             }
             case "open-proxy-routes":{
                 selectedService="";
+                inputFeedback.Visible=false;inputFeedback.Text="";
                 pages.SelectedIndex=1;
                 ShowRouteOptions(true);
                 SyncWebUi(true);
@@ -1381,19 +1396,29 @@ sealed class GuardWindow : Form {
                 }
                 break;
             case "set-scheme":
-                if(idx>=0 && idx<4 && msg.ContainsKey("scheme")){schemes[idx].Selected=Convert.ToString(msg["scheme"]);proxyPrechecks.Remove("slot:"+idx);SyncWebUi(true);}
+                if(idx>=0 && idx<4 && msg.ContainsKey("scheme")){
+                    if(!urls[idx].Enabled)break;
+                    schemes[idx].Selected=Convert.ToString(msg["scheme"]);proxyPrechecks.Remove("slot:"+idx);SyncWebUi(true);
+                }
                 break;
             case "set-byfield":
-                if(idx>=0 && idx<4 && msg.ContainsKey("value")){byField[idx].Checked=Convert.ToBoolean(msg["value"]);SyncWebUi(true);}
+                if(idx>=0 && idx<4 && msg.ContainsKey("value")){
+                    if(!urls[idx].Enabled)break;
+                    byField[idx].Checked=Convert.ToBoolean(msg["value"]);SyncWebUi(true);
+                }
                 break;
             case "set-reveal":
                 if(idx>=0 && idx<4 && msg.ContainsKey("value")){reveal[idx].Checked=Convert.ToBoolean(msg["value"]);SyncWebUi(true);}
                 break;
             case "set-url":
-                if(idx>=0 && idx<4 && msg.ContainsKey("value")){urls[idx].Text=Convert.ToString(msg["value"]);proxyPrechecks.Remove("slot:"+idx);SyncWebUi(false);}
+                if(idx>=0 && idx<4 && msg.ContainsKey("value")){
+                    if(!urls[idx].Enabled)break;
+                    urls[idx].Text=Convert.ToString(msg["value"]);proxyPrechecks.Remove("slot:"+idx);SyncWebUi(false);
+                }
                 break;
             case "set-field":
                 if(idx>=0 && idx<4 && msg.ContainsKey("field") && msg.ContainsKey("value")){
+                    if(!urls[idx].Enabled)break;
                     string f=Convert.ToString(msg["field"]);
                     string v=Convert.ToString(msg["value"]);
                     if(f=="address")addresses[idx].Text=v;
@@ -1403,23 +1428,27 @@ sealed class GuardWindow : Form {
                 }
                 break;
             case "paste-proxy":
-                if(idx>=0 && idx<4){paste[idx].PerformClick();proxyPrechecks.Remove("slot:"+idx);SyncWebUi(true);}
+                if(idx>=0 && idx<4){
+                    if(!urls[idx].Enabled)break;
+                    paste[idx].PerformClick();proxyPrechecks.Remove("slot:"+idx);SyncWebUi(true);
+                }
                 break;
             case "toggle-connect":
                 start.PerformClick();SyncWebUi(true);
                 break;
             case "use-saved":{
                 string id=msg.ContainsKey("id")?Convert.ToString(msg["id"]):"";
-                var item=savedProxies.FirstOrDefault(p=>p.Id==id);
+                var item=savedProxies.FirstOrDefault(p=>p!=null && p.Id==id);
                 if(item!=null && !checkingProxy){
                     bool wasActive=relay!=null || retrying;
                     bool wantConnect=wasActive || pages.SelectedIndex==0 || (msg.ContainsKey("connect") && msg["connect"]!=null && Convert.ToBoolean(msg["connect"]));
+                    ProxySlotsSnapshot prevSnap=wasActive?CaptureSlotsSnapshot():null;
                     if(wasActive){Stop();retrying=false;}
                     SetSlotProxy(0,item.Scheme,item.Line);
                     pins[0]="";
                     proxyPrechecks.Remove("slot:0");
                     SyncWebUi(true);
-                    if(wantConnect)Connect();
+                    if(wantConnect)ConnectWithFallbackAsync(prevSnap,wasActive);
                 }
                 break;
             }
@@ -1452,19 +1481,23 @@ sealed class GuardWindow : Form {
                 break;
             case "copy-saved":{
                 string id=msg.ContainsKey("id")?Convert.ToString(msg["id"]):"";
-                var item=savedProxies.FirstOrDefault(p=>p.Id==id);
+                var item=savedProxies.FirstOrDefault(p=>p!=null && p.Id==id);
                 if(item!=null){try{Clipboard.SetText(item.Scheme.ToLowerInvariant()+"://"+item.Line);}catch{}}
                 break;
             }
             case "del-saved":{
                 string id=msg.ContainsKey("id")?Convert.ToString(msg["id"]):"";
-                savedProxies.RemoveAll(p=>p.Id==id);proxyPrechecks.Remove("id:"+id);PersistSavedProxies();RenderSavedProxies();SyncWebUi(true);
+                for(int di=0;di<savedProxies.Count;di++){
+                    if(savedProxies[di]!=null && savedProxies[di].Id==id)DismissSavedProxy(savedProxies[di]);
+                }
+                savedProxies.RemoveAll(p=>p==null || p.Id==id);proxyPrechecks.Remove("id:"+id);PersistSavedProxies();RenderSavedProxies();SyncWebUi(true);
                 break;
             }
             case "toggle-routes":
                 ShowRouteOptions(!optionalRoutes.Visible);SyncWebUi(true);
                 break;
             case "set-mismatch":
+                if(!allowMismatch.Enabled)break;
                 if(msg.ContainsKey("value")){allowMismatch.Checked=Convert.ToBoolean(msg["value"]);SyncWebUi(true);}
                 break;
             case "clear-dns":
@@ -1615,7 +1648,11 @@ sealed class GuardWindow : Form {
             if(File.Exists(savedPurchasesFile)){
                 byte[] plain=ProtectedData.Unprotect(File.ReadAllBytes(savedPurchasesFile),null,DataProtectionScope.CurrentUser);
                 var items=json.Deserialize<List<StorePurchaseItem>>(Encoding.UTF8.GetString(plain));
-                if(items!=null)storePurchases.AddRange(items);
+                if(items!=null){
+                    for(int i=0;i<items.Count;i++){
+                        if(items[i]!=null)storePurchases.Add(items[i]);
+                    }
+                }
             }
         }catch{}
         if(storePurchasesCount!=null)storePurchasesCount.Text=storePurchases.Count>0?storePurchases.Count.ToString():"";
@@ -1795,17 +1832,19 @@ sealed class GuardWindow : Form {
     void UpsertStorePurchase(StorePurchaseItem item){
         if(item==null || String.IsNullOrEmpty(item.Id))return;
         string effOid=!String.IsNullOrEmpty(item.OrderId)?item.OrderId:(item.Id.StartsWith("ord_")?item.Id:"");
-        int idx=storePurchases.FindIndex(x=>x.Id==item.Id || (!String.IsNullOrEmpty(effOid) && (x.OrderId==effOid || x.Id==effOid)));
+        int idx=storePurchases.FindIndex(x=>x!=null && (x.Id==item.Id || (!String.IsNullOrEmpty(effOid) && (x.OrderId==effOid || x.Id==effOid))));
         if(idx>=0)storePurchases[idx]=item;
         else storePurchases.Insert(0,item);
         PersistStorePurchases();
         SyncPurchasedProxiesToSaved();
     }
     void MergeCloudPurchases(List<StorePurchaseItem> remote){
-        var merged=new List<StorePurchaseItem>(remote);
-        var seenIds=new HashSet<string>(remote.Select(x=>x.Id??""));
-        var seenOrders=new HashSet<string>(remote.Select(x=>!String.IsNullOrEmpty(x.OrderId)?x.OrderId:(x.Id!=null && x.Id.StartsWith("ord_")?x.Id:"")).Where(s=>!String.IsNullOrEmpty(s)));
+        var cleanRemote=remote!=null?remote.Where(x=>x!=null).ToList():new List<StorePurchaseItem>();
+        var merged=new List<StorePurchaseItem>(cleanRemote);
+        var seenIds=new HashSet<string>(cleanRemote.Select(x=>x.Id??""));
+        var seenOrders=new HashSet<string>(cleanRemote.Select(x=>!String.IsNullOrEmpty(x.OrderId)?x.OrderId:(x.Id!=null && x.Id.StartsWith("ord_")?x.Id:"")).Where(s=>!String.IsNullOrEmpty(s)));
         foreach(var local in storePurchases){
+            if(local==null)continue;
             if(seenIds.Contains(local.Id??""))continue;
             string loid=!String.IsNullOrEmpty(local.OrderId)?local.OrderId:(local.Id!=null && local.Id.StartsWith("ord_")?local.Id:"");
             if(!String.IsNullOrEmpty(loid) && seenOrders.Contains(loid))continue;
@@ -1873,6 +1912,8 @@ sealed class GuardWindow : Form {
                     long uid=rep.ContainsKey("vectraUserId")?Convert.ToInt64(rep["vectraUserId"]):0;
                     string dname=rep.ContainsKey("displayName")?Convert.ToString(rep["displayName"]):("Vectra #"+uid);
                     storeAuth=new StoreVectraAuth{Token=tok,VectraUserId=uid,DisplayName=dname};
+                    storeSyncGen++;
+                    storeSyncing=false;
                     PersistStoreAuth();
                     storeStatusMessage="Вход выполнен: "+dname+". Синхронизируем покупки…";
                     SyncWebUi(true);
@@ -1890,10 +1931,11 @@ sealed class GuardWindow : Form {
     }
     async void SyncVectraPurchases(bool silent){
         if(storeAuth==null || String.IsNullOrEmpty(storeAuth.Token) || storeSyncing)return;
+        int myGen=++storeSyncGen;
         storeSyncing=true;
         if(!silent){storeStatusMessage="Синхронизируем покупки с Vectra ID…";SyncWebUi(true);}
         string tok=storeAuth.Token;
-        var localIds=storePurchases.Select(x=>!String.IsNullOrEmpty(x.OrderId)?x.OrderId:(x.Id!=null && x.Id.StartsWith("ord_")?x.Id:"")).Where(s=>!String.IsNullOrEmpty(s)).Distinct().ToList();
+        var localIds=storePurchases.Where(x=>x!=null).Select(x=>!String.IsNullOrEmpty(x.OrderId)?x.OrderId:(x.Id!=null && x.Id.StartsWith("ord_")?x.Id:"")).Where(s=>!String.IsNullOrEmpty(s)).Distinct().ToList();
         string output="";
         try{
             output=await Task.Run(()=>{
@@ -1905,6 +1947,10 @@ sealed class GuardWindow : Form {
             });
         }catch{}
         if(IsDisposed || Disposing)return;
+        if(myGen!=storeSyncGen || storeAuth==null || storeAuth.Token!=tok){
+            if(myGen==storeSyncGen){storeSyncing=false;SyncWebUi(true);}
+            return;
+        }
         storeSyncing=false;
         try{
             var lines=output.Split(new[]{'\r','\n'},StringSplitOptions.RemoveEmptyEntries);
@@ -1914,9 +1960,11 @@ sealed class GuardWindow : Form {
                 return;
             }
             if(rep.ContainsKey("unauthorized") && Convert.ToBoolean(rep["unauthorized"])){
-                storeAuth=null;PersistStoreAuth();
-                if(!silent){storeStatusMessage="Сессия Vectra ID истекла — войдите снова.";}
-                SyncWebUi(true);
+                if(storeAuth!=null && storeAuth.Token==tok){
+                    storeAuth=null;PersistStoreAuth();
+                    if(!silent){storeStatusMessage="Сессия Vectra ID истекла — войдите снова.";}
+                    SyncWebUi(true);
+                }
                 return;
             }
             int rc=rep.ContainsKey("rc")?Convert.ToInt32(rep["rc"]):1;
@@ -1929,9 +1977,11 @@ sealed class GuardWindow : Form {
                         if(d!=null)remote.Add(ParseStorePurchaseItem(d));
                     }
                 }
-                MergeCloudPurchases(remote);
-                if(!silent)storeStatusMessage=remote.Count==0?"Синхронизировано с Vectra ID.":"Восстановлено покупок: "+remote.Count+".";
-                SyncWebUi(true);
+                if(storeAuth!=null && storeAuth.Token==tok){
+                    MergeCloudPurchases(remote);
+                    if(!silent)storeStatusMessage=remote.Count==0?"Синхронизировано с Vectra ID.":"Восстановлено покупок: "+remote.Count+".";
+                    SyncWebUi(true);
+                }
             }else if(!silent){
                 storeStatusMessage=rep.ContainsKey("detail")?Convert.ToString(rep["detail"]):"Ошибка синхронизации.";
                 SyncWebUi(true);
@@ -1942,6 +1992,8 @@ sealed class GuardWindow : Form {
     }
     void LogoutVectra(){
         string tok=storeAuth!=null?storeAuth.Token:"";
+        storeSyncGen++;
+        storeSyncing=false;
         storeAuth=null;PersistStoreAuth();
         storeStatusMessage="Вы вышли из Vectra ID. Локальные покупки сохранены.";
         SyncWebUi(true);
@@ -1965,6 +2017,8 @@ sealed class GuardWindow : Form {
             int rc=rep!=null && rep.ContainsKey("rc")?Convert.ToInt32(rep["rc"]):1;
             if(rc==0 && rep.ContainsKey("item") && rep["item"] is Dictionary<string,object>){
                 var updated=ParseStorePurchaseItem((Dictionary<string,object>)rep["item"]);
+                string updOid=!String.IsNullOrEmpty(updated.OrderId)?updated.OrderId:(updated.Id!=null && updated.Id.StartsWith("ord_")?updated.Id:"");
+                UndismissProxyTokens(ExtractHostPort(updated.ProxyLine),updOid,updated.Id);
                 UpsertStorePurchase(updated);
                 storeStatusMessage="Протокол переключён на "+protocol.ToUpperInvariant()+".";
                 SyncWebUi(true);
@@ -2005,7 +2059,7 @@ sealed class GuardWindow : Form {
         }catch{}
     }
     async void CreateStoreOrder(Dictionary<string,object> payload){
-        if(storeBusy)return;
+        if(storeBusy || !String.IsNullOrEmpty(storePendingOrderId))return;
         storeBusy=true;storeStatusMessage="Создаём заказ…";SyncWebUi(true);
         string body=json.Serialize(payload);
         string output="";
@@ -2060,8 +2114,9 @@ sealed class GuardWindow : Form {
                 return;
             }
             storePollInFlight=true;
+            string pollToken=storeAuth!=null?storeAuth.Token:"";
             try{
-                string output=await Task.Run(()=>RunGuardStoreCli("store-poll "+orderId,null,null,15000));
+                string output=await Task.Run(()=>RunGuardStoreCli("store-poll "+orderId,null,pollToken,15000));
                 if(IsDisposed || Disposing)return;
                 if(storePendingOrderId!=orderId)return;
                 var lines=output.Split(new[]{'\r','\n'},StringSplitOptions.RemoveEmptyEntries);
@@ -2072,6 +2127,8 @@ sealed class GuardWindow : Form {
                 if(st=="paid" && rep.ContainsKey("item") && rep["item"] is Dictionary<string,object>){
                     ClearPendingOrder();
                     var item=ParseStorePurchaseItem((Dictionary<string,object>)rep["item"]);
+                    string paidOid=!String.IsNullOrEmpty(item.OrderId)?item.OrderId:(item.Id!=null && item.Id.StartsWith("ord_")?item.Id:"");
+                    UndismissProxyTokens(ExtractHostPort(item.ProxyLine),paidOid,item.Id);
                     UpsertStorePurchase(item);
                     string effBind=item.BindService;
                     if(String.IsNullOrEmpty(effBind) && String.Equals(item.Kind,"claude_account",StringComparison.OrdinalIgnoreCase))
@@ -2169,6 +2226,7 @@ sealed class GuardWindow : Form {
                 storeDetailHost.Controls.Add(empty);
             }else{
                 foreach(var entry in storePurchases){
+                    if(entry==null)continue;
                     var item=entry;
                     var c=Card();
                     c.Controls.Add(Copy(item.Title??"Покупка",true));
@@ -2193,7 +2251,11 @@ sealed class GuardWindow : Form {
             if(!File.Exists(savedLibrary))return;
             byte[] plain=ProtectedData.Unprotect(File.ReadAllBytes(savedLibrary),null,DataProtectionScope.CurrentUser);
             var items=json.Deserialize<List<SavedProxyItem>>(Encoding.UTF8.GetString(plain));
-            if(items!=null)savedProxies.AddRange(items);
+            if(items!=null){
+                for(int i=0;i<items.Count;i++){
+                    if(items[i]!=null)savedProxies.Add(items[i]);
+                }
+            }
         }catch{}
         RenderSavedProxies();
     }
@@ -2202,6 +2264,81 @@ sealed class GuardWindow : Form {
             byte[] data=ProtectedData.Protect(Encoding.UTF8.GetBytes(json.Serialize(savedProxies)),null,DataProtectionScope.CurrentUser);
             WriteBytesAtomic(savedLibrary,data);
         }catch{}
+    }
+    void LoadDismissedStoreProxies(){
+        dismissedStoreProxies.Clear();
+        try{
+            if(!File.Exists(dismissedStoreProxiesFile))return;
+            var lines=File.ReadAllLines(dismissedStoreProxiesFile,Encoding.UTF8);
+            for(int i=0;i<lines.Length;i++){
+                string ln=(lines[i]??"").Trim();
+                if(ln.Length>0)dismissedStoreProxies.Add(ln);
+            }
+        }catch{}
+    }
+    void PersistDismissedStoreProxies(){
+        try{
+            var sorted=dismissedStoreProxies.OrderBy(x=>x,StringComparer.OrdinalIgnoreCase).ToArray();
+            string content=String.Join("\n",sorted)+(sorted.Length>0?"\n":"");
+            WriteBytesAtomic(dismissedStoreProxiesFile,new UTF8Encoding(false).GetBytes(content));
+        }catch{}
+    }
+    static List<string> DismissTokensForSaved(SavedProxyItem item){
+        var tokens=new List<string>();
+        if(item==null)return tokens;
+        if(!String.IsNullOrEmpty(item.OrderId))tokens.Add("oid:"+item.OrderId.Trim());
+        if(!String.IsNullOrEmpty(item.Id) && item.Id.StartsWith("store_",StringComparison.Ordinal)){
+            string rawId=item.Id.Substring("store_".Length).Trim();
+            if(rawId.Length>0)tokens.Add("pid:"+rawId);
+        }
+        string hp=ExtractHostPort(item.Line);
+        if(!String.IsNullOrEmpty(hp))tokens.Add("hp:"+hp);
+        return tokens;
+    }
+    static List<string> DismissTokensForPurchase(StorePurchaseItem pr,string hp,string effOid){
+        var tokens=new List<string>();
+        if(pr==null)return tokens;
+        if(!String.IsNullOrEmpty(effOid))tokens.Add("oid:"+effOid.Trim());
+        if(!String.IsNullOrEmpty(pr.Id))tokens.Add("pid:"+pr.Id.Trim());
+        if(!String.IsNullOrEmpty(hp))tokens.Add("hp:"+hp.Trim().ToLowerInvariant());
+        return tokens;
+    }
+    bool IsPurchaseDismissed(StorePurchaseItem pr,string hp,string effOid){
+        var tokens=DismissTokensForPurchase(pr,hp,effOid);
+        for(int i=0;i<tokens.Count;i++){
+            if(dismissedStoreProxies.Contains(tokens[i]))return true;
+        }
+        return false;
+    }
+    void DismissSavedProxy(SavedProxyItem item){
+        if(item==null)return;
+        bool isStore=item.FromStore || !String.IsNullOrEmpty(item.OrderId) || (!String.IsNullOrEmpty(item.Id) && item.Id.StartsWith("store_",StringComparison.Ordinal));
+        if(!isStore){
+            string hp=ExtractHostPort(item.Line);
+            if(!String.IsNullOrEmpty(hp)){
+                for(int i=0;i<storePurchases.Count;i++){
+                    var pr=storePurchases[i];
+                    if(pr!=null && !String.IsNullOrWhiteSpace(pr.ProxyLine) && String.Equals(ExtractHostPort(pr.ProxyLine),hp,StringComparison.OrdinalIgnoreCase)){
+                        isStore=true;
+                        break;
+                    }
+                }
+            }
+        }
+        if(!isStore)return;
+        var tokens=DismissTokensForSaved(item);
+        bool added=false;
+        for(int i=0;i<tokens.Count;i++){
+            if(dismissedStoreProxies.Add(tokens[i]))added=true;
+        }
+        if(added)PersistDismissedStoreProxies();
+    }
+    void UndismissProxyTokens(string hp,string orderId,string purchaseId){
+        bool removed=false;
+        if(!String.IsNullOrEmpty(hp) && dismissedStoreProxies.Remove("hp:"+hp.Trim().ToLowerInvariant()))removed=true;
+        if(!String.IsNullOrEmpty(orderId) && dismissedStoreProxies.Remove("oid:"+orderId.Trim()))removed=true;
+        if(!String.IsNullOrEmpty(purchaseId) && dismissedStoreProxies.Remove("pid:"+purchaseId.Trim()))removed=true;
+        if(removed)PersistDismissedStoreProxies();
     }
     static string NormalizeScheme(string scheme){
         string s=(scheme??"HTTP").Trim().ToUpperInvariant();
@@ -2220,22 +2357,46 @@ sealed class GuardWindow : Form {
         if(String.IsNullOrEmpty(ep.User) && String.IsNullOrEmpty(ep.Password))return hp;
         return Uri.EscapeDataString(ep.User??"")+":"+Uri.EscapeDataString(ep.Password??"")+"@"+hp;
     }
+    static bool IsValidPortStr(string s){
+        int port;
+        return int.TryParse(s,out port) && port>=1 && port<=65535;
+    }
+    static bool LooksLikeHostPort(string s){
+        string t=(s??"").Trim().TrimEnd('/');
+        if(t.Length==0)return false;
+        if(t.StartsWith("[",StringComparison.Ordinal)){
+            int close=t.IndexOf(']');
+            return close>1 && close+2<t.Length && t[close+1]==':' && IsValidPortStr(t.Substring(close+2));
+        }
+        int colon=t.LastIndexOf(':');
+        if(colon<=0 || t.IndexOf(':')!=colon)return false;
+        string host=t.Substring(0,colon);
+        return host.IndexOfAny(new[]{'@','/','?','#','\\',' '})<0 && IsValidPortStr(t.Substring(colon+1));
+    }
     static string ExtractHostPort(string line){
         string raw=(line??"").Trim();
         if(raw.Length==0)return "";
+        var ep=TryParseEndpoint("HTTP",raw);
+        if(ep!=null)return FormatHostPort(ep).ToLowerInvariant();
         int schemeIdx=raw.IndexOf("://",StringComparison.Ordinal);
         if(schemeIdx>=0)raw=raw.Substring(schemeIdx+3);
+        raw=raw.TrimEnd('/');
         int at=raw.LastIndexOf('@');
-        if(at>=0 && at+1<raw.Length)return raw.Substring(at+1).Trim().ToLowerInvariant();
+        if(at>=0 && at+1<raw.Length){
+            string afterAt=raw.Substring(at+1).Trim().TrimEnd('/');
+            if(LooksLikeHostPort(afterAt))return afterAt.ToLowerInvariant();
+        }
         if(!raw.StartsWith("[",StringComparison.Ordinal)){
             string[] parts=raw.Split(new[]{':'},4);
-            int port;
-            if(parts.Length==4 && int.TryParse(parts[1],out port) && port>=1 && port<=65535)
-                return (parts[0]+":"+parts[1]).ToLowerInvariant();
+            if(parts.Length>=2 && parts[0].IndexOf('@')<0 && IsValidPortStr(parts[1])){
+                if(parts.Length==2 || parts.Length==4)
+                    return (parts[0]+":"+parts[1]).ToLowerInvariant();
+            }
         }
+        if(at>=0 && at+1<raw.Length)return raw.Substring(at+1).Trim().TrimEnd('/').ToLowerInvariant();
         return raw.ToLowerInvariant();
     }
-    ProxyEndpoint TryParseEndpoint(string scheme,string line){
+    static ProxyEndpoint TryParseEndpoint(string scheme,string line){
         try{
             string raw=(line??"").Trim();
             if(raw.Length==0)return null;
@@ -2255,7 +2416,7 @@ sealed class GuardWindow : Form {
     }
     SavedProxyItem FindSavedByHostPort(string hostPort){
         if(String.IsNullOrEmpty(hostPort))return null;
-        return savedProxies.FirstOrDefault(p=>String.Equals(ExtractHostPort(p.Line),hostPort,StringComparison.OrdinalIgnoreCase));
+        return savedProxies.FirstOrDefault(p=>p!=null && String.Equals(ExtractHostPort(p.Line),hostPort,StringComparison.OrdinalIgnoreCase));
     }
     static string PrecheckEndpointKey(string scheme,string line){
         string hp=ExtractHostPort(line);
@@ -2278,12 +2439,13 @@ sealed class GuardWindow : Form {
             normLine=FormatProxyLine(ep);
         }
         string hp=ExtractHostPort(normLine);
+        UndismissProxyTokens(hp,"","");
         SavedProxyItem existing=null;
         if(!String.IsNullOrEmpty(hp)){
-            existing=savedProxies.FirstOrDefault(p=>String.Equals(ExtractHostPort(p.Line),hp,StringComparison.OrdinalIgnoreCase));
+            existing=savedProxies.FirstOrDefault(p=>p!=null && String.Equals(ExtractHostPort(p.Line),hp,StringComparison.OrdinalIgnoreCase));
         }
         if(existing==null){
-            existing=savedProxies.FirstOrDefault(p=>String.Equals(p.Scheme,normScheme,StringComparison.OrdinalIgnoreCase) && p.Line==normLine);
+            existing=savedProxies.FirstOrDefault(p=>p!=null && String.Equals(p.Scheme,normScheme,StringComparison.OrdinalIgnoreCase) && p.Line==normLine);
         }
         if(existing!=null){
             existing.Scheme=normScheme;
@@ -2306,12 +2468,13 @@ sealed class GuardWindow : Form {
             string normLine=FormatProxyLine(ep);
             string hp=FormatHostPort(ep).ToLowerInvariant();
             string effOid=!String.IsNullOrEmpty(pr.OrderId)?pr.OrderId:(pr.Id!=null && pr.Id.StartsWith("ord_")?pr.Id:"");
+            if(IsPurchaseDismissed(pr,hp,effOid))continue;
             SavedProxyItem existing=null;
             if(!String.IsNullOrEmpty(hp)){
-                existing=savedProxies.FirstOrDefault(p=>String.Equals(ExtractHostPort(p.Line),hp,StringComparison.OrdinalIgnoreCase));
+                existing=savedProxies.FirstOrDefault(p=>p!=null && String.Equals(ExtractHostPort(p.Line),hp,StringComparison.OrdinalIgnoreCase));
             }
             if(existing==null && !String.IsNullOrEmpty(effOid)){
-                existing=savedProxies.FirstOrDefault(p=>!String.IsNullOrEmpty(p.OrderId) && p.OrderId==effOid);
+                existing=savedProxies.FirstOrDefault(p=>p!=null && !String.IsNullOrEmpty(p.OrderId) && p.OrderId==effOid);
             }
             if(existing!=null){
                 if(!String.Equals(existing.Scheme,normScheme,StringComparison.OrdinalIgnoreCase)){existing.Scheme=normScheme;changed=true;}
@@ -2322,7 +2485,7 @@ sealed class GuardWindow : Form {
                 if(!String.IsNullOrEmpty(effOid) && existing.OrderId!=effOid){existing.OrderId=effOid;changed=true;}
             }else{
                 string newId=!String.IsNullOrEmpty(pr.Id)?"store_"+pr.Id:Guid.NewGuid().ToString("N");
-                if(savedProxies.Any(p=>p.Id==newId))newId=Guid.NewGuid().ToString("N");
+                if(savedProxies.Any(p=>p!=null && p.Id==newId))newId=Guid.NewGuid().ToString("N");
                 savedProxies.Add(new SavedProxyItem{
                     Id=newId,
                     Country=pr.Country??"",
@@ -2346,7 +2509,7 @@ sealed class GuardWindow : Form {
         string targetScheme="";
         string targetLine="";
         if(!String.IsNullOrEmpty(savedId)){
-            var item=savedProxies.FirstOrDefault(p=>p.Id==savedId);
+            var item=savedProxies.FirstOrDefault(p=>p!=null && p.Id==savedId);
             if(item==null)return;
             targetScheme=NormalizeScheme(item.Scheme);
             targetLine=(item.Line??"").Trim();
@@ -2354,6 +2517,8 @@ sealed class GuardWindow : Form {
             string fallbackScheme=String.IsNullOrWhiteSpace(rawScheme)?"SOCKS5":rawScheme;
             var ep=TryParseEndpoint(fallbackScheme,rawProxyLine);
             if(ep==null){
+                svcAssignSeq++;
+                svcAssignOk=false;
                 inputFeedback.Text="Проверьте строку прокси. Пример: логин:пароль@адрес:порт.";
                 inputFeedback.Visible=true;
                 SyncWebUi(true);
@@ -2368,21 +2533,27 @@ sealed class GuardWindow : Form {
         if(String.IsNullOrWhiteSpace(targetLine))return;
         bool wasActive=relay!=null || retrying;
         bool commonEmpty=String.IsNullOrWhiteSpace(urls[0].Text);
+        ProxySlotsSnapshot prevSnap=wasActive?CaptureSlotsSnapshot():null;
         if(wasActive){
             Stop();
             retrying=false;
-        }
-        if(commonEmpty){
-            SetSlotProxy(0,targetScheme,targetLine);
-            pins[0]="";
-            proxyPrechecks.Remove("slot:0");
         }
         SetSlotProxy(slot,targetScheme,targetLine);
         pins[slot]="";
         proxyPrechecks.Remove("slot:"+slot);
         ShowRouteOptions(true);
+        svcAssignSeq++;
+        svcAssignOk=true;
+        if(commonEmpty){
+            inputFeedback.Text="Прокси назначен для "+names[slot]+". Укажите общий прокси, чтобы включить Guard.";
+            inputFeedback.Visible=true;
+            SyncWebUi(true);
+            return;
+        }
+        inputFeedback.Text="";
+        inputFeedback.Visible=false;
         SyncWebUi(true);
-        Connect();
+        ConnectWithFallbackAsync(prevSnap,wasActive);
     }
     void AssignServiceCommon(string service){
         int slot=ServiceSlotIndex(service);
@@ -2392,6 +2563,7 @@ sealed class GuardWindow : Form {
             return;
         }
         bool wasActive=relay!=null || retrying;
+        ProxySlotsSnapshot prevSnap=wasActive?CaptureSlotsSnapshot():null;
         if(wasActive){
             Stop();
             retrying=false;
@@ -2401,7 +2573,7 @@ sealed class GuardWindow : Form {
         proxyPrechecks.Remove("slot:"+slot);
         SyncWebUi(true);
         if(wasActive && !String.IsNullOrWhiteSpace(urls[0].Text)){
-            Connect();
+            ConnectWithFallbackAsync(prevSnap,wasActive);
         }
     }
     static object GetDictVal(Dictionary<string,object> d,params string[] keys){
@@ -2563,7 +2735,7 @@ sealed class GuardWindow : Form {
         if(!String.IsNullOrEmpty(savedId)){
             string idKey="id:"+savedId;
             if(!keys.Contains(idKey))keys.Add(idKey);
-            var item=savedProxies.FirstOrDefault(p=>p.Id==savedId);
+            var item=savedProxies.FirstOrDefault(p=>p!=null && p.Id==savedId);
             if(item==null)return;
             rawScheme=item.Scheme;
             rawLine=item.Line;
@@ -2630,7 +2802,7 @@ sealed class GuardWindow : Form {
         }
     }
     void RunPrecheckAll(){
-        var ids=savedProxies.Select(p=>p.Id).Where(id=>!String.IsNullOrEmpty(id)).ToList();
+        var ids=savedProxies.Where(p=>p!=null && !String.IsNullOrEmpty(p.Id)).Select(p=>p.Id).ToList();
         for(int i=0;i<ids.Count;i++){
             RunProxyPrecheckAsync(ids[i],-1,"","","");
         }
@@ -2643,6 +2815,7 @@ sealed class GuardWindow : Form {
         }
     }
     public void AddPurchasedProxy(string country,string connectionLine,string bindService="",bool returnHome=false){
+        if(checkingProxy)return;
         try{
             string rawLine=(connectionLine??"").Trim();
             if(String.IsNullOrEmpty(rawLine))return;
@@ -2660,13 +2833,16 @@ sealed class GuardWindow : Form {
                     if(String.Equals(names[i],bindService,StringComparison.OrdinalIgnoreCase)){slot=i;break;}
                 }
             }
-            if(relay!=null)Disconnect();
-            retrying=false;
+            bool wasActive=relay!=null || retrying;
+            ProxySlotsSnapshot prevSnap=wasActive?CaptureSlotsSnapshot():null;
+            if(wasActive){Stop();retrying=false;}
             SetSlotProxy(slot,ep.Scheme.ToUpperInvariant(),line);
             pins[slot]="";
+            proxyPrechecks.Remove("slot:"+slot);
             if(slot>0)ShowRouteOptions(true);
             if(returnHome){selectedService="";pages.SelectedIndex=0;}
-            Connect();
+            SyncWebUi(true);
+            ConnectWithFallbackAsync(prevSnap,wasActive);
         }catch{}
     }
     static string SavedProxyTitle(SavedProxyItem item){
@@ -2680,6 +2856,7 @@ sealed class GuardWindow : Form {
         savedProxiesList.SuspendLayout();
         ClearControlsDisposing(savedProxiesList.Controls);
         foreach(var entry in savedProxies){
+            if(entry==null)continue;
             var item=entry;
             var row=new TableLayoutPanel{AutoSize=true,Dock=DockStyle.Fill,ColumnCount=4,Margin=new Padding(0,2,0,2)};
             row.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,100));
@@ -2688,6 +2865,7 @@ sealed class GuardWindow : Form {
             row.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
             var title=Copy(SavedProxyTitle(item),false);title.ForeColor=ink;title.Margin=new Padding(2,6,4,2);
             var use=ActionButton("Выбрать",(s,e)=>{
+                if(checkingProxy)return;
                 if(relay!=null)Disconnect();
                 retrying=false;
                 SetSlotProxy(0,item.Scheme,item.Line);
@@ -2700,7 +2878,7 @@ sealed class GuardWindow : Form {
                     var t=new Timer{Interval=1500};t.Tick+=(ts,te)=>{t.Stop();t.Dispose();if(!btn.IsDisposed)btn.Text="Копировать";};t.Start();
                 }catch{}
             });
-            var del=ActionButton("×",(s,e)=>{savedProxies.RemoveAll(p=>p.Id==item.Id);PersistSavedProxies();RenderSavedProxies();});
+            var del=ActionButton("×",(s,e)=>{DismissSavedProxy(item);savedProxies.RemoveAll(p=>p==null || p.Id==item.Id);PersistSavedProxies();RenderSavedProxies();SyncWebUi(true);});
             row.Controls.Add(title,0,0);row.Controls.Add(use,1,0);row.Controls.Add(copy,2,0);row.Controls.Add(del,3,0);
             savedProxiesList.Controls.Add(row);
         }
@@ -2789,7 +2967,7 @@ sealed class GuardWindow : Form {
     }
     void ShowWindow(){Show();WindowState=FormWindowState.Normal;Activate();}
     void State(string text,bool open){
-        if(checkingProxy && pages.SelectedIndex==1 && relay==null){inputFeedback.Text=text;inputFeedback.Visible=true;}
+        if(checkingProxy && (pages.SelectedIndex==1 || !String.IsNullOrEmpty(selectedService)) && relay==null){inputFeedback.Text=text;inputFeedback.Visible=true;}
         status.Text=text;status.AccessibleDescription=text;proxyBadge.Text=relay==null?"Выключен":relayReady?"Подключён":"Подключаем…";
         verdict.Text=open?"Можно работать":relay==null?"Прокси отключён":leases==null?"Проверяем подключение":"Доступ ограничен";
         bool closed=relay!=null && leases!=null && text.StartsWith("Доступно сервисов: 0 из 3",StringComparison.Ordinal);
@@ -2820,7 +2998,37 @@ sealed class GuardWindow : Form {
         public string Scheme,Host,User,Password;
         public int Port;
     }
-    ProxyEndpoint Endpoint(string text) {
+    sealed class ProxySlotsSnapshot {
+        public string[] Urls;
+        public string[] Schemes;
+        public string[] Pins;
+        public bool[] ByField;
+    }
+    ProxySlotsSnapshot CaptureSlotsSnapshot(){
+        var snap=new ProxySlotsSnapshot{
+            Urls=new string[4],
+            Schemes=new string[4],
+            Pins=new string[4],
+            ByField=new bool[4]
+        };
+        for(int i=0;i<4;i++){
+            snap.Urls[i]=urls[i].Text??"";
+            snap.Schemes[i]=schemes[i].Selected;
+            snap.Pins[i]=pins[i];
+            snap.ByField[i]=byField[i].Checked;
+        }
+        return snap;
+    }
+    void RestoreSlotsSnapshot(ProxySlotsSnapshot snap){
+        if(snap==null)return;
+        for(int i=0;i<4;i++){
+            SetSlotProxy(i,snap.Schemes[i],snap.Urls[i]);
+            pins[i]=snap.Pins[i];
+            if(snap.ByField[i])byField[i].Checked=true;
+            proxyPrechecks.Remove("slot:"+i);
+        }
+    }
+    static ProxyEndpoint Endpoint(string text) {
         if(text!=null && text.StartsWith("socks5h://",StringComparison.OrdinalIgnoreCase))
             text="socks5://"+text.Substring("socks5h://".Length);
         Uri u;
@@ -2828,11 +3036,14 @@ sealed class GuardWindow : Form {
         if(split<1)throw new FormatException();
         string body=text.Substring(split+3);
         if(body.Contains("://"))throw new FormatException();
-        if(!body.Contains("@") && !body.StartsWith("[")){
-            var parts=body.Split(new[]{':'},4);
-            int port;
-            if(parts.Length==4 && int.TryParse(parts[1],out port) && port>=1 && port<=65535)
-                text=text.Substring(0,split+3)+Uri.EscapeDataString(parts[2])+":"+Uri.EscapeDataString(parts[3])+"@"+parts[0]+":"+parts[1];
+        if(!body.StartsWith("[",StringComparison.Ordinal)){
+            int at=body.LastIndexOf('@');
+            bool afterAtIsHostPort=at>=0 && at+1<body.Length && LooksLikeHostPort(body.Substring(at+1));
+            if(!afterAtIsHostPort){
+                var parts=body.Split(new[]{':'},4);
+                if(parts.Length==4 && parts[0].IndexOf('@')<0 && parts[2].IndexOf('@')<0 && IsValidPortStr(parts[1]))
+                    text=text.Substring(0,split+3)+Uri.EscapeDataString(parts[2])+":"+Uri.EscapeDataString(parts[3])+"@"+parts[0]+":"+parts[1];
+            }
         }
         if(!Uri.TryCreate(text,UriKind.Absolute,out u) || (u.Scheme!="http" && u.Scheme!="https" && u.Scheme!="socks5") || u.Port<1 || u.AbsolutePath.Trim('/').Length>0 || u.Query!="" || u.Fragment!="") throw new FormatException();
         string[] auth=u.UserInfo.Split(new[]{':'},2);
@@ -2848,13 +3059,82 @@ sealed class GuardWindow : Form {
         if(res.TimedOut || res.ExitCode!=0 || !System.Net.IPAddress.TryParse(value,out ip))throw new IOException();
         return ip.ToString();
     }
-    async void Connect() {
-        if(checkingProxy || relay!=null)return;
+    void Connect(){
+        ConnectAsync();
+    }
+    async void ConnectWithFallbackAsync(ProxySlotsSnapshot prevSnap,bool restoreOnFailure){
+        bool ok=await ConnectAsync();
+        if(ok || IsDisposed || Disposing)return;
+        if(restoreOnFailure && prevSnap!=null && relay==null && !String.IsNullOrWhiteSpace(prevSnap.Urls[0])){
+            string failMsg=inputFeedback.Visible && !String.IsNullOrEmpty(inputFeedback.Text)
+                ? inputFeedback.Text
+                : status.Text;
+            RestoreSlotsSnapshot(prevSnap);
+            SyncWebUi(true);
+            bool restored=await ConnectAsync(true);
+            if(IsDisposed || Disposing)return;
+            if(restored){
+                string notice="Не удалось подключить выбранный прокси — возвращён прежний.";
+                if(!String.IsNullOrEmpty(failMsg) && !failMsg.StartsWith("Откройте настройки",StringComparison.Ordinal)){
+                    notice=failMsg.TrimEnd('.')+". Возвращён прежний прокси.";
+                }
+                inputFeedback.Text=notice;
+                inputFeedback.Visible=true;
+                SyncWebUi(true);
+            }else if(!String.IsNullOrEmpty(failMsg)){
+                inputFeedback.Text=failMsg;
+                inputFeedback.Visible=true;
+                SyncWebUi(true);
+            }
+        }
+    }
+    string FreshVerifiedPrecheckIp(ProxyEndpoint ep,int slotIndex){
+        if(ep==null)return "";
+        string epKey=PrecheckEndpointKey(ep.Scheme,FormatProxyLine(ep));
+        if(String.IsNullOrEmpty(epKey) || !proxyPrechecks.ContainsKey(epKey))return "";
+        var pre=proxyPrechecks[epKey] as Dictionary<string,object>;
+        if(pre==null)return "";
+        long checkedAt=0;
+        try{if(pre.ContainsKey("checkedAt") && pre["checkedAt"]!=null)checkedAt=Convert.ToInt64(pre["checkedAt"]);}catch{return "";}
+        long age=DateTimeOffset.UtcNow.ToUnixTimeSeconds()-checkedAt;
+        if(age<0 || age>60)return "";
+        var svcs=pre.ContainsKey("services")?pre["services"] as Dictionary<string,object>:null;
+        if(svcs==null)return "";
+        if(slotIndex>0 && slotIndex<names.Length){
+            string sn=names[slotIndex];
+            if(!svcs.ContainsKey(sn))return "";
+            var sd=svcs[sn] as Dictionary<string,object>;
+            if(sd==null || !sd.ContainsKey("ok") || !(sd["ok"] is bool) || !(bool)sd["ok"])return "";
+            string sip=sd.ContainsKey("ip") && sd["ip"]!=null?Convert.ToString(sd["ip"]):"";
+            System.Net.IPAddress parsedIp;
+            return !String.IsNullOrEmpty(sip) && System.Net.IPAddress.TryParse(sip,out parsedIp)?parsedIp.ToString():"";
+        }
+        string st=pre.ContainsKey("status") && pre["status"]!=null?Convert.ToString(pre["status"]):"";
+        if(st!="ok")return "";
+        string topIp=pre.ContainsKey("ip") && pre["ip"]!=null?Convert.ToString(pre["ip"]):"";
+        System.Net.IPAddress topParsed;
+        if(String.IsNullOrEmpty(topIp) || !System.Net.IPAddress.TryParse(topIp,out topParsed))return "";
+        string canonicalIp=topParsed.ToString();
+        var reqNames=new[]{"Claude","ChatGPT","Antigravity"};
+        for(int k=0;k<reqNames.Length;k++){
+            if(!svcs.ContainsKey(reqNames[k]))return "";
+            var sd=svcs[reqNames[k]] as Dictionary<string,object>;
+            if(sd==null || !sd.ContainsKey("ok") || !(sd["ok"] is bool) || !(bool)sd["ok"])return "";
+            string sip=sd.ContainsKey("ip") && sd["ip"]!=null?Convert.ToString(sd["ip"]):"";
+            System.Net.IPAddress sp;
+            if(String.IsNullOrEmpty(sip) || !System.Net.IPAddress.TryParse(sip,out sp) || sp.ToString()!=canonicalIp)return "";
+        }
+        return canonicalIp;
+    }
+    async Task<bool> ConnectAsync(bool keepCurrentPage=false) {
+        if(checkingProxy || relay!=null)return false;
         checkingProxy=true;inputFeedback.Visible=false;Inputs(false);start.Enabled=false;
         try {
-            var profiles=new Dictionary<string,object>();var routes=new List<Route>();object common=null;
+            var profiles=new Dictionary<string,object>();var routes=new List<Route>();
+            var endpoints=new ProxyEndpoint[4];
+            var measureSlots=new List<int>();
             for(int i=0;i<4;i++) {
-                if(byField[i].Checked && !ValidFields(i)){State("Проверьте адрес и порт прокси. Если указан пароль, заполните логин.",false);return;}
+                if(byField[i].Checked && !ValidFields(i)){State("Проверьте адрес и порт прокси. Если указан пароль, заполните логин.",false);return false;}
                 string url=urls[i].Text.Trim(), ip=pins[i] ?? "";
                 var route=new Route{Address=url==""?"":schemes[i].Selected.ToLowerInvariant()+"://"+url,IP=ip,ProxyOnly=i==0 && ProxyOnly,AllowGoogleCountryMismatch=i==0 && allowMismatch.Checked};
                 routes.Add(route);
@@ -2862,16 +3142,46 @@ sealed class GuardWindow : Form {
                 System.Net.IPAddress parsed;
                 if(url=="" || (ip!="" && (!System.Net.IPAddress.TryParse(ip,out parsed) || parsed.ToString()!=ip)))throw new FormatException();
                 var endpoint=Endpoint(route.Address);
+                endpoints[i]=endpoint;
                 if(ip==""){
-                    State("Проверяем выход через прокси…",false);
-                    try{ip=await MeasureExit(endpoint,i);}catch{
-                        if(!IsDisposed)State("Прокси не подтвердил выход. Проверьте адрес и пароль.",false);
-                        return;
+                    if(i>0 && String.Equals(route.Address,routes[0].Address,StringComparison.Ordinal)){
+                        // Will inherit routes[0].IP once slot 0 resolves.
+                        continue;
                     }
-                    if(IsDisposed || Disposing)return;
-                    route.IP=ip;pins[i]=ip;
+                    string fastIp=FreshVerifiedPrecheckIp(endpoint,i);
+                    if(!String.IsNullOrEmpty(fastIp)){
+                        route.IP=fastIp;pins[i]=fastIp;
+                    }else{
+                        measureSlots.Add(i);
+                    }
                 }
-                if(i==0)common=endpoint;else profiles[names[i]]=new {Endpoint=endpoint,Expected=ip};
+            }
+            if(measureSlots.Count>0){
+                State("Проверяем выход через прокси…",false);
+                var pendingTasks=new Dictionary<int,Task<string>>();
+                for(int m=0;m<measureSlots.Count;m++){
+                    int slotIdx=measureSlots[m];
+                    pendingTasks[slotIdx]=MeasureExit(endpoints[slotIdx],slotIdx);
+                }
+                try{
+                    await Task.WhenAll(pendingTasks.Values);
+                }catch{
+                    if(!IsDisposed)State("Прокси не подтвердил выход. Проверьте адрес и пароль.",false);
+                    return false;
+                }
+                if(IsDisposed || Disposing)return false;
+                foreach(var kv in pendingTasks){
+                    routes[kv.Key].IP=kv.Value.Result;
+                    pins[kv.Key]=kv.Value.Result;
+                }
+            }
+            object common=endpoints[0];
+            for(int i=1;i<4;i++){
+                if(endpoints[i]==null)continue;
+                if(String.IsNullOrEmpty(routes[i].IP) && String.Equals(routes[i].Address,routes[0].Address,StringComparison.Ordinal) && !String.IsNullOrEmpty(routes[0].IP)){
+                    routes[i].IP=routes[0].IP;pins[i]=routes[0].IP;
+                }
+                profiles[names[i]]=new {Endpoint=endpoints[i],Expected=routes[i].IP};
             }
             var cfg=new {Common=common,Expected=routes[0].IP,Profiles=profiles,DetailedStatus=true,ProxyOnly=ProxyOnly,AllowGoogleCountryMismatch=allowMismatch.Checked};
             var psi=new ProcessStartInfo(Path.Combine(dir,"guard-core.exe"),"desktop-relay"){UseShellExecute=false,CreateNoWindow=true,RedirectStandardInput=true,RedirectStandardOutput=true,StandardOutputEncoding=Encoding.UTF8};
@@ -2886,9 +3196,10 @@ sealed class GuardWindow : Form {
             for(int si=0;si<4;si++){
                 if(!String.IsNullOrWhiteSpace(urls[si].Text))SaveProxyToLibrary(schemes[si].Selected,urls[si].Text.Trim(),"");
             }
-            pages.SelectedIndex=0;inputFeedback.Visible=false;ShowIdle("Подключаем…");Inputs(false);start.Text="Отключить прокси";State(ProxyOnly?"Запускаем прокси…":"Проверяем адреса перед подключением.",false);
-        }catch(FormatException){retrying=false;State("Проверьте строку прокси. Пример: логин:пароль@адрес:порт.",false);}
-         catch{retrying=false;Stop();State("Не удалось запустить Guard или сохранить настройки.",false);}
+            if(!keepCurrentPage)pages.SelectedIndex=0;inputFeedback.Visible=false;ShowIdle("Подключаем…");Inputs(false);start.Text="Отключить прокси";State(ProxyOnly?"Запускаем прокси…":"Проверяем адреса перед подключением.",false);
+            return true;
+        }catch(FormatException){retrying=false;State("Проверьте строку прокси. Пример: логин:пароль@адрес:порт.",false);return false;}
+         catch{retrying=false;Stop();State("Не удалось запустить Guard или сохранить настройки.",false);return false;}
         finally{
             checkingProxy=false;
             if(!IsDisposed && !Disposing){start.Enabled=true;Inputs(relay==null && !retrying);}
@@ -3061,7 +3372,13 @@ sealed class GuardWindow : Form {
         pendingRelayDiag=null;
         if(pending!=null)pending.TrySetResult(null);
         if(relay!=null){
-            try{relay.StandardInput.Close();if(!relay.WaitForExit(1200))relay.Kill();}catch(InvalidOperationException){}
+            try{
+                try{relay.StandardInput.Close();}catch{}
+                if(!relay.WaitForExit(1200)){
+                    try{relay.Kill();}catch{}
+                    try{relay.WaitForExit(3000);}catch{}
+                }
+            }catch(InvalidOperationException){}
             relay.Dispose();relay=null;
         }
         if(!smokeMode && !quitting && !IsDisposed)dns.Visible=DomainRulesPresent() && !retrying;

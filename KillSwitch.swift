@@ -47,16 +47,16 @@ final class KillSwitch:ObservableObject {
                 completion(applied)
             }
         }
-        let missing = "Помощник устарел или недоступен. Откройте установщик (.pkg) из DMG, чтобы обновить помощник."
+        let missing = "Компонент защиты устарел или недоступен. Переустановите AI Exit Guard из установочного файла."
         connection.invalidationHandler = { finish(missing) }
         connection.interruptionHandler = { finish(missing) }
         connection.resume()
         let remote = connection.remoteObjectProxyWithErrorHandler { _ in finish(missing) } as? GuardRuleControl
         remote?.setProtection(enabled) { ok in
-            finish(ok ? "" : "Помощник не смог применить правило. Проверьте записи в hosts.")
+            finish(ok ? "" : "Компонент защиты не смог применить правило. Проверьте записи в hosts.")
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 12) {
-            finish("Помощник не ответил вовремя. Откройте панель ещё раз, чтобы проверить правило.")
+            finish("Компонент защиты не ответил вовремя. Откройте панель ещё раз, чтобы проверить правило.")
         }
     }
 }
@@ -67,7 +67,7 @@ struct KillSwitchCard:View {
     private var title:String {
         if lock.busy {return "Применяем…"}
         switch lock.state {
-        case .on:return lock.verified ? (proxy.ready ? "Включён" : "Прямой выход закрыт") : (lock.checking ? "Проверяем адреса" : "DNS обходит защиту")
+        case .on:return lock.verified ? (proxy.ready ? "Включён" : "Прямой выход закрыт") : (lock.checking ? "Проверяем адреса" : "Обход DNS")
         case .off:return "Выключен"
         case .conflict,.unknown:return "Проверьте настройку"
         }
@@ -105,7 +105,7 @@ struct KillSwitchCard:View {
                         muted: !active && !warn
                     )
                     Toggle("Запретить прямой выход к ИИ",isOn:Binding(get:{lock.state == .on},set:lock.set))
-                        .labelsHidden().toggleStyle(.switch).controlSize(.small)
+                        .labelsHidden().toggleStyle(VectraToggleStyle())
                         .disabled(lock.busy || lock.state == .conflict || lock.state == .unknown)
                 }
                 Text(detail)

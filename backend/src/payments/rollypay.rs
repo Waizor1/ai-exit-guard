@@ -1,6 +1,8 @@
 use crate::config::RollyPayConfig;
 use crate::crypto::ct_eq;
-use crate::payments::{NormalizedPaymentStatus, PaymentCreateResult, PaymentStatusResult};
+use crate::payments::{
+    parse_finite_amount, NormalizedPaymentStatus, PaymentCreateResult, PaymentStatusResult,
+};
 use anyhow::{anyhow, bail, Context, Result};
 use hmac::{Hmac, Mac};
 use serde_json::json;
@@ -45,7 +47,7 @@ impl RollyPayClient {
             return false;
         };
         let now_secs = chrono::Utc::now().timestamp();
-        if (now_secs - ts_secs).abs() > 600 {
+        if now_secs.abs_diff(ts_secs) > 600 {
             return false;
         }
 
@@ -154,11 +156,20 @@ impl RollyPayClient {
 
         let amount_rub = data
             .get("amount")
-            .and_then(|v| v.as_f64().or_else(|| v.as_str()?.parse().ok()));
+            .or_else(|| data.get("paid_amount"))
+            .or_else(|| data.get("original_amount"))
+            .and_then(parse_finite_amount);
+        let currency = data
+            .get("payment_currency")
+            .or_else(|| data.get("currency"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
 
         Ok(PaymentStatusResult {
             status: normalized,
             amount_rub,
+            currency,
         })
     }
 }
@@ -202,5 +213,13 @@ mod tests {
         let future_ts = (now + 601).to_string();
         let future_sig = sign(&future_ts, body);
         assert!(!client.verify_webhook_signature(&future_ts, body, &future_sig));
+
+        // Extreme i64::MIN / i64::MAX timestamps must return false without overflowing/panicking.
+        let min_ts = i64::MIN.to_string();
+        let min_sig = sign(&min_ts, body);
+        assert!(!client.verify_webhook_signature(&min_ts, body, &min_sig));
+        let max_ts = i64::MAX.to_string();
+        let max_sig = sign(&max_ts, body);
+        assert!(!client.verify_webhook_signature(&max_ts, body, &max_sig));
     }
 }

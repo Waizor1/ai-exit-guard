@@ -21,7 +21,14 @@ func TestSanitizeProxyValueStripsCredentials(t *testing.T) {
 		{"http=http://alice:s3cr3t@1.2.3.4:8080;https=https://bob:pw@5.6.7.8:8443", "http=http://redacted@1.2.3.4:8080;https=https://redacted@5.6.7.8:8443"},
 		{"http://alice:s3cr3t@1.2.3.4:8080;https://bob:pw@5.6.7.8:8443", "http://redacted@1.2.3.4:8080;https://redacted@5.6.7.8:8443"},
 		{"https://pac.example.com/proxy.pac?token=tok123&key=k456&mode=auto", "https://pac.example.com/proxy.pac?token=redacted&key=redacted&mode=auto"},
+		{"https://pac.example.com/proxy.pac?apikey=ak789&passwd=pw1&pwd=pw2#token=fragtok&client_secret=csec", "https://pac.example.com/proxy.pac?apikey=redacted&passwd=redacted&pwd=redacted#token=redacted&client_secret=redacted"},
 		{"https://pac.example.com/auth=myauth/pass=mypw/password=mypw2/secret=mysec/proxy.pac?api_key=sk-1", "https://pac.example.com/auth=redacted/pass=redacted/password=redacted/secret=redacted/proxy.pac?api_key=redacted"},
+		{"http://alice:p;ass@1.2.3.4:8080", "http://redacted@1.2.3.4:8080"},
+		{"socks5://user:p@ss;123@proxy.local:1080", "socks5://redacted@proxy.local:1080"},
+		{"http=bob:p;w@127.0.0.1:7890;https=carol:s;ec@127.0.0.1:7890", "http=redacted@127.0.0.1:7890;https=redacted@127.0.0.1:7890"},
+		{"http://user:a;http=fake@1.2.3.4:8080", "http://redacted@1.2.3.4:8080"},
+		{"http://alice:1234;http=fake@1.2.3.4:8080", "http://redacted@1.2.3.4:8080"},
+		{"alice:p=ass@1.2.3.4:8080", "redacted@1.2.3.4:8080"},
 		{"Proxy Server(s) :  http=bob:pass@1.2.3.4:8080;https=carol:pw@5.6.7.8:8080", "Proxy Server(s) :  http=redacted@1.2.3.4:8080;https=redacted@5.6.7.8:8080"},
 		{"127.0.0.1:10808", "127.0.0.1:10808"},
 		{"", ""},
@@ -31,7 +38,7 @@ func TestSanitizeProxyValueStripsCredentials(t *testing.T) {
 		if got != tc.want {
 			t.Errorf("sanitizeProxyValue(%q) = %q, want %q", tc.in, got, tc.want)
 		}
-		for _, secret := range []string{"s3cr3t", "bob", "carol", "p@ss", "tok123", "k456", "myauth", "mypw", "mysec", "sk-1"} {
+		for _, secret := range []string{"s3cr3t", "bob", "carol", "p@ss", "tok123", "k456", "myauth", "mypw", "mysec", "sk-1", "ak789", "pw1", "pw2", "fragtok", "csec", "p;ass", "p;w", "s;ec", "fake", "p=ass"} {
 			if strings.Contains(got, secret) {
 				t.Errorf("sanitizeProxyValue(%q) leaked secret %q: %q", tc.in, secret, got)
 			}
@@ -142,6 +149,32 @@ func TestUploadDiagnosticReport(t *testing.T) {
 	}
 	if received["platform"] != "windows" || received["userNote"] != "Codex empty connections" {
 		t.Fatalf("unexpected payload sent to server: %+v", received)
+	}
+}
+
+func TestUploadDiagnosticReportFailover(t *testing.T) {
+	fail500 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadGateway)
+	}))
+	defer fail500.Close()
+	okSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusCreated)
+		_, _ = w.Write([]byte(`{"ok":true,"reportId":"DBG-FALLBACK"}`))
+	}))
+	defer okSrv.Close()
+
+	rep := diagReport{SchemaVersion: diagSchemaVersion, Platform: "darwin", AppVersion: "1.0.0", Findings: []string{}}
+	raw, _ := json.Marshal(rep)
+
+	// Failover on 5xx.
+	res := uploadDiagnosticReportToURLs(context.Background(), rep, raw, []string{fail500.URL, okSrv.URL})
+	if res.State != "sent" || res.ReportID != "DBG-FALLBACK" || res.Rc != 0 {
+		t.Fatalf("5xx failover failed: %+v", res)
+	}
+	// Failover on network error.
+	res2 := uploadDiagnosticReportToURLs(context.Background(), rep, raw, []string{"http://127.0.0.1:1", okSrv.URL})
+	if res2.State != "sent" || res2.ReportID != "DBG-FALLBACK" || res2.Rc != 0 {
+		t.Fatalf("network failover failed: %+v", res2)
 	}
 }
 

@@ -1,11 +1,75 @@
 import AppKit
 import CoreText
+import Darwin
 import SwiftUI
 import Combine
 import Network
 import CFNetwork
 import UserNotifications
 import ServiceManagement
+
+func runBoundedProcess(
+    executableURL: URL,
+    arguments: [String],
+    environment: [String: String]? = nil,
+    stdin: Data? = nil,
+    timeout: TimeInterval = 30
+) -> (stdout: Data, status: Int32, timedOut: Bool)? {
+    let p = Process()
+    p.executableURL = executableURL
+    p.arguments = arguments
+    if let environment { p.environment = environment }
+    let out = Pipe()
+    p.standardOutput = out
+    p.standardError = FileHandle.nullDevice
+    var inPipe: Pipe? = nil
+    if stdin != nil {
+        let pipe = Pipe()
+        p.standardInput = pipe
+        inPipe = pipe
+    }
+    let done = DispatchSemaphore(value: 0)
+    p.terminationHandler = { _ in done.signal() }
+    do {
+        try p.run()
+    } catch {
+        return nil
+    }
+    let readGroup = DispatchGroup()
+    let dataLock = NSLock()
+    var collected = Data()
+    readGroup.enter()
+    DispatchQueue.global(qos: .utility).async {
+        let chunk = out.fileHandleForReading.readDataToEndOfFile()
+        try? out.fileHandleForReading.close()
+        dataLock.lock()
+        collected = chunk
+        dataLock.unlock()
+        readGroup.leave()
+    }
+    if let stdin, let inPipe {
+        do {
+            try inPipe.fileHandleForWriting.write(contentsOf: stdin)
+        } catch {}
+        try? inPipe.fileHandleForWriting.close()
+    }
+    var timedOut = false
+    if done.wait(timeout: .now() + timeout) == .timedOut {
+        timedOut = true
+        if p.isRunning {
+            p.terminate()
+            if done.wait(timeout: .now() + 1) == .timedOut && p.isRunning {
+                Darwin.kill(p.processIdentifier, SIGKILL)
+                _ = done.wait(timeout: .now() + 1)
+            }
+        }
+    }
+    _ = readGroup.wait(timeout: .now() + 2)
+    dataLock.lock()
+    let finalData = collected
+    dataLock.unlock()
+    return (finalData, timedOut ? -1 : p.terminationStatus, timedOut)
+}
 
 struct Reading: Decodable, Equatable {
     let Host, IP, AssessmentIP, Status, Detail, RiskDetail, Checked: String
@@ -88,6 +152,9 @@ final class Monitor: NSObject, ObservableObject {
     override init() {
         super.init()
         proxy.syncPurchasedProxies(store.purchases)
+        store.onPurchasesSynced = { [weak self] items, explicit in
+            self?.proxy.syncPurchasedProxies(items, allowQuarantine: explicit)
+        }
         purchaseSync = store.$purchases
             .dropFirst()
             .receive(on: DispatchQueue.main)
@@ -387,28 +454,22 @@ final class Monitor: NSObject, ObservableObject {
         }
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let p = Process()
-            p.executableURL = guardURL
-            p.arguments = [subCmd]
+            var env: [String: String]? = nil
             if let sockPath {
-                var env = ProcessInfo.processInfo.environment
-                env["AI_GUARD_ACTIVITY_SOCKET"] = sockPath
-                p.environment = env
+                var e = ProcessInfo.processInfo.environment
+                e["AI_GUARD_ACTIVITY_SOCKET"] = sockPath
+                env = e
             }
-            let inPipe = Pipe()
-            let outPipe = Pipe()
-            p.standardInput = inPipe
-            p.standardOutput = outPipe
-            p.standardError = FileHandle.nullDevice
             var decoded: DiagRes?
-            do {
-                try p.run()
-                inPipe.fileHandleForWriting.write(inputData)
-                try? inPipe.fileHandleForWriting.close()
-                let data = outPipe.fileHandleForReading.readDataToEndOfFile()
-                p.waitUntilExit()
-                decoded = try? JSONDecoder().decode(DiagRes.self, from: data)
-            } catch {}
+            if let res = runBoundedProcess(
+                executableURL: guardURL,
+                arguments: [subCmd],
+                environment: env,
+                stdin: inputData,
+                timeout: 30
+            ), !res.timedOut {
+                decoded = try? JSONDecoder().decode(DiagRes.self, from: res.stdout)
+            }
 
             DispatchQueue.main.async {
                 guard let self else { return }
@@ -470,7 +531,8 @@ final class Monitor: NSObject, ObservableObject {
 
         if let region=rows[Monitor.googleHost]?.TraceCountry,
            selectedHosts.contains(Monitor.googleHost),fresh.contains(Monitor.googleHost),finding(Monitor.googleHost) == .unsupportedCountry {
-            return "Google видит "+(Locale(identifier:"ru").localizedString(forRegionCode:region) ?? region)+". Выберите другой прокси для Antigravity."
+            let name = Locale(identifier:"ru").localizedString(forRegionCode:region) ?? region
+            return "Google определяет страну: \(name). Выберите другой прокси для Antigravity."
         }
         let worst=selectedHosts.map {displayedFinding($0)}.max { $0.rawValue < $1.rawValue } ?? .waiting
         if worst == .clear && displayed(selectedHosts) == .caution {
@@ -634,7 +696,7 @@ final class Monitor: NSObject, ObservableObject {
                             }
                             self.changed?()
                             if self.fresh.contains(r.Host),highRisk,self.notified.insert(r.Host).inserted {
-                                self.notify(Self.label(r.Host)+" · "+reason.explanation)
+                                self.notify(Self.label(r.Host)+" · "+reason.friendlyExplanation)
                             } else if !highRisk && r.infoFinished { self.notified.remove(r.Host) }
                         }
                     }
@@ -880,23 +942,16 @@ final class AntigravityPatch:ObservableObject {
         if action=="restore" {state="restoring";detail="";actionError=""}
         if action=="status" {actionError=""}
         if action=="update" {update="working";updateDetail=""}
-        let p=Process()
-        p.executableURL=Bundle.main.resourceURL?.appendingPathComponent("guard")
-        p.arguments=["antigravity-\(action)"]
-        let output=Pipe()
-        p.standardOutput=output
-        p.standardError=FileHandle.nullDevice
+        let guardURL = Bundle.main.resourceURL?.appendingPathComponent("guard")
         DispatchQueue.global(qos:.userInitiated).async { [weak self] in
             var report:Report?
-            do {
-                try p.run()
-                let data=output.fileHandleForReading.readDataToEndOfFile()
-                p.waitUntilExit()
-                if let line=data.split(separator:10).last,
-                   let decoded=try? JSONDecoder().decode(Report.self,from:Data(line)) {
-                    report=decoded
-                }
-            } catch {}
+            if let guardURL,
+               let res = runBoundedProcess(executableURL: guardURL, arguments: ["antigravity-\(action)"], timeout: 30),
+               !res.timedOut,
+               let line = res.stdout.split(separator: 10).last,
+               let decoded = try? JSONDecoder().decode(Report.self, from: Data(line)) {
+                report = decoded
+            }
             DispatchQueue.main.async {
                 guard let self=self,self.generation==token else {return}
                 self.busy=false
@@ -979,23 +1034,16 @@ final class AppUpdater:ObservableObject {
         state = action=="install" ? "downloading" : "checking"
         detail = ""
         let ver = currentVersion
-        let p = Process()
-        p.executableURL = Bundle.main.resourceURL?.appendingPathComponent("guard")
-        p.arguments = ["app-update-\(action)", ver]
-        let output = Pipe()
-        p.standardOutput = output
-        p.standardError = FileHandle.nullDevice
+        let guardURL = Bundle.main.resourceURL?.appendingPathComponent("guard")
         DispatchQueue.global(qos:.utility).async { [weak self] in
             var report:Report?
-            do {
-                try p.run()
-                let data = output.fileHandleForReading.readDataToEndOfFile()
-                p.waitUntilExit()
-                if let line = data.split(separator:10).last,
-                   let decoded = try? JSONDecoder().decode(Report.self, from:Data(line)) {
-                    report = decoded
-                }
-            } catch {}
+            if let guardURL,
+               let res = runBoundedProcess(executableURL: guardURL, arguments: ["app-update-\(action)", ver], timeout: 30),
+               !res.timedOut,
+               let line = res.stdout.split(separator: 10).last,
+               let decoded = try? JSONDecoder().decode(Report.self, from: Data(line)) {
+                report = decoded
+            }
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.busy = false
@@ -1173,14 +1221,26 @@ final class GuardDelegate: NSObject, NSApplicationDelegate {
         NotificationCenter.default.addObserver(self,selector:#selector(screenChanged),name:NSApplication.didChangeScreenParametersNotification,object:nil)
         outside=NSEvent.addGlobalMonitorForEvents(matching:[.leftMouseDown,.rightMouseDown]) { [weak self] _ in
             guard let self=self,self.panel.isVisible else{return}
+            if NSApp.modalWindow != nil { return }
             let mouse=NSEvent.mouseLocation
             if !self.anchor.insetBy(dx:-3,dy:-4).contains(mouse) && !self.panel.frame.contains(mouse) {self.closePanel()}
         }
         local=NSEvent.addLocalMonitorForEvents(matching:[.leftMouseDown,.rightMouseDown,.keyDown]) { [weak self] event in
             guard let self=self,self.panel.isVisible else{return event}
+            if NSApp.modalWindow != nil { return event }
+            guard let win = event.window else { return event }
             if event.type == .keyDown {
-                if event.keyCode==53 {self.closePanel();return nil}
-            } else if event.window !== self.panel && event.window !== self.item.button?.window {self.closePanel()}
+                if event.keyCode==53 {
+                    if win !== self.panel && (win.level.rawValue >= NSWindow.Level.popUpMenu.rawValue || self.panel.childWindows?.contains(where: { $0 === win }) == true) {
+                        return event
+                    }
+                    self.closePanel();return nil
+                }
+            } else if win !== self.panel && win !== self.item.button?.window {
+                if win.level.rawValue >= NSWindow.Level.popUpMenu.rawValue { return event }
+                if self.panel.childWindows?.contains(where: { $0 === win }) == true { return event }
+                self.closePanel()
+            }
             return event
         }
         if !UserDefaults.standard.bool(forKey: "guardHasOpenedOnce") {
@@ -1195,8 +1255,20 @@ final class GuardDelegate: NSObject, NSApplicationDelegate {
         pending?.cancel()
         if model.proxy.proxyOnly {
             guard model.online, model.proxy.ready else { return }
+            var clearedStale = false
+            for host in model.monitoredHosts {
+                if let row = model.rows[host], !row.IP.isEmpty {
+                    let expected = model.proxy.expectedIP(Monitor.service(host))
+                    if !expected.isEmpty && row.IP != expected {
+                        model.fresh.remove(host)
+                        model.rows.removeValue(forKey: host)
+                        clearedStale = true
+                    }
+                }
+            }
+            if clearedStale { model.changed?() }
             let hadMissing = model.monitoredHosts.contains { model.finding($0).missingEvidence }
-            if hadMissing || !model.fresh.isEmpty {
+            if clearedStale || hadMissing || !model.fresh.isEmpty {
                 let work=DispatchWorkItem{[weak self] in self?.model.check()}
                 pending=work
                 DispatchQueue.main.asyncAfter(deadline:.now()+0.7,execute:work)

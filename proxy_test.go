@@ -245,3 +245,67 @@ func TestTunnelPreservesBufferedBytesAndHalfClose(t *testing.T) {
 		t.Fatalf("got %q, want %q", string(got), want)
 	}
 }
+
+func TestProxySpecRejectsSelfLoopsAndNormalizesTunnelHost(t *testing.T) {
+	bad := []proxySpec{
+		{Scheme: "http", Host: "127.0.0.1", Port: 39178},
+		{Scheme: "http", Host: "127.0.0.5", Port: 39178},
+		{Scheme: "http", Host: "localhost", Port: 39178},
+		{Scheme: "http", Host: "LOCALHOST.", Port: 39178},
+		{Scheme: "http", Host: "::1", Port: 39178},
+		{Scheme: "http", Host: "[::1]", Port: 39178},
+		{Scheme: "http", Host: "::ffff:127.0.0.1", Port: 39178},
+		{Scheme: "http", Host: "0.0.0.0", Port: 39178},
+		{Scheme: "http", Host: "::", Port: 39178},
+		{Scheme: "http", Host: "127.0.0.2", Port: 443},
+		{Scheme: "http", Host: "::ffff:127.0.0.2", Port: 443},
+		{Scheme: "http", Host: "0.0.0.0", Port: 443},
+	}
+	for _, spec := range bad {
+		if spec.valid() {
+			t.Errorf("self-loop proxy %+v unexpectedly valid", spec)
+		}
+	}
+	good := []proxySpec{
+		{Scheme: "http", Host: "127.0.0.1", Port: 7890},
+		{Scheme: "socks5", Host: "localhost", Port: 10808},
+		{Scheme: "http", Host: "::1", Port: 1080},
+		{Scheme: "https", Host: "proxy.example.com", Port: 443},
+	}
+	for _, spec := range good {
+		if !spec.valid() {
+			t.Errorf("valid proxy %+v unexpectedly rejected", spec)
+		}
+	}
+
+	// Verify tunnel normalizes uppercase + trailing dot before upstream CONNECT dial.
+	seenHost := make(chan string, 1)
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		_ = c.SetDeadline(time.Now().Add(3 * time.Second))
+		req, err := http.ReadRequest(bufio.NewReader(c))
+		if err == nil {
+			seenHost <- req.Host
+			_, _ = io.WriteString(c, "HTTP/1.1 200 OK\r\n\r\n")
+		}
+	}()
+	h, p, _ := net.SplitHostPort(ln.Addr().String())
+	port, _ := strconv.Atoi(p)
+	conn, err := (proxySpec{Scheme: "http", Host: h, Port: port}).tunnel(context.Background(), "API.OPENAI.COM.")
+	if err != nil {
+		t.Fatalf("tunnel failed: %v", err)
+	}
+	conn.Close()
+	if got := <-seenHost; got != "api.openai.com:443" {
+		t.Fatalf("upstream CONNECT host = %q, want api.openai.com:443", got)
+	}
+}

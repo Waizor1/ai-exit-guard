@@ -8,7 +8,10 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -83,13 +86,19 @@ func TestTrustEvidence(t *testing.T) {
 	}
 }
 func TestIPinfo(t *testing.T) {
-	b := []byte(`{"ip":"1.1.1.1","country":"AU","org":"AS13335 Cloudflare, Inc."}`)
+	b := []byte(`{"ip":"1.1.1.1","country":"au","org":" AS13335 Cloudflare, Inc. "}`)
 	x, e := decodeInfo(b, "1.1.1.1")
-	if e != nil || x.Country != "AU" || x.Org == "" {
+	if e != nil || x.Country != "AU" || x.Org != "AS13335 Cloudflare, Inc." {
 		t.Fatal(x, e)
 	}
 	if _, e = decodeInfo(b, "8.8.8.8"); e == nil {
 		t.Fatal("mismatched IPinfo attribution")
+	}
+	if _, e = decodeInfo([]byte(`{"ip":"1.1.1.1","org":"AS13335"}`), "1.1.1.1"); e == nil {
+		t.Fatal("missing country unexpectedly accepted")
+	}
+	if _, e = decodeInfo([]byte(`{"ip":"1.1.1.1","country":"XX","org":"AS13335"}`), "1.1.1.1"); e == nil {
+		t.Fatal("invalid country XX unexpectedly accepted")
 	}
 }
 func TestOptionalPrivacy(t *testing.T) {
@@ -98,9 +107,29 @@ func TestOptionalPrivacy(t *testing.T) {
 	if err != nil || fmt.Sprint(x.signals()) != "[Anycast Hosting]" {
 		t.Fatal(x, err)
 	}
-	x, err = decodeInfo([]byte(`{"ip":"1.1.1.1","org":"AS13335"}`), "1.1.1.1")
+	x, err = decodeInfo([]byte(`{"ip":"1.1.1.1","country":"AU","org":"AS13335"}`), "1.1.1.1")
 	if err != nil || len(x.signals()) != 0 {
 		t.Fatal("missing privacy fields", x, err)
+	}
+}
+
+func TestIPWhoisRateLimitPreservesUnavailable(t *testing.T) {
+	client := &http.Client{Transport: fixtureTransport(func(r *http.Request) (*http.Response, error) {
+		switch r.URL.Host {
+		case "ipinfo.io":
+			return &http.Response{StatusCode: http.StatusTooManyRequests, Body: io.NopCloser(strings.NewReader("")), Header: make(http.Header)}, nil
+		case "ipwho.is":
+			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"ip":"198.51.100.10","success":false,"message":"You've hit the monthly limit"}`)), Header: make(http.Header)}, nil
+		case "api.ip.sb":
+			return &http.Response{StatusCode: http.StatusServiceUnavailable, Body: io.NopCloser(strings.NewReader("")), Header: make(http.Header)}, nil
+		default:
+			return &http.Response{StatusCode: http.StatusNotFound, Body: io.NopCloser(strings.NewReader("")), Header: make(http.Header)}, nil
+		}
+	})}
+	var e enrichment
+	e.lookupWithFallback(context.Background(), client, nil, "198.51.100.10")
+	if e.err == nil || !e.unavailable {
+		t.Fatalf("expected unavailable=true when ipwho.is returns success=false, got err=%v unavailable=%v", e.err, e.unavailable)
 	}
 }
 
@@ -121,7 +150,7 @@ func TestIPinfoQueriesOnlyObservedServiceExits(t *testing.T) {
 			requests[r.URL.Path]++
 			mu.Unlock()
 			ip := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/"), "/json")
-			body = fmt.Sprintf(`{"ip":%q,"org":%q}`, ip, "network "+ip)
+			body = fmt.Sprintf(`{"ip":%q,"country":"DE","org":%q}`, ip, "network "+ip)
 		case "ip123.in":
 			body = fmt.Sprintf(`{"code":0,"data":{"ip":%q,"fraud_score":4}}`, r.URL.Query().Get("ip"))
 		default:
@@ -178,6 +207,13 @@ func TestDescribeProxyErrors(t *testing.T) {
 }
 
 func TestCancelStopsSystemProbe(t *testing.T) {
+	curl := "/usr/bin/curl"
+	if runtime.GOOS == "windows" {
+		curl = filepath.Join(os.Getenv("SystemRoot"), "System32", "curl.exe")
+	}
+	if _, err := os.Stat(curl); err != nil {
+		t.Skipf("%s not installed", curl)
+	}
 	connected := make(chan struct{}, 1)
 	disconnected := make(chan struct{}, 1)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

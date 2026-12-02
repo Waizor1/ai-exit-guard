@@ -45,6 +45,10 @@ pub struct GuardOrderRow {
     pub expires_at: String,
     pub paid_at: Option<String>,
     pub fulfilled_at: Option<String>,
+    #[serde(skip_serializing)]
+    pub client_ip_hash: Option<String>,
+    #[serde(skip_serializing)]
+    pub created_with_auth: i64,
 }
 
 #[derive(Debug, Clone, FromRow)]
@@ -82,6 +86,7 @@ pub struct InternalProxyOrderRow {
     pub payload_enc: Option<String>,
     pub error_detail: Option<String>,
     pub vectra_user_id: Option<i64>,
+    pub protocol: String,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -269,7 +274,7 @@ impl Db {
         let now_str = now.to_rfc3339();
         let until_str = (now + Duration::seconds(reserve_secs)).to_rfc3339();
 
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let candidate: Option<String> = sqlx::query_scalar(
             r#"
             SELECT id FROM inventory_items
@@ -325,7 +330,7 @@ impl Db {
         order_id: &str,
     ) -> Result<Option<InventoryItemRow>> {
         let now_str = Utc::now().to_rfc3339();
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
 
         // Idempotent: already claimed by this order?
         if let Some(existing) = sqlx::query_as::<_, InventoryItemRow>(
@@ -379,7 +384,7 @@ impl Db {
             return Ok(None);
         };
 
-        sqlx::query(
+        let affected = sqlx::query(
             r#"
             UPDATE inventory_items
             SET status = 'claimed',
@@ -388,13 +393,21 @@ impl Db {
                 reserved_until = NULL,
                 updated_at = ?
             WHERE id = ?
+              AND ((status = 'reserved' AND reserved_order_id = ?) OR status = 'available')
             "#,
         )
         .bind(order_id)
         .bind(&now_str)
         .bind(&item_id)
+        .bind(order_id)
         .execute(&mut *tx)
-        .await?;
+        .await?
+        .rows_affected();
+
+        if affected != 1 {
+            tx.rollback().await?;
+            return Ok(None);
+        }
 
         let row = sqlx::query_as::<_, InventoryItemRow>(
             "SELECT * FROM inventory_items WHERE id = ?",
@@ -462,17 +475,48 @@ impl Db {
         vectra_user_id: Option<i64>,
         ttl_secs: i64,
     ) -> Result<GuardOrderRow> {
+        self.create_guard_order_with_ip(
+            order_id,
+            product_id,
+            options_json,
+            amount_rub,
+            supplier_cost_usd,
+            fx_rate,
+            inventory_item_id,
+            vectra_user_id,
+            None,
+            ttl_secs,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_guard_order_with_ip(
+        &self,
+        order_id: &str,
+        product_id: &str,
+        options_json: &str,
+        amount_rub: i64,
+        supplier_cost_usd: f64,
+        fx_rate: f64,
+        inventory_item_id: Option<&str>,
+        vectra_user_id: Option<i64>,
+        client_ip_hash: Option<&str>,
+        ttl_secs: i64,
+    ) -> Result<GuardOrderRow> {
         let now = Utc::now();
         let now_str = now.to_rfc3339();
         let exp_str = (now + Duration::seconds(ttl_secs)).to_rfc3339();
 
+        let created_with_auth: i64 = if vectra_user_id.is_some() { 1 } else { 0 };
         sqlx::query(
             r#"
             INSERT INTO guard_orders (
                 order_id, product_id, options_json, amount_rub, supplier_cost_usd, fx_rate,
-                state, inventory_item_id, vectra_user_id, created_at, updated_at, expires_at
+                state, inventory_item_id, vectra_user_id, client_ip_hash, created_with_auth,
+                created_at, updated_at, expires_at
             )
-            VALUES (?, ?, ?, ?, ?, ?, 'awaiting_payment', ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, 'awaiting_payment', ?, ?, ?, ?, ?, ?, ?)
             "#,
         )
         .bind(order_id)
@@ -483,6 +527,8 @@ impl Db {
         .bind(fx_rate)
         .bind(inventory_item_id)
         .bind(vectra_user_id)
+        .bind(client_ip_hash)
+        .bind(created_with_auth)
         .bind(&now_str)
         .bind(&now_str)
         .bind(&exp_str)
@@ -492,6 +538,23 @@ impl Db {
         self.get_guard_order(order_id)
             .await?
             .context("created order disappeared")
+    }
+
+    pub async fn count_active_unpaid_orders_for_ip(&self, client_ip_hash: &str) -> Result<i64> {
+        let now_str = Utc::now().to_rfc3339();
+        let count: i64 = sqlx::query_scalar(
+            r#"
+            SELECT COUNT(*) FROM guard_orders
+            WHERE client_ip_hash = ?
+              AND state = 'awaiting_payment'
+              AND expires_at > ?
+            "#,
+        )
+        .bind(client_ip_hash)
+        .bind(&now_str)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(count)
     }
 
     pub async fn get_guard_order(&self, order_id: &str) -> Result<Option<GuardOrderRow>> {
@@ -519,6 +582,8 @@ impl Db {
         Ok(row)
     }
 
+    /// Attach a provider payment session and extend `expires_at` (and any inventory reservation)
+    /// to at least `now + 15m` so buyers paying via SBP/3DS aren't expired mid-checkout.
     pub async fn attach_payment_session(
         &self,
         order_id: &str,
@@ -527,7 +592,27 @@ impl Db {
         payment_url: &str,
         customer_email: Option<&str>,
     ) -> Result<bool> {
-        let now_str = Utc::now().to_rfc3339();
+        let now = Utc::now();
+        let now_str = now.to_rfc3339();
+        let min_expires = now + Duration::minutes(15);
+
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let existing_exp: Option<String> = sqlx::query_scalar(
+            "SELECT expires_at FROM guard_orders WHERE order_id = ? AND state = 'awaiting_payment'",
+        )
+        .bind(order_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+
+        let Some(cur_exp_str) = existing_exp else {
+            tx.rollback().await?;
+            return Ok(false);
+        };
+
+        let new_exp_str = DateTime::parse_from_rfc3339(&cur_exp_str)
+            .map(|dt| dt.with_timezone(&Utc).max(min_expires).to_rfc3339())
+            .unwrap_or_else(|_| min_expires.to_rfc3339());
+
         let affected = sqlx::query(
             r#"
             UPDATE guard_orders
@@ -535,6 +620,7 @@ impl Db {
                 provider_payment_id = ?,
                 provider_payment_url = ?,
                 customer_email = COALESCE(?, customer_email),
+                expires_at = ?,
                 updated_at = ?
             WHERE order_id = ? AND state = 'awaiting_payment'
             "#,
@@ -543,12 +629,33 @@ impl Db {
         .bind(provider_payment_id)
         .bind(payment_url)
         .bind(customer_email)
+        .bind(&new_exp_str)
         .bind(&now_str)
         .bind(order_id)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?
         .rows_affected();
-        Ok(affected > 0)
+
+        if affected == 1 {
+            let _ = sqlx::query(
+                r#"
+                UPDATE inventory_items
+                SET reserved_until = ?,
+                    updated_at = ?
+                WHERE status = 'reserved' AND reserved_order_id = ?
+                "#,
+            )
+            .bind(&new_exp_str)
+            .bind(&now_str)
+            .bind(order_id)
+            .execute(&mut *tx)
+            .await?;
+            tx.commit().await?;
+            Ok(true)
+        } else {
+            tx.rollback().await?;
+            Ok(false)
+        }
     }
 
     /// Atomically transition an unpaid order to `paid_pending_fulfillment`.
@@ -598,18 +705,49 @@ impl Db {
         supplier_name: &str,
         supplier_order_id: &str,
     ) -> Result<()> {
+        self.record_supplier_order_with_proxy(order_id, supplier_name, supplier_order_id, None)
+            .await
+    }
+
+    pub async fn record_supplier_order_with_proxy(
+        &self,
+        order_id: &str,
+        supplier_name: &str,
+        supplier_order_id: &str,
+        supplier_proxy_id: Option<&str>,
+    ) -> Result<()> {
         let now_str = Utc::now().to_rfc3339();
         sqlx::query(
             r#"
             UPDATE guard_orders
             SET supplier_name = ?,
                 supplier_order_id = ?,
+                supplier_proxy_id = COALESCE(?, supplier_proxy_id),
                 updated_at = ?
             WHERE order_id = ?
             "#,
         )
         .bind(supplier_name)
         .bind(supplier_order_id)
+        .bind(supplier_proxy_id)
+        .bind(&now_str)
+        .bind(order_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Touch `updated_at` while actively polling an in-flight supplier order so stale-order
+    /// crash recovery never reclaims a live fulfillment task.
+    pub async fn touch_order_heartbeat(&self, order_id: &str) -> Result<()> {
+        let now_str = Utc::now().to_rfc3339();
+        sqlx::query(
+            r#"
+            UPDATE guard_orders
+            SET updated_at = ?
+            WHERE order_id = ? AND state = 'fulfilling'
+            "#,
+        )
         .bind(&now_str)
         .bind(order_id)
         .execute(&self.pool)
@@ -624,9 +762,9 @@ impl Db {
         supplier_order_id: Option<&str>,
         supplier_proxy_id: Option<&str>,
         delivered_payload_enc: &str,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let now_str = Utc::now().to_rfc3339();
-        sqlx::query(
+        let affected = sqlx::query(
             r#"
             UPDATE guard_orders
             SET state = 'fulfilled',
@@ -637,7 +775,7 @@ impl Db {
                 failure_reason = NULL,
                 fulfilled_at = ?,
                 updated_at = ?
-            WHERE order_id = ?
+            WHERE order_id = ? AND state = 'fulfilling'
             "#,
         )
         .bind(supplier_name)
@@ -648,8 +786,34 @@ impl Db {
         .bind(&now_str)
         .bind(order_id)
         .execute(&self.pool)
-        .await?;
-        Ok(())
+        .await?
+        .rows_affected();
+        Ok(affected == 1)
+    }
+
+    /// Update the encrypted delivered payload of an already-fulfilled order (e.g. after protocol
+    /// switch) while preserving the original `fulfilled_at` timestamp.
+    pub async fn update_delivered_payload(
+        &self,
+        order_id: &str,
+        delivered_payload_enc: &str,
+    ) -> Result<bool> {
+        let now_str = Utc::now().to_rfc3339();
+        let affected = sqlx::query(
+            r#"
+            UPDATE guard_orders
+            SET delivered_payload_enc = ?,
+                updated_at = ?
+            WHERE order_id = ? AND state = 'fulfilled'
+            "#,
+        )
+        .bind(delivered_payload_enc)
+        .bind(&now_str)
+        .bind(order_id)
+        .execute(&self.pool)
+        .await?
+        .rows_affected();
+        Ok(affected == 1)
     }
 
     pub async fn mark_order_needs_review(&self, order_id: &str, reason: &str) -> Result<()> {
@@ -690,9 +854,11 @@ impl Db {
         Ok(affected == 1)
     }
 
-    pub async fn mark_order_expired(&self, order_id: &str) -> Result<()> {
+    /// Atomically transition an `awaiting_payment` order to `expired`.
+    /// Returns `true` ONLY when this call performed the transition, and releases inventory only then.
+    pub async fn mark_order_expired(&self, order_id: &str) -> Result<bool> {
         let now_str = Utc::now().to_rfc3339();
-        sqlx::query(
+        let affected = sqlx::query(
             r#"
             UPDATE guard_orders
             SET state = 'expired',
@@ -703,20 +869,79 @@ impl Db {
         .bind(&now_str)
         .bind(order_id)
         .execute(&self.pool)
-        .await?;
-        self.release_inventory_for_order(order_id).await?;
-        Ok(())
+        .await?
+        .rows_affected();
+        if affected == 1 {
+            self.release_inventory_for_order(order_id).await?;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
     }
 
+    /// List `awaiting_payment` orders that actually started a provider payment session, so abandoned
+    /// unpaid orders without a payment session can never starve active checkout polling.
     pub async fn list_pending_payment_orders(&self, limit: i64) -> Result<Vec<GuardOrderRow>> {
         let rows = sqlx::query_as::<_, GuardOrderRow>(
             r#"
             SELECT * FROM guard_orders
             WHERE state = 'awaiting_payment'
-            ORDER BY created_at ASC
+              AND provider_payment_id IS NOT NULL
+            ORDER BY updated_at ASC
             LIMIT ?
             "#,
         )
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows)
+    }
+
+    /// Bulk-expire abandoned `awaiting_payment` orders without a payment session whose TTL passed.
+    pub async fn expire_abandoned_unpaid_orders(&self, limit: i64) -> Result<u64> {
+        let now_str = Utc::now().to_rfc3339();
+        let ids: Vec<String> = sqlx::query_scalar(
+            r#"
+            SELECT order_id FROM guard_orders
+            WHERE state = 'awaiting_payment'
+              AND provider_payment_id IS NULL
+              AND expires_at <= ?
+            ORDER BY expires_at ASC
+            LIMIT ?
+            "#,
+        )
+        .bind(&now_str)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut expired = 0u64;
+        for oid in ids {
+            if self.mark_order_expired(&oid).await? {
+                expired += 1;
+            }
+        }
+        Ok(expired)
+    }
+
+    /// List recently expired orders that have a `provider_payment_id` within a grace window
+    /// (e.g. 30 minutes) to catch late SBP / bank payment confirmations.
+    pub async fn list_recently_expired_payment_orders(
+        &self,
+        grace_secs: i64,
+        limit: i64,
+    ) -> Result<Vec<GuardOrderRow>> {
+        let since_str = (Utc::now() - Duration::seconds(grace_secs)).to_rfc3339();
+        let rows = sqlx::query_as::<_, GuardOrderRow>(
+            r#"
+            SELECT * FROM guard_orders
+            WHERE state = 'expired'
+              AND provider_payment_id IS NOT NULL
+              AND expires_at >= ?
+            ORDER BY updated_at ASC
+            LIMIT ?
+            "#,
+        )
+        .bind(&since_str)
         .bind(limit)
         .fetch_all(&self.pool)
         .await?;
@@ -838,12 +1063,22 @@ impl Db {
     }
 
     /// Pending proxy spend reserved by active orders (to avoid overselling supplier balance).
-    /// Excludes `claude_account` orders where `with_proxy` is false.
-    pub async fn reserved_proxy_usd(&self) -> Result<f64> {
+    /// Counts only paid/fulfilling orders and awaiting_payment orders that started checkout
+    /// (`provider_payment_id IS NOT NULL`), and excludes the Claude account portion on bundles.
+    pub async fn reserved_proxy_usd(&self, claude_account_cost_usd: f64) -> Result<f64> {
         let now_str = Utc::now().to_rfc3339();
         let sum: Option<f64> = sqlx::query_scalar(
             r#"
-            SELECT COALESCE(SUM(supplier_cost_usd), 0.0)
+            SELECT COALESCE(SUM(
+                CASE
+                    WHEN product_id = 'claude_account' THEN
+                        COALESCE(
+                            CAST(json_extract(options_json, '$.proxy_cost_usd') AS REAL),
+                            MAX(0.0, supplier_cost_usd - ?)
+                        )
+                    ELSE supplier_cost_usd
+                END
+            ), 0.0)
             FROM guard_orders
             WHERE (
                 product_id IN ('proxy', 'proxy_renew')
@@ -851,10 +1086,11 @@ impl Db {
             )
               AND (
                 state IN ('paid_pending_fulfillment', 'fulfilling')
-                OR (state = 'awaiting_payment' AND expires_at > ?)
+                OR (state = 'awaiting_payment' AND provider_payment_id IS NOT NULL AND expires_at > ?)
               )
             "#,
         )
+        .bind(claude_account_cost_usd)
         .bind(&now_str)
         .fetch_one(&self.pool)
         .await?;
@@ -899,15 +1135,16 @@ impl Db {
         months: i64,
         cost_usd: f64,
         vectra_user_id: Option<i64>,
+        protocol: &str,
     ) -> Result<bool> {
         let now_str = Utc::now().to_rfc3339();
         let affected = sqlx::query(
             r#"
             INSERT OR IGNORE INTO internal_proxy_orders (
                 reference, supplier_name, supplier_order_id, country, months, cost_usd,
-                status, vectra_user_id, created_at, updated_at
+                status, vectra_user_id, protocol, created_at, updated_at
             )
-            VALUES (?, '', '', ?, ?, ?, 'submitting', ?, ?, ?)
+            VALUES (?, '', '', ?, ?, ?, 'submitting', ?, ?, ?, ?)
             "#,
         )
         .bind(reference)
@@ -915,6 +1152,7 @@ impl Db {
         .bind(months)
         .bind(cost_usd)
         .bind(vectra_user_id)
+        .bind(protocol)
         .bind(&now_str)
         .bind(&now_str)
         .execute(&self.pool)
@@ -983,24 +1221,33 @@ impl Db {
         &self,
         session_id: &str,
     ) -> Result<Option<(i64, String)>> {
-        let mut tx = self.pool.begin().await?;
+        let now_str = Utc::now().to_rfc3339();
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let row = sqlx::query_as::<_, GuardAuthSessionRow>(
-            "SELECT * FROM guard_auth_sessions WHERE session_id = ? AND status = 'approved'",
+            "SELECT * FROM guard_auth_sessions WHERE session_id = ? AND status = 'approved' AND expires_at > ?",
         )
         .bind(session_id)
+        .bind(&now_str)
         .fetch_optional(&mut *tx)
         .await?;
         let Some(sess) = row else {
+            tx.rollback().await?;
             return Ok(None);
         };
+        if is_expired_iso(&sess.expires_at) {
+            tx.rollback().await?;
+            return Ok(None);
+        }
         let affected = sqlx::query(
-            "UPDATE guard_auth_sessions SET status = 'consumed' WHERE session_id = ? AND status = 'approved'",
+            "UPDATE guard_auth_sessions SET status = 'consumed' WHERE session_id = ? AND status = 'approved' AND expires_at > ?",
         )
         .bind(session_id)
+        .bind(&now_str)
         .execute(&mut *tx)
         .await?
         .rows_affected();
         if affected != 1 {
+            tx.rollback().await?;
             return Ok(None);
         }
         tx.commit().await?;
@@ -1008,6 +1255,21 @@ impl Db {
             sess.vectra_user_id.unwrap_or(0),
             sess.display_name.unwrap_or_default(),
         )))
+    }
+
+    pub async fn prune_guard_auth_sessions(&self) -> Result<u64> {
+        let now_str = Utc::now().to_rfc3339();
+        let res = sqlx::query(
+            r#"
+            DELETE FROM guard_auth_sessions
+            WHERE status IN ('consumed', 'expired')
+               OR expires_at <= ?
+            "#,
+        )
+        .bind(&now_str)
+        .execute(&self.pool)
+        .await?;
+        Ok(res.rows_affected())
     }
 
     pub async fn create_user_token(
@@ -1040,15 +1302,21 @@ impl Db {
         .bind(token_hash)
         .fetch_optional(&self.pool)
         .await?;
-        if row.is_some() {
-            let now_str = Utc::now().to_rfc3339();
-            let _ = sqlx::query(
-                "UPDATE guard_user_tokens SET last_used_at = ? WHERE token_hash = ?",
-            )
-            .bind(&now_str)
-            .bind(token_hash)
-            .execute(&self.pool)
-            .await;
+        if let Some(ref token_row) = row {
+            let now = Utc::now();
+            let should_touch = DateTime::parse_from_rfc3339(&token_row.last_used_at)
+                .map(|dt| (now - dt.with_timezone(&Utc)) >= Duration::minutes(5))
+                .unwrap_or(true);
+            if should_touch {
+                let now_str = now.to_rfc3339();
+                let _ = sqlx::query(
+                    "UPDATE guard_user_tokens SET last_used_at = ? WHERE token_hash = ?",
+                )
+                .bind(&now_str)
+                .bind(token_hash)
+                .execute(&self.pool)
+                .await;
+            }
         }
         Ok(row)
     }

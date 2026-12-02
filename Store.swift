@@ -90,22 +90,81 @@ private func parseExpiryDate(_ raw: String?) -> Date? {
     return nil
 }
 
-private func expiryNoticeText(_ raw: String?) -> (text: String, isError: Bool)? {
-    guard let d = parseExpiryDate(raw) else { return nil }
+private func maskedProxyLine(_ raw: String) -> String {
+    guard let schemeEnd = raw.range(of: "://") else { return raw }
+    let prefix = String(raw[..<schemeEnd.upperBound])
+    let rest = String(raw[schemeEnd.upperBound...])
+    guard let atIdx = rest.lastIndex(of: "@") else { return raw }
+    let creds = String(rest[..<atIdx])
+    let hostPort = String(rest[rest.index(after: atIdx)...])
+    guard let colonIdx = creds.firstIndex(of: ":") else { return raw }
+    let user = String(creds[..<colonIdx])
+    return "\(prefix)\(user):••••••••@\(hostPort)"
+}
+
+private enum ExpiryState {
+    case active
+    case expiringSoon(days: Int)
+    case graceExpired(daysLeft: Int)
+    case fullyExpired
+
+    var isExpired: Bool {
+        switch self {
+        case .graceExpired, .fullyExpired: return true
+        default: return false
+        }
+    }
+
+    var isFullyExpired: Bool {
+        if case .fullyExpired = self { return true }
+        return false
+    }
+}
+
+private func classifyExpiry(_ raw: String?) -> ExpiryState {
+    guard let d = parseExpiryDate(raw) else { return .active }
     let diff = d.timeIntervalSinceNow
-    let days = Int(ceil(diff / 86400.0))
     if diff < 0 {
         let overdue = abs(Int(floor(diff / 86400.0)))
         if overdue <= 3 {
-            let left = max(1, 3 - overdue)
-            return ("Срок истёк — этот IP ещё можно продлить (~\(left) дн.)", false)
+            return .graceExpired(daysLeft: max(1, 3 - overdue))
         }
+        return .fullyExpired
+    }
+    let days = Int(ceil(diff / 86400.0))
+    if days <= 5 {
+        return .expiringSoon(days: days)
+    }
+    return .active
+}
+
+private func expiryNoticeText(_ raw: String?) -> (text: String, isError: Bool)? {
+    switch classifyExpiry(raw) {
+    case .active:
+        return nil
+    case .expiringSoon(let days):
+        return ("Истекает через \(days) дн. — можно продлить этот же IP", false)
+    case .graceExpired(let left):
+        return ("Срок истёк — этот IP ещё можно продлить (~\(left) дн.)", false)
+    case .fullyExpired:
         return ("Срок действия прокси истёк", true)
     }
-    if days <= 5 {
-        return ("Истекает через \(days) дн. — можно продлить этот же IP", false)
+}
+
+private func countryCountLabel(_ count: Int) -> String {
+    let mod100 = count % 100
+    let mod10 = count % 10
+    let word: String
+    if mod100 >= 11 && mod100 <= 14 {
+        word = "стран"
+    } else if mod10 == 1 {
+        word = "страна"
+    } else if mod10 >= 2 && mod10 <= 4 {
+        word = "страны"
+    } else {
+        word = "стран"
     }
-    return nil
+    return "\(count) \(word)"
 }
 
 private struct StoreCatalogReport: Decodable {
@@ -152,16 +211,24 @@ enum StoreVault {
     private static let vaultName = "store"
     private static let authVaultName = "store_auth"
 
-    static func load() -> [StorePurchased] {
-        guard let data = try? LocalVault.read(name: vaultName),
-              let decoded = try? JSONDecoder().decode([StorePurchased].self, from: data) else {
-            return []
+    static func loadStrict() throws -> [StorePurchased]? {
+        guard let data = try LocalVault.read(name: vaultName) else {
+            return nil
         }
-        return decoded
+        return try JSONDecoder().decode([StorePurchased].self, from: data)
+    }
+
+    static func load() -> [StorePurchased] {
+        (try? loadStrict()) ?? []
     }
 
     static func save(_ items: [StorePurchased]) {
         guard let data = try? JSONEncoder().encode(items) else { return }
+        do {
+            _ = try loadStrict()
+        } catch {
+            LocalVault.quarantineCorrupt(name: vaultName)
+        }
         try? LocalVault.save(data, name: vaultName)
     }
 
@@ -214,15 +281,20 @@ final class StoreModel: ObservableObject {
     @Published var pendingOrderId = ""
     @Published var pendingPaymentUrl = ""
     @Published var pendingAuthUrl = ""
+    @Published var pendingIsRenew = false
     var onOrderPaid: ((StorePurchased) -> Void)?
+    var onPurchasesSynced: (([StorePurchased], Bool) -> Void)?
     private var pollTimer: Timer?
     private var pollInFlight = false
     private var authPollTimer: Timer?
     private var authPollInFlight = false
+    private var authEpoch = UUID()
+    private var storeVaultCorrupt = false
     private var openedDirectly = false
     private static let pendingOrderKey = "guardStorePendingOrderId"
     private static let pendingPaymentUrlKey = "guardStorePendingPaymentUrl"
     private static let pendingBindServiceKey = "guardStorePendingBindService"
+    private static let pendingIsRenewKey = "guardStorePendingIsRenew"
     private static let rubFormatter: NumberFormatter = {
         let nf = NumberFormatter()
         nf.numberStyle = .decimal
@@ -232,10 +304,17 @@ final class StoreModel: ObservableObject {
     }()
 
     init() {
-        purchases = StoreVault.load()
+        do {
+            purchases = try StoreVault.loadStrict() ?? []
+            storeVaultCorrupt = false
+        } catch {
+            purchases = []
+            storeVaultCorrupt = true
+        }
         auth = StoreVault.loadAuth()
         pendingOrderId = UserDefaults.standard.string(forKey: Self.pendingOrderKey) ?? ""
         pendingPaymentUrl = UserDefaults.standard.string(forKey: Self.pendingPaymentUrlKey) ?? ""
+        pendingIsRenew = UserDefaults.standard.bool(forKey: Self.pendingIsRenewKey)
     }
 
     var isOpen: Bool { screen != nil }
@@ -273,33 +352,23 @@ final class StoreModel: ObservableObject {
     }
 
     private func runGuardCLI(_ args: [String], stdin: Data? = nil, token: String? = nil) -> Data? {
-        let p = Process()
-        p.executableURL = Bundle.main.resourceURL?.appendingPathComponent("guard")
-        p.arguments = args
+        guard let executableURL = Bundle.main.resourceURL?.appendingPathComponent("guard") else { return nil }
         var env = ProcessInfo.processInfo.environment
-        if let tok = token ?? auth?.token, !tok.isEmpty {
+        if let tok = token, !tok.isEmpty {
             env["GUARD_STORE_TOKEN"] = tok
         } else {
             env.removeValue(forKey: "GUARD_STORE_TOKEN")
         }
-        p.environment = env
-        let out = Pipe()
-        p.standardOutput = out
-        p.standardError = FileHandle.nullDevice
-        var inPipe: Pipe? = nil
-        if stdin != nil {
-            let pipe = Pipe()
-            p.standardInput = pipe
-            inPipe = pipe
+        guard let res = runBoundedProcess(
+            executableURL: executableURL,
+            arguments: args,
+            environment: env,
+            stdin: stdin,
+            timeout: 30
+        ), !res.timedOut else {
+            return nil
         }
-        guard (try? p.run()) != nil else { return nil }
-        if let stdin, let inPipe {
-            try? inPipe.fileHandleForWriting.write(contentsOf: stdin)
-            try? inPipe.fileHandleForWriting.close()
-        }
-        let data = out.fileHandleForReading.readDataToEndOfFile()
-        p.waitUntilExit()
-        guard let line = data.split(separator: 10).last else { return nil }
+        guard let line = res.stdout.split(separator: 10).last else { return nil }
         return Data(line)
     }
 
@@ -333,14 +402,7 @@ final class StoreModel: ObservableObject {
     }
 
     func cancelPendingOrder() {
-        pollTimer?.invalidate()
-        pollTimer = nil
-        pollInFlight = false
-        pendingOrderId = ""
-        pendingPaymentUrl = ""
-        UserDefaults.standard.removeObject(forKey: Self.pendingOrderKey)
-        UserDefaults.standard.removeObject(forKey: Self.pendingPaymentUrlKey)
-        UserDefaults.standard.removeObject(forKey: Self.pendingBindServiceKey)
+        clearPendingOrderState()
         statusMessage = ""
     }
 
@@ -369,6 +431,7 @@ final class StoreModel: ObservableObject {
     }
 
     func cancelVectraLogin() {
+        authEpoch = UUID()
         authPollTimer?.invalidate()
         authPollTimer = nil
         authPollInFlight = false
@@ -397,6 +460,15 @@ final class StoreModel: ObservableObject {
         }
     }
 
+    private static func normalizedProxyEndpointKey(_ rawLine: String?) -> String? {
+        guard let line = rawLine?.trimmingCharacters(in: .whitespacesAndNewlines), !line.isEmpty else {
+            return nil
+        }
+        let scheme = ProxyClient.detectScheme(line, fallback: "socks5")
+        guard let ep = try? ProxyEndpoint(line, scheme: scheme) else { return nil }
+        return ep.endpointKey
+    }
+
     private func upsertPurchase(_ item: StorePurchased) {
         if let idx = purchases.firstIndex(where: {
             $0.id == item.id ||
@@ -407,35 +479,50 @@ final class StoreModel: ObservableObject {
             purchases.insert(item, at: 0)
         }
         StoreVault.save(purchases)
+        storeVaultCorrupt = false
     }
 
     private func mergeCloudPurchases(_ remote: [StorePurchased]) {
+        let localUnreadable: Bool
+        do {
+            _ = try StoreVault.loadStrict()
+            localUnreadable = false
+        } catch {
+            localUnreadable = true
+        }
+        if (localUnreadable || storeVaultCorrupt) && remote.isEmpty && purchases.isEmpty {
+            return
+        }
         var merged = remote
         let remoteOrderIds = Set(remote.compactMap { $0.effectiveOrderId })
         let remoteIds = Set(remote.map { $0.id })
-        let remoteHosts = Set(remote.compactMap { parseProxyLineParts($0.proxyLine)?.hostPort.split(separator: ":").first.map(String.init) })
+        let remoteEndpoints = Set(remote.compactMap { Self.normalizedProxyEndpointKey($0.proxyLine) })
         for local in purchases {
             if remoteIds.contains(local.id) { continue }
             if let oid = local.effectiveOrderId, remoteOrderIds.contains(oid) { continue }
-            if let host = parseProxyLineParts(local.proxyLine)?.hostPort.split(separator: ":").first.map(String.init),
-               remoteHosts.contains(host) {
+            if let epKey = Self.normalizedProxyEndpointKey(local.proxyLine),
+               remoteEndpoints.contains(epKey) {
                 continue
             }
             merged.append(local)
         }
         purchases = merged
         StoreVault.save(merged)
+        storeVaultCorrupt = false
     }
 
     func startVectraLogin() {
         guard !authBusy else { return }
+        let epoch = UUID()
+        authEpoch = epoch
         authBusy = true
         statusMessage = "Открываем вход через Vectra ID…"
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self else { return }
-            let raw = self.runGuardCLI(["store-auth-start"])
+            let raw = self.runGuardCLI(["store-auth-start"], token: nil)
             let rep = raw.flatMap { try? JSONDecoder().decode(StoreAuthStartReport.self, from: $0) }
             DispatchQueue.main.async {
+                guard self.authEpoch == epoch else { return }
                 guard let rep, (rep.rc ?? 1) == 0,
                       let sid = rep.sessionId, let urlStr = rep.authUrl,
                       let url = Self.validatedWebURL(urlStr) else {
@@ -447,17 +534,20 @@ final class StoreModel: ObservableObject {
                 self.pendingAuthUrl = url.absoluteString
                 NSWorkspace.shared.open(url)
                 self.statusMessage = "Подтвердите вход в браузере…"
-                self.startAuthPolling(sessionId: sid)
+                self.startAuthPolling(sessionId: sid, epoch: epoch)
             }
         }
     }
 
-    private func startAuthPolling(sessionId: String) {
+    private func startAuthPolling(sessionId: String, epoch: UUID) {
         authPollTimer?.invalidate()
         authPollInFlight = false
         var attempts = 0
         let timer = Timer(timeInterval: 2.5, repeats: true) { [weak self] timer in
-            guard let self else { timer.invalidate(); return }
+            guard let self, self.authEpoch == epoch, self.authPollTimer === timer else {
+                timer.invalidate()
+                return
+            }
             guard !self.authPollInFlight else { return }
             attempts += 1
             if attempts > 120 {
@@ -471,9 +561,10 @@ final class StoreModel: ObservableObject {
             }
             self.authPollInFlight = true
             DispatchQueue.global(qos: .utility).async {
-                let raw = self.runGuardCLI(["store-auth-poll", sessionId])
+                let raw = self.runGuardCLI(["store-auth-poll", sessionId], token: nil)
                 let rep = raw.flatMap { try? JSONDecoder().decode(StoreAuthPollReport.self, from: $0) }
                 DispatchQueue.main.async {
+                    guard self.authEpoch == epoch, self.authPollTimer === timer else { return }
                     self.authPollInFlight = false
                     guard self.authBusy else { return }
                     guard let rep else { return }
@@ -493,7 +584,7 @@ final class StoreModel: ObservableObject {
                         StoreVault.saveAuth(newAuth)
                         self.statusMessage = "Вход выполнен: \(newAuth.displayName). Синхронизируем покупки…"
                         self.syncVectraPurchases(silent: false)
-                    } else if rep.state == "expired" || rep.state == "error" {
+                    } else if rep.state == "expired" || (rep.state == "error" && (rep.rc ?? 1) == 0) {
                         timer.invalidate()
                         self.authPollTimer = nil
                         self.authBusy = false
@@ -537,6 +628,7 @@ final class StoreModel: ObservableObject {
                 if (rep.rc ?? 1) == 0 {
                     let remoteItems = rep.items ?? []
                     self.mergeCloudPurchases(remoteItems)
+                    self.onPurchasesSynced?(self.purchases, !silent)
                     if !silent {
                         self.statusMessage = remoteItems.isEmpty
                             ? "Синхронизировано с Vectra ID."
@@ -570,9 +662,10 @@ final class StoreModel: ObservableObject {
             switchingProtocol = false
             return
         }
+        let token = self.auth?.token
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self else { return }
-            let raw = self.runGuardCLI(["store-switch-protocol", "-"], stdin: jsonData)
+            let raw = self.runGuardCLI(["store-switch-protocol", "-"], stdin: jsonData, token: token)
             let rep = raw.flatMap { try? JSONDecoder().decode(StoreOrderReport.self, from: $0) }
             DispatchQueue.main.async {
                 self.switchingProtocol = false
@@ -589,9 +682,10 @@ final class StoreModel: ObservableObject {
     }
 
     func refreshCatalog() {
+        let token = self.auth?.token
         DispatchQueue.global(qos: .utility).async { [weak self] in
             guard let self else { return }
-            guard let line = self.runGuardCLI(["store-catalog"]),
+            guard let line = self.runGuardCLI(["store-catalog"], token: token),
                   let report = try? JSONDecoder().decode(StoreCatalogReport.self, from: line),
                   let items = report.products, !items.isEmpty else { return }
             DispatchQueue.main.async {
@@ -608,11 +702,13 @@ final class StoreModel: ObservableObject {
         guard !busy,
               let jsonData = try? JSONSerialization.data(withJSONObject: payload) else { return }
         let requestedBind = payload["bindService"] as? String
+        let isRenew = (payload["productId"] as? String) == "proxy_renew"
+        let token = self.auth?.token
         busy = true
         statusMessage = "Создаём заказ…"
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self else { return }
-            let raw = self.runGuardCLI(["store-order", "-"], stdin: jsonData)
+            let raw = self.runGuardCLI(["store-order", "-"], stdin: jsonData, token: token)
             let report = raw.flatMap { try? JSONDecoder().decode(StoreOrderReport.self, from: $0) }
             DispatchQueue.main.async {
                 self.busy = false
@@ -623,8 +719,14 @@ final class StoreModel: ObservableObject {
                 }
                 self.pendingOrderId = orderId
                 self.pendingPaymentUrl = url.absoluteString
+                self.pendingIsRenew = isRenew
                 UserDefaults.standard.set(orderId, forKey: Self.pendingOrderKey)
                 UserDefaults.standard.set(url.absoluteString, forKey: Self.pendingPaymentUrlKey)
+                if isRenew {
+                    UserDefaults.standard.set(true, forKey: Self.pendingIsRenewKey)
+                } else {
+                    UserDefaults.standard.removeObject(forKey: Self.pendingIsRenewKey)
+                }
                 if let requestedBind, !requestedBind.isEmpty {
                     UserDefaults.standard.set(requestedBind, forKey: Self.pendingBindServiceKey)
                 } else {
@@ -658,9 +760,11 @@ final class StoreModel: ObservableObject {
         pollInFlight = false
         pendingOrderId = ""
         pendingPaymentUrl = ""
+        pendingIsRenew = false
         UserDefaults.standard.removeObject(forKey: Self.pendingOrderKey)
         UserDefaults.standard.removeObject(forKey: Self.pendingPaymentUrlKey)
         UserDefaults.standard.removeObject(forKey: Self.pendingBindServiceKey)
+        UserDefaults.standard.removeObject(forKey: Self.pendingIsRenewKey)
     }
 
     private func startPolling(orderId: String, onPaid: ((StorePurchased) -> Void)? = nil) {
@@ -668,7 +772,7 @@ final class StoreModel: ObservableObject {
         pollInFlight = false
         var attempts = 0
         let timer = Timer(timeInterval: 3, repeats: true) { [weak self] timer in
-            guard let self else { timer.invalidate(); return }
+            guard let self, self.pollTimer === timer else { timer.invalidate(); return }
             guard !self.pollInFlight else { return }
             attempts += 1
             if attempts > 120 {
@@ -676,31 +780,39 @@ final class StoreModel: ObservableObject {
                 self.statusMessage = "Время ожидания оплаты истекло."
                 return
             }
+            let token = self.auth?.token
             self.pollInFlight = true
             DispatchQueue.global(qos: .utility).async {
-                let raw = self.runGuardCLI(["store-poll", orderId])
+                let raw = self.runGuardCLI(["store-poll", orderId], token: token)
                 let rep = raw.flatMap { try? JSONDecoder().decode(StoreOrderReport.self, from: $0) }
                 DispatchQueue.main.async {
+                    guard self.pollTimer === timer else { return }
                     self.pollInFlight = false
                     guard self.pendingOrderId == orderId else { return }
                     guard let rep else { return }
                     if rep.state == "paid", let rawItem = rep.item {
+                        let wasRenew = self.pendingIsRenew || UserDefaults.standard.bool(forKey: Self.pendingIsRenewKey)
                         let item = self.resolvePendingBindService(rawItem)
                         self.clearPendingOrderState()
                         self.upsertPurchase(item)
-                        self.statusMessage = "Готово! Сохранено в «Мои покупки»."
-                        if item.kind == "proxy" {
-                            self.openedDirectly = false
-                            self.screen = nil
-                        } else {
+                        if wasRenew {
+                            self.statusMessage = "Прокси продлён."
                             self.screen = "item:" + item.id
+                        } else {
+                            self.statusMessage = "Готово! Сохранено в «Мои покупки»."
+                            if item.kind == "proxy" {
+                                self.openedDirectly = false
+                                self.screen = nil
+                            } else {
+                                self.screen = "item:" + item.id
+                            }
+                            self.onOrderPaid?(item)
+                            onPaid?(item)
                         }
-                        self.onOrderPaid?(item)
-                        onPaid?(item)
-                    } else if rep.state == "expired" || rep.state == "error" {
+                    } else if rep.state == "expired" || (rep.state == "error" && (rep.rc ?? 1) == 0) {
                         self.clearPendingOrderState()
                         self.statusMessage = rep.detail ?? "Заказ не оплачен."
-                    } else if let detail = rep.detail, !detail.isEmpty {
+                    } else if rep.state != "error", let detail = rep.detail, !detail.isEmpty {
                         self.statusMessage = detail
                     }
                 }
@@ -757,7 +869,6 @@ struct StoreView: View {
                 let allCountries = prod?.countries ?? ["Нидерланды", "Германия", "США", "Финляндия", "Великобритания", "Сингапур", "Япония"]
                 let query = store.countryQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
                 let filtered = query.isEmpty ? allCountries : allCountries.filter { $0.lowercased().contains(query) }
-                let countries = filtered.isEmpty ? allCountries : filtered
                 VectraCard(tone: VectraTheme.cyan, featured: true, padding: 12) {
                     HStack(spacing: 10) {
                         VectraIconWell(symbol: "globe", tint: VectraTheme.cyanLight, backgroundTint: VectraTheme.cyan, size: 34)
@@ -780,14 +891,14 @@ struct StoreView: View {
                                 VectraSectionLabel("Страна")
                                 Spacer()
                                 if allCountries.count > 7 {
-                                    Text("\(allCountries.count) стран")
+                                    Text(query.isEmpty ? countryCountLabel(allCountries.count) : countryCountLabel(filtered.count))
                                         .font(VectraTheme.ui(10.5, weight: .medium))
                                         .foregroundStyle(VectraTheme.textMuted)
                                 }
                             }
                             if allCountries.count > 10 {
                                 TextField("Поиск страны…", text: $store.countryQuery)
-                                    .vectraField()
+                                    .vectraField(mono: false)
                                     .onChange(of: store.countryQuery) { newVal in
                                         let q = newVal.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
                                         if !q.isEmpty, let first = allCountries.first(where: { $0.lowercased().contains(q) }) {
@@ -795,11 +906,56 @@ struct StoreView: View {
                                         }
                                     }
                             }
-                            Picker("Страна", selection: $store.selectedCountry) {
-                                ForEach(countries, id: \.self) { Text($0).tag($0) }
+                            if filtered.isEmpty {
+                                HStack(spacing: 6) {
+                                    Image(systemName: "magnifyingglass")
+                                        .font(.system(size: 11.5, weight: .medium))
+                                        .foregroundStyle(VectraTheme.textMuted)
+                                    Text("Ничего не найдено")
+                                        .font(VectraTheme.ui(12, weight: .medium))
+                                        .foregroundStyle(VectraTheme.textMuted)
+                                    Spacer()
+                                }
+                                .padding(.horizontal, 10)
+                                .frame(maxWidth: .infinity, minHeight: 34)
+                                .background(VectraTheme.bgDeep, in: RoundedRectangle(cornerRadius: VectraTheme.radiusMd, style: .continuous))
+                                .overlay(RoundedRectangle(cornerRadius: VectraTheme.radiusMd, style: .continuous).strokeBorder(VectraTheme.borderMuted, lineWidth: 1))
+                            } else {
+                                let displayCountry = filtered.contains(store.selectedCountry) ? store.selectedCountry : (filtered.first ?? store.selectedCountry)
+                                Menu {
+                                    ForEach(filtered, id: \.self) { country in
+                                        Button {
+                                            store.selectedCountry = country
+                                        } label: {
+                                            if country == store.selectedCountry {
+                                                Label(country, systemImage: "checkmark")
+                                            } else {
+                                                Text(country)
+                                            }
+                                        }
+                                    }
+                                } label: {
+                                    HStack(spacing: 8) {
+                                        Text(displayCountry)
+                                            .font(VectraTheme.ui(12.5, weight: .semibold))
+                                            .foregroundStyle(VectraTheme.textStrong)
+                                            .lineLimit(1)
+                                        Spacer(minLength: 4)
+                                        Image(systemName: "chevron.up.chevron.down")
+                                            .font(.system(size: 10.5, weight: .semibold))
+                                            .foregroundStyle(VectraTheme.cyanLight)
+                                    }
+                                    .padding(.horizontal, 10)
+                                    .frame(maxWidth: .infinity, minHeight: 34)
+                                    .background(VectraTheme.bgDeep, in: RoundedRectangle(cornerRadius: VectraTheme.radiusMd, style: .continuous))
+                                    .overlay(RoundedRectangle(cornerRadius: VectraTheme.radiusMd, style: .continuous).strokeBorder(VectraTheme.border, lineWidth: 1))
+                                    .contentShape(Rectangle())
+                                }
+                                .menuStyle(.button)
+                                .buttonStyle(.plain)
+                                .menuIndicator(.hidden)
+                                .accessibilityLabel("Выбор страны: \(displayCountry)")
                             }
-                            .labelsHidden()
-                            .frame(maxWidth: .infinity, alignment: .leading)
                         }
                         VStack(alignment: .leading, spacing: 6) {
                             VectraSectionLabel("Срок")
@@ -824,6 +980,7 @@ struct StoreView: View {
                 .vectraAppear(index: 1, trigger: screenKey)
                 let priceHint = store.priceLabel(for: "proxy", variantKey: "\(store.selectedMonths)").map { " · \($0)" } ?? ""
                 orderButton(available: prod?.available == true,
+                            disabled: filtered.isEmpty,
                             title: prod?.available == true ? "Оплатить\(priceHint)" : "Оплатить · Скоро") {
                     store.createOrder([
                         "productId": "proxy",
@@ -904,7 +1061,7 @@ struct StoreView: View {
                         }
                         Spacer()
                         Toggle("Добавить личный IP", isOn: $store.includePersonalIP)
-                            .labelsHidden().toggleStyle(.switch).controlSize(.small)
+                            .labelsHidden().toggleStyle(VectraToggleStyle())
                     }
                 }
                 .vectraAppear(index: 1, trigger: screenKey)
@@ -948,9 +1105,21 @@ struct StoreView: View {
                                 let tint: Color = item.kind == "claude_account" ? VectraTheme.warningLight : VectraTheme.cyanLight
                                 let bgTint: Color = item.kind == "claude_account" ? VectraTheme.warning : VectraTheme.cyan
                                 let protoBadge = item.kind == "proxy" ? item.activeProtocol.uppercased() : ""
-                                let sub = item.expiresAt.map { "До \($0)" } ?? "Активно"
+                                let expState = classifyExpiry(item.expiresAt)
+                                let subInfo: (text: String, color: Color) = {
+                                    switch expState {
+                                    case .active:
+                                        return (item.expiresAt.map { "До \($0)" } ?? "Активно", VectraTheme.textMuted)
+                                    case .expiringSoon(let days):
+                                        return (item.expiresAt.map { "Истекает \($0) · \(days) дн." } ?? "Истекает через \(days) дн.", VectraTheme.warningLight)
+                                    case .graceExpired:
+                                        return (item.expiresAt.map { "Истёк \($0) · можно продлить" } ?? "Истёк · можно продлить", VectraTheme.warningLight)
+                                    case .fullyExpired:
+                                        return (item.expiresAt.map { "Срок истёк \($0)" } ?? "Срок истёк", VectraTheme.dangerText)
+                                    }
+                                }()
                                 storeRow(icon: icon, tint: tint, bgTint: bgTint, title: item.title,
-                                         subtitle: sub, trailing: protoBadge) {
+                                         subtitle: subInfo.text, subtitleColor: subInfo.color, trailing: protoBadge) {
                                     store.screen = "item:" + item.id
                                 }
                             }
@@ -961,7 +1130,17 @@ struct StoreView: View {
             } else if let current = store.screen, current.hasPrefix("item:"),
                       let item = store.purchases.first(where: { "item:" + $0.id == current }) {
                 let parts = parseProxyLineParts(item.proxyLine)
+                let expState = classifyExpiry(item.expiresAt)
+                let isExpired = expState.isExpired
+                let isFullyExpired = expState.isFullyExpired
                 let expiryNotice = expiryNoticeText(item.expiresAt)
+                let shown = store.revealedPasswordId == item.id
+                let hasPrecedingCredentials = !(item.cardNumber?.isEmpty ?? true)
+                    || !(item.cardExp?.isEmpty ?? true)
+                    || !(item.cardCvc?.isEmpty ?? true)
+                    || !(item.billingAddress?.isEmpty ?? true)
+                    || !(item.accountEmail?.isEmpty ?? true)
+                    || !(item.accountPass?.isEmpty ?? true)
                 HStack(spacing: 8) {
                     Text(item.title)
                         .font(VectraTheme.ui(15.5, weight: .bold))
@@ -1000,181 +1179,70 @@ struct StoreView: View {
                             VectraDivider()
                         }
                         if let cvc = item.cardCvc, !cvc.isEmpty {
-                            copyRow(label: "CVC", value: cvc, key: "cvc")
-                            VectraDivider()
+                            secretCopyRow(label: "CVC", value: cvc, mask: "•••", key: "cvc", itemId: item.id, shown: shown)
+                            if let addr = item.billingAddress, !addr.isEmpty {
+                                VectraDivider()
+                            }
                         }
                         if let addr = item.billingAddress, !addr.isEmpty {
                             copyRow(label: "Billing Address", value: addr, key: "addr")
                         }
                         if let email = item.accountEmail, !email.isEmpty {
                             copyRow(label: "Почта / Логин", value: email, key: "email")
-                            VectraDivider()
+                            if !(item.accountPass?.isEmpty ?? true) {
+                                VectraDivider()
+                            }
                         }
                         if let pass = item.accountPass, !pass.isEmpty {
-                            let shown = store.revealedPasswordId == item.id
-                            HStack(spacing: 8) {
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text("Пароль")
-                                        .font(VectraTheme.ui(10.5, weight: .medium))
-                                        .foregroundStyle(VectraTheme.textMuted)
-                                    Text(shown ? pass : "••••••••••••")
-                                        .font(VectraTheme.mono(12, weight: .semibold))
-                                        .foregroundStyle(VectraTheme.textStrong)
-                                        .id(shown ? "shown-\(item.id)" : "hidden-\(item.id)")
-                                        .transition(reduceMotion ? .opacity : .opacity.combined(with: .offset(y: 3)))
-                                        .animation(VectraMotion.control, value: shown)
-                                }
-                                Spacer()
-                                Button(shown ? "Скрыть" : "Показать") {
-                                    withAnimation(reduceMotion ? nil : VectraMotion.control) {
-                                        store.revealedPasswordId = shown ? "" : item.id
-                                    }
-                                }
-                                .buttonStyle(VectraNeutralButtonStyle(compact: true))
-                                copyButton(key: "pass", value: pass)
-                            }
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 8)
+                            secretCopyRow(label: "Пароль аккаунта", value: pass, mask: "••••••••••••", key: "pass", itemId: item.id, shown: shown)
                         }
                         if let line = item.proxyLine, !line.isEmpty {
-                            copyRow(label: "Строка прокси (\(item.activeProtocol.uppercased()))", value: line, key: "proxy")
+                            if hasPrecedingCredentials {
+                                VectraDivider()
+                            }
+                            let displayLine = shown ? line : maskedProxyLine(line)
+                            copyRow(label: "Строка прокси (\(item.activeProtocol.uppercased()))", displayValue: displayLine, copyValue: line, key: "proxy")
                             if let p = parts {
                                 VectraDivider()
                                 copyRow(label: "Адрес (Host:Port)", value: p.hostPort, key: "hostport")
                                 VectraDivider()
-                                copyRow(label: "Логин", value: p.username, key: "puser")
+                                copyRow(label: "Логин прокси", value: p.username, key: "puser")
                                 VectraDivider()
-                                copyRow(label: "Пароль", value: p.password, key: "ppass")
+                                secretCopyRow(label: "Пароль прокси", value: p.password, mask: "••••••••••••", key: "ppass", itemId: item.id, shown: shown)
                             }
                         }
                     }
                 }
                 .vectraAppear(index: 0, trigger: screenKey)
 
+                if isExpired, item.kind == "proxy", let oid = item.effectiveOrderId, (item.renewable ?? true) {
+                    manageIPSection(item: item, oid: oid, promoted: true, isFullyExpired: isFullyExpired)
+                        .vectraAppear(index: 1, trigger: screenKey)
+                }
+
                 if let line = item.proxyLine, !line.isEmpty {
-                    let isCommonActive = proxy.isLineActiveAsCommon(line)
-                    VStack(alignment: .leading, spacing: 8) {
-                        Button {
-                            proxy.useAsCommon(line: line, scheme: item.activeProtocol, country: item.country)
-                        } label: {
-                            HStack(spacing: 5) {
-                                if isCommonActive {
-                                    Image(systemName: "checkmark.circle.fill")
-                                        .font(.system(size: 12, weight: .semibold))
-                                }
-                                Text(isCommonActive ? "Подключён как общий" : "Подключить как общий")
-                            }
-                        }
-                        .buttonStyle(VectraPrimaryButtonStyle(fullWidth: true))
-                        .disabled(proxy.busy || isCommonActive)
-
-                        VStack(alignment: .leading, spacing: 5) {
-                            VectraSectionLabel("Или назначить на сервис")
-                            HStack(spacing: 6) {
-                                ForEach(ProxyClient.services, id: \.self) { svc in
-                                    let assigned = proxy.isLineAssigned(line, to: svc)
-                                    Button {
-                                        proxy.useForService(svc, line: line, scheme: item.activeProtocol, country: item.country)
-                                    } label: {
-                                        HStack(spacing: 3) {
-                                            if assigned {
-                                                Image(systemName: "checkmark")
-                                                    .font(.system(size: 9.5, weight: .bold))
-                                            }
-                                            Text("Для \(svc)")
-                                                .lineLimit(1)
-                                                .minimumScaleFactor(0.78)
-                                        }
-                                        .frame(maxWidth: .infinity)
-                                    }
-                                    .buttonStyle(VectraTonalButtonStyle(compact: true, fullWidth: true, positive: assigned))
-                                    .disabled(proxy.busy)
-                                }
-                            }
-                        }
-
-                        if proxy.busy {
-                            HStack(spacing: 6) {
-                                ProgressView().controlSize(.small)
-                                Text(proxy.profileMessage.isEmpty ? proxy.message : proxy.profileMessage)
-                                    .font(VectraTheme.ui(10.5, weight: .medium))
-                                    .foregroundStyle(VectraTheme.cyanLight)
-                                    .fixedSize(horizontal: false, vertical: true)
-                            }
-                        } else if !proxy.profileMessage.isEmpty {
-                            Text(proxy.profileMessage)
-                                .font(VectraTheme.ui(10.5, weight: .medium))
-                                .foregroundStyle(VectraTheme.cyanLight)
-                                .fixedSize(horizontal: false, vertical: true)
-                        } else if !proxy.message.isEmpty {
-                            Text(proxy.message)
-                                .font(VectraTheme.ui(10.5, weight: .regular))
-                                .foregroundStyle(VectraTheme.textMuted)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-                    }
-                    .vectraAppear(index: 1, trigger: screenKey)
+                    connectProxySection(item: item, line: line, demoted: isExpired, disabled: isFullyExpired)
+                        .vectraAppear(index: isExpired ? 2 : 1, trigger: screenKey)
                 }
 
-                if item.kind == "proxy", let oid = item.effectiveOrderId, (item.renewable ?? true) {
-                    let nextProto = item.activeProtocol == "socks5" ? "http" : "socks5"
-                    VectraCard(padding: 10) {
-                        VStack(alignment: .leading, spacing: 8) {
-                            VectraSectionLabel("Управление этим IP")
-                            HStack(spacing: 8) {
-                                Button("Продлить +1 мес") {
-                                    store.createOrder([
-                                        "productId": "proxy_renew",
-                                        "renewOrderId": oid,
-                                        "months": 1
-                                    ])
-                                }
-                                .buttonStyle(VectraTonalButtonStyle(compact: false, positive: false))
-                                .disabled(store.busy)
-                                .frame(maxWidth: .infinity)
-
-                                Button("Продлить +3 мес") {
-                                    store.createOrder([
-                                        "productId": "proxy_renew",
-                                        "renewOrderId": oid,
-                                        "months": 3
-                                    ])
-                                }
-                                .buttonStyle(VectraTonalButtonStyle(compact: false, positive: false))
-                                .disabled(store.busy)
-                                .frame(maxWidth: .infinity)
-                            }
-                            Button(store.switchingProtocol
-                                   ? "Переключаем…"
-                                   : "Переключить на \(nextProto.uppercased())") {
-                                let oldLine = item.proxyLine ?? ""
-                                store.switchProtocol(for: item, to: nextProto) { updated in
-                                    if let newLine = updated.proxyLine, !newLine.isEmpty {
-                                        let wasCommon = !oldLine.isEmpty && proxy.isLineActiveAsCommon(oldLine)
-                                        let activeSvcs = oldLine.isEmpty ? [] : ProxyClient.services.filter { proxy.isLineAssigned(oldLine, to: $0) }
-                                        if wasCommon {
-                                            proxy.useAsCommon(line: newLine, scheme: updated.activeProtocol, country: updated.country ?? item.country)
-                                        } else if let firstSvc = activeSvcs.first {
-                                            proxy.useForService(firstSvc, line: newLine, scheme: updated.activeProtocol, country: updated.country ?? item.country)
-                                        }
-                                    }
-                                }
-                            }
-                            .buttonStyle(VectraNeutralButtonStyle(compact: false))
-                            .disabled(store.switchingProtocol)
-                            .frame(maxWidth: .infinity)
-                            Text("Продление сохраняет текущий IP. Смена протокола доступна 1 раз в месяц.")
-                                .font(VectraTheme.ui(10.5, weight: .regular))
-                                .foregroundStyle(VectraTheme.textMuted)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-                    }
-                    .vectraAppear(index: 2, trigger: screenKey)
+                if !isExpired, item.kind == "proxy", let oid = item.effectiveOrderId, (item.renewable ?? true) {
+                    manageIPSection(item: item, oid: oid, promoted: false, isFullyExpired: false)
+                        .vectraAppear(index: 2, trigger: screenKey)
                 }
 
-                Text(item.expiresAt.map { "Действует до \($0) · Хранится в зашифрованном хранилище." } ?? "Хранится локально в зашифрованном хранилище.")
+                let footerText: String = {
+                    guard let exp = item.expiresAt, !exp.isEmpty else {
+                        return "Хранится локально в зашифрованном хранилище."
+                    }
+                    if isExpired {
+                        return "Срок истёк \(exp) · Хранится в зашифрованном хранилище."
+                    }
+                    return "Действует до \(exp) · Хранится в зашифрованном хранилище."
+                }()
+                Text(footerText)
                     .font(VectraTheme.ui(10.5, weight: .regular))
                     .foregroundStyle(VectraTheme.textMuted)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             if !store.statusMessage.isEmpty {
                 Text(store.statusMessage)
@@ -1188,7 +1256,7 @@ struct StoreView: View {
                         Button("Открыть оплату") {
                             store.openPendingPayment()
                         }
-                        .buttonStyle(VectraTonalButtonStyle(compact: true, fullWidth: true))
+                        .buttonStyle(VectraPrimaryButtonStyle(compact: true, fullWidth: true))
                     }
                     Button("Отменить") {
                         store.cancelPendingOrder()
@@ -1199,6 +1267,140 @@ struct StoreView: View {
         }
         .onAppear {
             store.resumePendingOrderIfNeeded()
+        }
+    }
+
+    @ViewBuilder
+    private func connectProxySection(item: StorePurchased, line: String, demoted: Bool, disabled: Bool) -> some View {
+        let isCommonActive = proxy.isLineActiveAsCommon(line)
+        let connectTitle: String = {
+            if item.kind == "proxy" {
+                return isCommonActive ? "Подключён как общий" : "Подключить как общий"
+            }
+            return isCommonActive ? "Прокси подключён как общий" : "Подключить прокси как общий"
+        }()
+        VStack(alignment: .leading, spacing: 8) {
+            let connectBtn = Button {
+                proxy.useAsCommon(line: line, scheme: item.activeProtocol, country: item.country)
+            } label: {
+                HStack(spacing: 5) {
+                    if isCommonActive {
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(.system(size: 12, weight: .semibold))
+                    }
+                    Text(connectTitle)
+                }
+            }
+            .disabled(proxy.busy || isCommonActive || disabled)
+
+            if demoted {
+                connectBtn.buttonStyle(VectraNeutralButtonStyle(fullWidth: true))
+            } else {
+                connectBtn.buttonStyle(VectraPrimaryButtonStyle(fullWidth: true))
+            }
+
+            VStack(alignment: .leading, spacing: 5) {
+                VectraSectionLabel("Или назначить на сервис")
+                HStack(spacing: 6) {
+                    ForEach(ProxyClient.services, id: \.self) { svc in
+                        let assigned = proxy.isLineAssigned(line, to: svc)
+                        Button {
+                            proxy.useForService(svc, line: line, scheme: item.activeProtocol, country: item.country)
+                        } label: {
+                            HStack(spacing: 3) {
+                                if assigned {
+                                    Image(systemName: "checkmark")
+                                        .font(.system(size: 9.5, weight: .bold))
+                                }
+                                Text("Для \(svc)")
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.78)
+                            }
+                            .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(VectraTonalButtonStyle(compact: true, fullWidth: true, positive: assigned))
+                        .disabled(proxy.busy || disabled)
+                    }
+                }
+            }
+
+            if proxy.busy {
+                HStack(spacing: 6) {
+                    ProgressView().controlSize(.small)
+                    Text(proxy.profileMessage.isEmpty ? proxy.message : proxy.profileMessage)
+                        .font(VectraTheme.ui(10.5, weight: .medium))
+                        .foregroundStyle(VectraTheme.cyanLight)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            } else if !proxy.profileMessage.isEmpty {
+                Text(proxy.profileMessage)
+                    .font(VectraTheme.ui(10.5, weight: .medium))
+                    .foregroundStyle(VectraTheme.cyanLight)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else if !proxy.message.isEmpty {
+                Text(proxy.message)
+                    .font(VectraTheme.ui(10.5, weight: .regular))
+                    .foregroundStyle(VectraTheme.textMuted)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func manageIPSection(item: StorePurchased, oid: String, promoted: Bool, isFullyExpired: Bool) -> some View {
+        let nextProto = item.activeProtocol == "socks5" ? "http" : "socks5"
+        VectraCard(tone: promoted ? VectraTheme.cyan : nil, padding: 10) {
+            VStack(alignment: .leading, spacing: 8) {
+                VectraSectionLabel("Управление этим IP")
+                HStack(spacing: 8) {
+                    let renew1 = Button("Продлить +1 мес") {
+                        store.createOrder([
+                            "productId": "proxy_renew",
+                            "renewOrderId": oid,
+                            "months": 1
+                        ])
+                    }
+                    .disabled(store.busy || store.isAwaitingPayment)
+
+                    let renew3 = Button("Продлить +3 мес") {
+                        store.createOrder([
+                            "productId": "proxy_renew",
+                            "renewOrderId": oid,
+                            "months": 3
+                        ])
+                    }
+                    .disabled(store.busy || store.isAwaitingPayment)
+
+                    if promoted {
+                        renew1.buttonStyle(VectraPrimaryButtonStyle(compact: false, fullWidth: true))
+                        renew3.buttonStyle(VectraTonalButtonStyle(compact: false, fullWidth: true, positive: false))
+                    } else {
+                        renew1.buttonStyle(VectraTonalButtonStyle(compact: false, fullWidth: true, positive: false))
+                        renew3.buttonStyle(VectraTonalButtonStyle(compact: false, fullWidth: true, positive: false))
+                    }
+                }
+                Button(store.switchingProtocol
+                       ? "Переключаем…"
+                       : "Переключить на \(nextProto.uppercased())") {
+                    let oldLine = item.proxyLine ?? ""
+                    store.switchProtocol(for: item, to: nextProto) { updated in
+                        if let newLine = updated.proxyLine, !newLine.isEmpty {
+                            proxy.replaceEndpoint(
+                                oldLine: oldLine,
+                                newLine: newLine,
+                                scheme: updated.activeProtocol,
+                                country: updated.country ?? item.country
+                            )
+                        }
+                    }
+                }
+                .buttonStyle(VectraNeutralButtonStyle(compact: false, fullWidth: true))
+                .disabled(store.switchingProtocol || proxy.busy || isFullyExpired)
+                Text("Продление сохраняет текущий IP. Смена протокола доступна 1 раз в месяц.")
+                    .font(VectraTheme.ui(10.5, weight: .regular))
+                    .foregroundStyle(VectraTheme.textMuted)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
     }
 
@@ -1217,11 +1419,12 @@ struct StoreView: View {
                             .foregroundStyle(VectraTheme.textMuted)
                     }
                     Spacer(minLength: 4)
-                    Button(store.syncing ? "…" : "Синхр.") {
+                    Button(store.syncing ? "…" : "Обновить") {
                         store.syncVectraPurchases(silent: false)
                     }
                     .buttonStyle(VectraTonalButtonStyle(compact: true, positive: false))
                     .disabled(store.syncing)
+                    .accessibilityLabel("Обновить покупки Vectra ID")
                     Button("Выйти") {
                         store.logoutVectra()
                     }
@@ -1262,6 +1465,7 @@ struct StoreView: View {
     }
 
     private func storeRow(icon: String, tint: Color, bgTint: Color, title: String, subtitle: String,
+                          subtitleColor: Color = VectraTheme.textMuted,
                           trailing: String = "", action: @escaping () -> Void) -> some View {
         VectraInteractiveRow(action: action) { hovered in
             HStack(spacing: 10) {
@@ -1271,8 +1475,8 @@ struct StoreView: View {
                         .font(VectraTheme.ui(13, weight: .semibold))
                         .foregroundStyle(VectraTheme.textStrong)
                     Text(subtitle)
-                        .font(VectraTheme.ui(11, weight: .regular))
-                        .foregroundStyle(VectraTheme.textMuted)
+                        .font(VectraTheme.ui(11, weight: subtitleColor == VectraTheme.textMuted ? .regular : .medium))
+                        .foregroundStyle(subtitleColor)
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 Spacer(minLength: 6)
@@ -1296,24 +1500,57 @@ struct StoreView: View {
     }
 
     private func copyRow(label: String, value: String, key: String) -> some View {
+        copyRow(label: label, displayValue: value, copyValue: value, key: key)
+    }
+
+    private func copyRow(label: String, displayValue: String, copyValue: String, key: String) -> some View {
         HStack(spacing: 8) {
             VStack(alignment: .leading, spacing: 2) {
                 Text(label)
                     .font(VectraTheme.ui(10.5, weight: .medium))
                     .foregroundStyle(VectraTheme.textMuted)
-                Text(value)
+                Text(displayValue)
                     .font(VectraTheme.mono(12, weight: .semibold))
                     .foregroundStyle(VectraTheme.textStrong)
                     .lineLimit(1)
+                    .truncationMode(.middle)
             }
             Spacer()
-            copyButton(key: key, value: value)
+            copyButton(key: key, value: copyValue, label: label)
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 8)
     }
 
-    private func copyButton(key: String, value: String) -> some View {
+    private func secretCopyRow(label: String, value: String, mask: String, key: String, itemId: String, shown: Bool) -> some View {
+        HStack(spacing: 8) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(label)
+                    .font(VectraTheme.ui(10.5, weight: .medium))
+                    .foregroundStyle(VectraTheme.textMuted)
+                Text(shown ? value : mask)
+                    .font(VectraTheme.mono(12, weight: .semibold))
+                    .foregroundStyle(VectraTheme.textStrong)
+                    .lineLimit(1)
+                    .id(shown ? "shown-\(key)-\(itemId)" : "hidden-\(key)-\(itemId)")
+                    .transition(reduceMotion ? .opacity : .opacity.combined(with: .offset(y: 3)))
+                    .animation(VectraMotion.control, value: shown)
+            }
+            Spacer()
+            Button(shown ? "Скрыть" : "Показать") {
+                withAnimation(reduceMotion ? nil : VectraMotion.control) {
+                    store.revealedPasswordId = shown ? "" : itemId
+                }
+            }
+            .buttonStyle(VectraNeutralButtonStyle(compact: true))
+            .accessibilityLabel(shown ? "Скрыть \(label)" : "Показать \(label)")
+            copyButton(key: key, value: value, label: label)
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 8)
+    }
+
+    private func copyButton(key: String, value: String, label: String = "") -> some View {
         let copied = store.copiedKey == key
         return Button {
             withAnimation(reduceMotion ? nil : VectraMotion.pop) {
@@ -1330,16 +1567,17 @@ struct StoreView: View {
             }
         }
         .buttonStyle(VectraTonalButtonStyle(compact: true, positive: copied))
+        .accessibilityLabel(label.isEmpty ? "Копировать" : "Копировать \(label)")
     }
 
-    private func orderButton(available: Bool, title: String, action: @escaping () -> Void) -> some View {
+    private func orderButton(available: Bool, disabled: Bool = false, title: String, action: @escaping () -> Void) -> some View {
         if available {
             return AnyView(
                 Button(action: action) {
                     Text(title)
                 }
                 .buttonStyle(VectraPrimaryButtonStyle(fullWidth: true))
-                .disabled(store.busy)
+                .disabled(store.busy || store.isAwaitingPayment || disabled)
             )
         }
         return AnyView(

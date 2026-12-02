@@ -13,6 +13,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"slices"
@@ -64,9 +65,33 @@ type proxySpec struct {
 	Port                         int
 }
 
+func isSelfLoopProxy(host string, port int) bool {
+	trimmed := strings.ToLower(strings.TrimSuffix(strings.Trim(host, "[]"), "."))
+	if port == 39178 {
+		if trimmed == "localhost" || strings.HasSuffix(trimmed, ".localhost") {
+			return true
+		}
+		if addr, err := netip.ParseAddr(trimmed); err == nil {
+			u := addr.Unmap()
+			if u.IsLoopback() || u.IsUnspecified() {
+				return true
+			}
+		}
+	}
+	if port == 443 {
+		if addr, err := netip.ParseAddr(trimmed); err == nil {
+			u := addr.Unmap()
+			if u == netip.MustParseAddr(ingressIP) || u.IsUnspecified() {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (s proxySpec) endpoint() string { return net.JoinHostPort(s.Host, strconv.Itoa(s.Port)) }
 func (s proxySpec) valid() bool {
-	return (s.Scheme == "http" || s.Scheme == "https" || s.Scheme == "socks5") && s.Host != "" && !strings.ContainsAny(s.Host, " /@?#\r\n\t") && s.Port > 0 && s.Port <= 65535 && !(s.Host == "127.0.0.1" && s.Port == 39178) && len(s.User) <= 255 && len(s.Password) <= 255 && (s.Password == "" || s.User != "")
+	return (s.Scheme == "http" || s.Scheme == "https" || s.Scheme == "socks5") && s.Host != "" && !strings.ContainsAny(s.Host, " /@?#\r\n\t") && s.Port > 0 && s.Port <= 65535 && !isSelfLoopProxy(s.Host, s.Port) && len(s.User) <= 255 && len(s.Password) <= 255 && (s.Password == "" || s.User != "")
 }
 func validHostname(host string) bool {
 	if host == "" {
@@ -168,6 +193,7 @@ func (s proxySpec) tunnel(ctx context.Context, host string) (net.Conn, error) {
 	if !validHostname(host) {
 		return nil, errors.New("invalid host")
 	}
+	host = strings.ToLower(strings.TrimSuffix(host, "."))
 	dial := net.Dialer{Timeout: upstreamDialTimeout}
 	c, e := dial.DialContext(ctx, "tcp", s.endpoint())
 	if e != nil {
@@ -294,6 +320,7 @@ func (s proxySpec) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Destination outside AI route", 403)
 		return
 	}
+	host = strings.ToLower(strings.TrimSuffix(host, "."))
 	if s.gate == nil {
 		s.flows.record(host, "blocked")
 		http.Error(w, "Guard is waiting for a check", http.StatusServiceUnavailable)
@@ -384,10 +411,17 @@ func (s proxySpec) probeClient() *http.Client {
 	return c
 }
 
+const (
+	proxyCheckTimeout         = 16 * time.Second
+	proxyVerifyAttemptTimeout = 7 * time.Second
+)
+
 func verifyProxy(ctx context.Context, s proxySpec) (string, error) {
 	return verifyTargets(ctx, s, targets)
 }
 func verifyTargets(ctx context.Context, s proxySpec, selected []target) (string, error) {
+	vCtx, cancel := context.WithTimeout(ctx, proxyCheckTimeout)
+	defer cancel()
 	c := s.probeClient()
 	defer c.CloseIdleConnections()
 	type observation struct {
@@ -401,9 +435,14 @@ func verifyTargets(ctx context.Context, s proxySpec, selected []target) (string,
 		go func(h string) {
 			defer wg.Done()
 			address := "https://" + h + "/cdn-cgi/trace"
-			b, _, err := get(ctx, c, address)
-			if err != nil && !errors.Is(err, errProxyAuth) && ctx.Err() == nil {
-				b, _, err = get(ctx, c, address)
+			a1, cancel1 := context.WithTimeout(vCtx, proxyVerifyAttemptTimeout)
+			b, _, err := get(a1, c, address)
+			timedOut := a1.Err() != nil
+			cancel1()
+			if err != nil && !timedOut && !errors.Is(err, errProxyAuth) && !isProxyRefusal(err) && vCtx.Err() == nil {
+				a2, cancel2 := context.WithTimeout(vCtx, proxyVerifyAttemptTimeout)
+				b, _, err = get(a2, c, address)
+				cancel2()
 			}
 			if err != nil {
 				exits <- observation{err: err}
@@ -417,9 +456,13 @@ func verifyTargets(ctx context.Context, s proxySpec, selected []target) (string,
 	close(exits)
 	expected := ""
 	var missing, rotating bool
+	var refusalErr error
 	for obs := range exits {
 		if errors.Is(obs.err, errProxyAuth) {
 			return "", errProxyAuth
+		}
+		if obs.err != nil && isProxyRefusal(obs.err) && refusalErr == nil {
+			refusalErr = obs.err
 		}
 		ip := obs.ip
 		if ip == "" {
@@ -430,6 +473,12 @@ func verifyTargets(ctx context.Context, s proxySpec, selected []target) (string,
 			rotating = true
 		}
 		expected = ip
+	}
+	if refusalErr != nil {
+		if strings.Contains(refusalErr.Error(), "SOCKS authentication method") {
+			return "", errors.New("Прокси отклонил метод авторизации SOCKS. Проверьте логин, пароль и протокол.")
+		}
+		return "", fmt.Errorf("Прокси отклонил подключение: %s.", describe(refusalErr))
 	}
 	if rotating {
 		return "", errors.New("Прокси даёт разные IP для сервисов. Выберите статический выход.")
@@ -462,10 +511,12 @@ func proxyCommand(ctx context.Context, mode string) int {
 		return 1
 	}
 	if mode == "proxy-monitor" {
+		monCtx, cancel := context.WithTimeout(ctx, monitorCycleTimeout)
+		defer cancel()
 		probe := s.probeClient()
 		defer probe.CloseIdleConnections()
 		diagnostic := checker{
-			ctx:             ctx,
+			ctx:             monCtx,
 			client:          newClient(),
 			upstream:        probe,
 			viaLocal:        true,
@@ -479,6 +530,8 @@ func proxyCommand(ctx context.Context, mode string) int {
 		return diagnostic.emit()
 	}
 	if mode == "proxy-check" {
+		checkCtx, cancel := context.WithTimeout(ctx, proxyCheckTimeout)
+		defer cancel()
 		var request struct{ CheckService string }
 		if json.Unmarshal(input.Bytes(), &request) != nil {
 			return 1
@@ -495,32 +548,65 @@ func proxyCommand(ctx context.Context, mode string) int {
 				return 1
 			}
 		}
-		var baseline, baselineCountry string
-		for i := 0; i < 3; i++ {
-			var ip string
-			var e error
+		runRound := func(rCtx context.Context) (string, string, error) {
 			if request.CheckService == "Antigravity" {
 				// New connections on each round expose rotating upstream proxies.
 				probe := s.probeClient()
-				row, _, err := measureGoogle(ctx, probe)
+				row, _, err := measureGoogle(rCtx, probe)
 				probe.CloseIdleConnections()
-				ip, e = row.IP, err
-				if err == nil && baselineCountry != "" && baselineCountry != row.Country {
-					e = errors.New("Страна Google меняется между проверками.")
-				}
-				baselineCountry = row.Country
-			} else {
-				ip, e = verifyTargets(ctx, s, selected)
+				return row.IP, row.Country, err
 			}
-			if e != nil {
-				fmt.Println(e)
+			ip, err := verifyTargets(rCtx, s, selected)
+			return ip, "", err
+		}
+		// Run round 1 first so dead/auth-rejected/blackholed proxies fail fast without extra dial fan-out.
+		baseline, baselineCountry, err := runRound(checkCtx)
+		if err != nil {
+			fmt.Println(err)
+			return 1
+		}
+		// Run rounds 2 and 3 concurrently on fresh connections to expose rotating proxies in ~1 extra RTT.
+		type checkRoundResult struct {
+			ip      string
+			country string
+			err     error
+		}
+		roundCtx, cancelRounds := context.WithCancel(checkCtx)
+		defer cancelRounds()
+		results := make([]checkRoundResult, 2)
+		var wg sync.WaitGroup
+		for i := 0; i < 2; i++ {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				ip, country, e := runRound(roundCtx)
+				results[idx] = checkRoundResult{ip: ip, country: country, err: e}
+				if e != nil || ip != baseline || (request.CheckService == "Antigravity" && baselineCountry != "" && baselineCountry != country) {
+					cancelRounds()
+				}
+			}(i)
+		}
+		wg.Wait()
+		var firstErr error
+		for _, r := range results {
+			if r.err != nil {
+				if firstErr == nil || errors.Is(r.err, errProxyAuth) || isProxyRefusal(r.err) || (errors.Is(firstErr, context.Canceled) && !errors.Is(r.err, context.Canceled)) {
+					firstErr = r.err
+				}
+				continue
+			}
+			if request.CheckService == "Antigravity" && baselineCountry != "" && baselineCountry != r.country {
+				fmt.Println("Страна Google меняется между проверками.")
 				return 1
 			}
-			if baseline != "" && ip != baseline {
+			if r.ip != baseline {
 				fmt.Println("Адрес меняется между проверками. Нужен статический прокси.")
 				return 1
 			}
-			baseline = ip
+		}
+		if firstErr != nil {
+			fmt.Println(firstErr)
+			return 1
 		}
 		fmt.Println(baseline)
 		return 0

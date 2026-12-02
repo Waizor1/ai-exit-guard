@@ -50,7 +50,7 @@ type githubAsset struct {
 }
 
 type parsedVersion struct {
-	nums [3]int
+	nums [4]int
 	pre  string
 }
 
@@ -68,7 +68,7 @@ func parseAppVersion(raw string) (parsedVersion, bool) {
 	}
 	var v parsedVersion
 	v.pre = strings.ToLower(strings.TrimSpace(pre))
-	for i := 0; i < 3 && i < len(parts); i++ {
+	for i := 0; i < len(parts); i++ {
 		n, err := strconv.Atoi(parts[i])
 		if err != nil || n < 0 {
 			return parsedVersion{}, false
@@ -78,6 +78,92 @@ func parseAppVersion(raw string) (parsedVersion, bool) {
 	return v, true
 }
 
+func isAllDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func compareNaturalSegment(a, b string) int {
+	ia, ib := 0, 0
+	for ia < len(a) && ib < len(b) {
+		da := a[ia] >= '0' && a[ia] <= '9'
+		db := b[ib] >= '0' && b[ib] <= '9'
+		if da && db {
+			ea, eb := ia, ib
+			for ea < len(a) && a[ea] >= '0' && a[ea] <= '9' {
+				ea++
+			}
+			for eb < len(b) && b[eb] >= '0' && b[eb] <= '9' {
+				eb++
+			}
+			na := strings.TrimLeft(a[ia:ea], "0")
+			nb := strings.TrimLeft(b[ib:eb], "0")
+			if len(na) != len(nb) {
+				if len(na) < len(nb) {
+					return -1
+				}
+				return 1
+			}
+			if c := strings.Compare(na, nb); c != 0 {
+				return c
+			}
+			ia, ib = ea, eb
+			continue
+		}
+		if a[ia] != b[ib] {
+			if a[ia] < b[ib] {
+				return -1
+			}
+			return 1
+		}
+		ia++
+		ib++
+	}
+	if len(a)-ia != len(b)-ib {
+		if len(a)-ia < len(b)-ib {
+			return -1
+		}
+		return 1
+	}
+	return 0
+}
+
+func comparePrerelease(a, b string) int {
+	pa := strings.Split(a, ".")
+	pb := strings.Split(b, ".")
+	n := min(len(pa), len(pb))
+	for i := 0; i < n; i++ {
+		if pa[i] == pb[i] {
+			continue
+		}
+		numA, numB := isAllDigits(pa[i]), isAllDigits(pb[i])
+		switch {
+		case numA && !numB:
+			return -1
+		case !numA && numB:
+			return 1
+		default:
+			if c := compareNaturalSegment(pa[i], pb[i]); c != 0 {
+				return c
+			}
+		}
+	}
+	if len(pa) < len(pb) {
+		return -1
+	}
+	if len(pa) > len(pb) {
+		return 1
+	}
+	return 0
+}
+
 // compareAppVersions returns -1 if a < b, 0 if a == b, +1 if a > b.
 func compareAppVersions(a, b string) int {
 	va, oka := parseAppVersion(a)
@@ -85,7 +171,7 @@ func compareAppVersions(a, b string) int {
 	if !oka || !okb {
 		return strings.Compare(strings.TrimPrefix(a, "v"), strings.TrimPrefix(b, "v"))
 	}
-	for i := 0; i < 3; i++ {
+	for i := 0; i < 4; i++ {
 		if va.nums[i] < vb.nums[i] {
 			return -1
 		}
@@ -102,7 +188,7 @@ func compareAppVersions(a, b string) int {
 	if vb.pre == "" {
 		return -1
 	}
-	return strings.Compare(va.pre, vb.pre)
+	return comparePrerelease(va.pre, vb.pre)
 }
 
 func selectReleaseAsset(assets []githubAsset, goos string) (asset githubAsset, sumsURL string, ok bool) {
@@ -274,11 +360,18 @@ func appUpdateDownloadFile(ctx context.Context, url, dest string) (string, error
 	if err != nil {
 		return "", err
 	}
+	const maxDownloadBytes = 256 << 20
 	h := sha256.New()
-	if _, err := io.Copy(io.MultiWriter(f, h), io.LimitReader(resp.Body, 256<<20)); err != nil {
+	n, err := io.Copy(io.MultiWriter(f, h), io.LimitReader(resp.Body, maxDownloadBytes+1))
+	if err != nil {
 		f.Close()
 		os.Remove(dest)
 		return "", err
+	}
+	if n > maxDownloadBytes {
+		f.Close()
+		os.Remove(dest)
+		return "", errors.New("файл обновления превышает допустимый размер")
 	}
 	if err := f.Close(); err != nil {
 		os.Remove(dest)
@@ -288,8 +381,8 @@ func appUpdateDownloadFile(ctx context.Context, url, dest string) (string, error
 }
 
 func appUpdateVerifySums(ctx context.Context, sumsURL, filename, actualHash string) error {
-	if sumsURL == "" {
-		return nil
+	if strings.TrimSpace(sumsURL) == "" {
+		return errors.New("в релизе отсутствует SHA256SUMS.txt — обновление отменено")
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, sumsURL, nil)
 	if err != nil {
@@ -568,7 +661,8 @@ func extractZipSafeWithLimit(zipPath, destDir string, maxFile, maxTotal int64) e
 		if err != nil {
 			return err
 		}
-		out, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, f.Mode())
+		mode := (f.Mode().Perm() & 0o755) | 0o600
+		out, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, mode)
 		if err != nil {
 			rc.Close()
 			return err

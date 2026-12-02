@@ -6,6 +6,7 @@ pub mod fulfill;
 pub mod fx;
 pub mod payments;
 pub mod pricing;
+pub mod ratelimit;
 pub mod routes;
 pub mod suppliers;
 pub mod worker;
@@ -16,6 +17,7 @@ use crate::db::Db;
 use crate::fulfill::AppState;
 use crate::fx::FxService;
 use crate::payments::PaymentGateways;
+use crate::ratelimit::{BoundedCooldown, BoundedRateLimiter, MAX_RATE_LIMIT_KEYS};
 use crate::suppliers::inventory::InventoryPool;
 use crate::suppliers::ProxySuppliers;
 use anyhow::Result;
@@ -24,6 +26,7 @@ use std::time::Duration;
 pub async fn build_state(cfg: Config) -> Result<AppState> {
     let http = reqwest::Client::builder()
         .user_agent("VectraGuardStore/1.0")
+        .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(5))
         .timeout(Duration::from_secs(25))
         .build()?;
@@ -44,5 +47,21 @@ pub async fn build_state(cfg: Config) -> Result<AppState> {
         suppliers,
         inventory,
         payments,
+        order_rate_limiter: BoundedRateLimiter::new(
+            Duration::from_secs(3600),
+            20,
+            MAX_RATE_LIMIT_KEYS,
+        ),
+        auth_rate_limiter: BoundedRateLimiter::new(
+            Duration::from_secs(3600),
+            20,
+            MAX_RATE_LIMIT_KEYS,
+        ),
+        diag_rate_limiter: BoundedRateLimiter::new(
+            Duration::from_secs(3600),
+            15,
+            MAX_RATE_LIMIT_KEYS,
+        ),
+        payment_poll_cooldown: BoundedCooldown::new(Duration::from_secs(4), MAX_RATE_LIMIT_KEYS),
     })
 }

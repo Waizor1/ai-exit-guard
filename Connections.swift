@@ -10,7 +10,7 @@ struct ConnectionRow:Decodable, Identifiable {
         switch Route {
         case "guard": return "Через Guard"
         case "outside": return "Возможен прямой выход"
-        default: return "Подключено к Guard"
+        default: return "Через Guard"
         }
     }
 
@@ -113,9 +113,13 @@ struct ConnectionReport: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .frame(height: height)
             } else {
+                let sortedApps = groups.keys.sorted()
                 ScrollView {
                     VStack(alignment: .leading, spacing: 12) {
-                        ForEach(groups.keys.sorted(), id: \.self) { app in
+                        ForEach(Array(sortedApps.enumerated()), id: \.element) { idx, app in
+                            if idx > 0 {
+                                Rectangle().fill(VectraConnPalette.borderMuted).frame(height: 1)
+                            }
                             VStack(alignment: .leading, spacing: 6) {
                                 Text(app)
                                     .font(.system(size: 13, weight: .semibold))
@@ -148,7 +152,6 @@ struct ConnectionReport: View {
                                     .background(VectraConnPalette.rowFill, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
                                 }
                             }
-                            Rectangle().fill(VectraConnPalette.borderMuted).frame(height: 1)
                         }
                     }.padding(.vertical, 4).padding(.trailing, 12)
                     .frame(maxWidth: .infinity, alignment: .leading)

@@ -128,6 +128,9 @@ func TestDoTResolverFailsOverCachesAndRefusesLocal(t *testing.T) {
 	if !ready || label != "test-dot" {
 		t.Fatalf("expected healthy test-dot upstream, got ready=%v label=%q", ready, label)
 	}
+	if ranked := r.ranked.Load(); ranked == nil || len(*ranked) != 2 || (*ranked)[0].label != "test-dot" || (*ranked)[1].label != "bad-dot" {
+		t.Fatalf("expected ranked list [test-dot, bad-dot] preserving unranked fallback, got %+v", ranked)
+	}
 
 	// Build a query for example.com IN A.
 	q := []byte{

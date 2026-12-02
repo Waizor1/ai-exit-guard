@@ -24,11 +24,21 @@ func TestCompareAppVersions(t *testing.T) {
 		{"1.14.14-beta", "1.15.0-beta", -1},
 		{"1.15.0", "1.14.14", 1},
 		{"1.15.1", "1.15.0", 1},
+		{"1.15.0.1", "1.15.0.2", -1},
+		{"1.15.0.2", "1.15.0.1", 1},
+		{"1.15.0.0", "1.15.0", 0},
+		{"1.15.0-beta.2", "1.15.0-beta.10", -1},
+		{"1.15.0-beta.10", "1.15.0-beta.2", 1},
+		{"1.15.0-rc2", "1.15.0-rc10", -1},
+		{"1.15.0-beta", "1.15.0-beta.1", -1},
 	}
 	for _, c := range cases {
 		if got := compareAppVersions(c.a, c.b); got != c.want {
 			t.Errorf("compareAppVersions(%q, %q) = %d, want %d", c.a, c.b, got, c.want)
 		}
+	}
+	if _, ok := parseAppVersion("1.2.3.bad"); ok {
+		t.Fatal("invalid 4th version component accepted")
 	}
 }
 
@@ -98,6 +108,9 @@ func TestAppUpdateVerifySumsFailClosed(t *testing.T) {
 	if err := appUpdateVerifySums(ctx, "http://127.0.0.1:1/unreachable", "AI Exit Guard.dmg", validHash); err == nil {
 		t.Fatal("expected unreachable SHA256SUMS.txt to fail closed")
 	}
+	if err := appUpdateVerifySums(ctx, "", "AI Exit Guard.dmg", validHash); err == nil {
+		t.Fatal("expected empty sumsURL to fail closed")
+	}
 }
 
 func TestSelectBestReleaseSkipsPrereleaseAndDraft(t *testing.T) {
@@ -160,6 +173,44 @@ func TestExtractZipSafeCapsTotalSize(t *testing.T) {
 	}
 	if err := extractZipSafeWithLimit(zipPath, filepath.Join(tmp, "out-ok"), 8192, 16384); err != nil {
 		t.Fatalf("expected archive within limit to extract: %v", err)
+	}
+
+	// Verify dangerous zip file modes (setuid/world-writable or 0000) are masked cleanly.
+	modeZip := filepath.Join(tmp, "modes.zip")
+	mf, err := os.Create(modeZip)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mzw := zip.NewWriter(mf)
+	for name, mode := range map[string]os.FileMode{
+		"suid.bin": os.ModeSetuid | 0o777,
+		"zero.txt": 0o000,
+	} {
+		hdr := &zip.FileHeader{Name: name}
+		hdr.SetMode(mode)
+		w, err := mzw.CreateHeader(hdr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = w.Write([]byte("ok"))
+	}
+	if err := mzw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	mf.Close()
+	modeOut := filepath.Join(tmp, "out-modes")
+	if err := extractZipSafeWithLimit(modeZip, modeOut, 8192, 16384); err != nil {
+		t.Fatalf("mode zip extract failed: %v", err)
+	}
+	if fi, err := os.Stat(filepath.Join(modeOut, "suid.bin")); err != nil {
+		t.Fatal(err)
+	} else if fi.Mode()&os.ModeSetuid != 0 || fi.Mode().Perm()&0o022 != 0 || fi.Mode().Perm()&0o600 != 0o600 {
+		t.Fatalf("suid.bin unsafe mode: %v", fi.Mode())
+	}
+	if fi, err := os.Stat(filepath.Join(modeOut, "zero.txt")); err != nil {
+		t.Fatal(err)
+	} else if fi.Mode().Perm()&0o600 != 0o600 {
+		t.Fatalf("zero.txt unreadable mode: %v", fi.Mode())
 	}
 }
 

@@ -17,7 +17,8 @@
 use crate::countries;
 use crate::crypto::{generate_token_id, sha256_hex};
 use crate::db::{is_expired_iso, GuardUserTokenRow};
-use crate::fulfill::{AppState, StorePurchased};
+use crate::fulfill::{format_expiry_short, AppState, StorePurchased};
+use crate::ratelimit::client_ip_bucket_with_trusted;
 use crate::suppliers::ProxyCredentials;
 use axum::{
     extract::{Path, State},
@@ -28,7 +29,7 @@ use axum::{
 use serde::Deserialize;
 use serde_json::json;
 use std::collections::HashSet;
-use tracing::info;
+use tracing::{error, info};
 
 const AUTH_SESSION_TTL_SECS: i64 = 600;
 
@@ -57,16 +58,26 @@ fn require_bearer_raw(headers: &HeaderMap) -> Option<String> {
         .map(str::to_string)
 }
 
-pub async fn start_auth(State(state): State<AppState>) -> impl IntoResponse {
+pub async fn start_auth(State(state): State<AppState>, headers: HeaderMap) -> impl IntoResponse {
+    if !state.cfg.dry_run {
+        let bucket = client_ip_bucket_with_trusted(&headers, &state.cfg.trusted_proxy_ips);
+        if !state.auth_rate_limiter.check_and_record(&bucket) {
+            return (
+                StatusCode::TOO_MANY_REQUESTS,
+                Json(json!({"error": "too_many_requests"})),
+            );
+        }
+    }
     let session_id = generate_token_id("gauth");
     if let Err(e) = state
         .db
         .create_auth_session(&session_id, AUTH_SESSION_TTL_SECS)
         .await
     {
+        error!(error = %e, "failed to create Guard auth session");
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({"error": e.to_string()})),
+            Json(json!({"error": "internal_error"})),
         );
     }
     let base = state
@@ -97,6 +108,21 @@ pub async fn poll_auth(
         );
     };
 
+    // Always enforce expiration FIRST so an expired session (even if previously approved) can NEVER be consumed!
+    if is_expired_iso(&sess.expires_at) {
+        return (
+            StatusCode::OK,
+            Json(json!({"state": "expired", "detail": "Время входа истекло. Начните заново."})),
+        );
+    }
+
+    if sess.status == "consumed" {
+        return (
+            StatusCode::OK,
+            Json(json!({"state": "expired", "detail": "Сессия входа уже использована."})),
+        );
+    }
+
     if sess.status == "approved" {
         if let Ok(Some((uid, display_name))) =
             state.db.consume_approved_auth_session(&session_id).await
@@ -108,9 +134,10 @@ pub async fn poll_auth(
                 .create_user_token(&token_hash, uid, &display_name)
                 .await
             {
+                error!(vectra_user_id = uid, error = %e, "failed to create Guard user token");
                 return (
                     StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(json!({"state": "error", "detail": e.to_string()})),
+                    Json(json!({"state": "error", "detail": "Не удалось завершить вход. Попробуйте ещё раз."})),
                 );
             }
             info!(vectra_user_id = uid, "minted Guard Vectra ID device token");
@@ -124,19 +151,9 @@ pub async fn poll_auth(
                 })),
             );
         }
-    }
-
-    if sess.status == "consumed" {
         return (
             StatusCode::OK,
-            Json(json!({"state": "expired", "detail": "Сессия входа уже использована."})),
-        );
-    }
-
-    if is_expired_iso(&sess.expires_at) {
-        return (
-            StatusCode::OK,
-            Json(json!({"state": "expired", "detail": "Время входа истекло. Начните заново."})),
+            Json(json!({"state": "expired", "detail": "Сессия входа истекла или уже использована."})),
         );
     }
 
@@ -302,11 +319,4 @@ pub async fn list_my_purchases(
             "items": items
         })),
     )
-}
-
-fn format_expiry_short(raw: &str) -> String {
-    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(raw) {
-        return dt.format("%d.%m.%Y").to_string();
-    }
-    raw.chars().take(10).collect()
 }

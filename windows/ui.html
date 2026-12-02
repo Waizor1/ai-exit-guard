@@ -1285,6 +1285,38 @@
     margin-top: 2px;
     line-height: 1.35;
   }
+  .tech-row {
+    min-height: 24px;
+    align-items: flex-start;
+  }
+  .tech-label {
+    margin: 0;
+    flex: 0 0 auto;
+    max-width: 45%;
+  }
+  .tech-val {
+    font-size: 12px;
+    font-variant-numeric: tabular-nums;
+    min-width: 0;
+    flex: 1;
+    text-align: right;
+    overflow-wrap: anywhere;
+    word-break: break-word;
+  }
+  .tech-val.mono { font-family: var(--font-mono); }
+  .row.clickable:focus-visible,
+  .u-proxy-row.clickable:focus-visible,
+  .btn:focus-visible,
+  .back-btn:focus-visible,
+  .store-pill:focus-visible,
+  .icon-btn:focus-visible,
+  .switch:focus-visible,
+  .inline-text-link:focus-visible,
+  .seg button:focus-visible,
+  .check-row input[type="checkbox"]:focus-visible {
+    outline: 2px solid var(--cyan);
+    outline-offset: 2px;
+  }
 
   /* Keyframes */
   @keyframes vp-slide-forward {
@@ -1395,6 +1427,7 @@ let ui = {
   svcManualOpen: {},
   svcManualScheme: {},
   svcManualLine: {},
+  svcManualPendingSeq: {},
   serviceProxySearch: '',
   proxyListSearch: ''
 };
@@ -1461,16 +1494,48 @@ function isSignedInAuth(s) {
   return Boolean(s.storeAuth.signedIn);
 }
 
+function isValidPortJs(p) {
+  if (!/^\d+$/.test(String(p || ''))) return false;
+  const n = Number(p);
+  return Number.isInteger(n) && n >= 1 && n <= 65535;
+}
+
+function looksLikeHostPortJs(s) {
+  const t = String(s || '').trim().replace(/\/+$/, '');
+  if (!t) return false;
+  if (t.startsWith('[')) {
+    const m6 = /^\[([^\]]+)\]:(\d+)$/.exec(t);
+    return Boolean(m6 && isValidPortJs(m6[2]));
+  }
+  const m4 = /^([^:@/\s?#\\]+):(\d+)$/.exec(t);
+  return Boolean(m4 && isValidPortJs(m4[2]));
+}
+
 function extractHostPortJs(raw) {
   let s = String(raw || '').trim();
   if (!s) return '';
   const idx = s.indexOf('://');
   if (idx >= 0) s = s.slice(idx + 3);
+  s = s.replace(/\/+$/, '');
+  if (!s) return '';
   const at = s.lastIndexOf('@');
-  if (at >= 0 && at + 1 < s.length) return s.slice(at + 1).trim();
-  if (!s.startsWith('[')) {
-    const parts = s.split(':');
-    if (parts.length === 4 && /^\d+$/.test(parts[1])) return parts[0] + ':' + parts[1];
+  if (at >= 0 && at + 1 < s.length) {
+    const afterAt = s.slice(at + 1).trim().replace(/\/+$/, '');
+    if (looksLikeHostPortJs(afterAt)) return afterAt;
+  }
+  if (s.startsWith('[')) {
+    const m6 = /^(\[[^\]]+\]:\d+)/.exec(s);
+    if (m6 && isValidPortJs(m6[1].slice(m6[1].lastIndexOf(':') + 1))) return m6[1];
+    return s;
+  }
+  const parts = s.split(':');
+  if (parts.length >= 2 && parts[0].indexOf('@') === -1 && isValidPortJs(parts[1])) {
+    if (parts.length === 2 || parts.length >= 4) {
+      return parts[0] + ':' + parts[1];
+    }
+  }
+  if (at >= 0 && at + 1 < s.length) {
+    return s.slice(at + 1).trim().replace(/\/+$/, '');
   }
   return s;
 }
@@ -1483,10 +1548,23 @@ function extractHostOnlyJs(raw) {
     return close > 1 ? hp.slice(1, close) : hp;
   }
   const colon = hp.lastIndexOf(':');
-  if (colon > 0 && /^\d+$/.test(hp.slice(colon + 1))) {
+  if (colon > 0 && isValidPortJs(hp.slice(colon + 1))) {
     return hp.slice(0, colon);
   }
   return hp;
+}
+
+function isProxyQuickBuyAvailable() {
+  const p = storeProd('proxy');
+  if (!p) return !(Array.isArray(state && state.storeProducts) && state.storeProducts.length > 0);
+  return Boolean(p.available);
+}
+
+function wasSchemeStripped(prevVal, nextVal) {
+  if (typeof prevVal !== 'string' || typeof nextVal !== 'string') return false;
+  const m = /^(https?|socks5h?):\/\/(.*)$/i.exec(prevVal.trim());
+  if (!m) return false;
+  return m[2] === nextVal;
 }
 
 function formatLatencyMs(ms) {
@@ -1608,7 +1686,8 @@ function formatPrecheckSummary(res, busy, focusService) {
       if (f.status === 'warn') {
         return { tone: 'warn', text: '! Есть замечание' + latSuffix, title: f.reason || '' };
       }
-      return { tone: 'bad', text: '✕ Недоступен', title: f.reason || '' };
+      const rText = f.reason ? (f.reason.charAt(0).toUpperCase() + f.reason.slice(1)) : 'Недоступен';
+      return { tone: 'bad', text: '✕ ' + rText, title: f.reason || '' };
     }
     if (res.status === 'error') {
       return { tone: 'bad', text: '✕ Недоступен', title: res.detail || '' };
@@ -1631,6 +1710,12 @@ function formatPrecheckSummary(res, busy, focusService) {
       return { tone: 'ok', text: '✓ Все сервисы' + latSuffix, title: '' };
     }
     if (okCount === 0) {
+      const rawReason = res.detail || (entries.find(e => e.info.reason) || { info: { reason: '' } }).info.reason || '';
+      if (rawReason) {
+        const capReason = rawReason.charAt(0).toUpperCase() + rawReason.slice(1);
+        const ccSuffix = (res.country && rawReason.toLowerCase().indexOf('страна') >= 0) ? (' (' + res.country + ')') : '';
+        return { tone: 'bad', text: '✕ ' + capReason + ccSuffix, title: rawReason };
+      }
       return { tone: 'bad', text: '✕ Недоступен' + latSuffix, title: res.detail || '' };
     }
     const okParts = entries.filter(e => e.info.ok).map(e => e.name + ' ✓');
@@ -1812,6 +1897,9 @@ function renderHome(heroPop) {
   const hasSavedProxies = savedProxies.length > 0;
   const signedIn = isSignedInAuth(state);
   const authBusy = Boolean(state.storeAuth && state.storeAuth.busy);
+  const hasPendingOrder = Boolean(state.storePendingOrderId);
+  const checkoutDisabled = Boolean(state.storeBusy || hasPendingOrder);
+  const proxyQuickBuyAvail = isProxyQuickBuyAvailable();
   const pProxy = storeProd('proxy');
   const homePriceHint = variantPriceHint(pProxy, [String(ui.storeMonths), ui.storeMonths + 'm']);
   const heroIcon = state.verdictIcon === 'globe' ? ICONS.globe
@@ -1842,7 +1930,7 @@ function renderHome(heroPop) {
       : ((connected || hasCommon) ? `<span class="route-tag">Общий прокси</span>` : '');
     return `
       ${idx > 0 ? '<div class="divider tight"></div>' : ''}
-      <div class="row clickable" data-open-service="${esc(s.name)}">
+      <div class="row clickable" role="button" tabindex="0" data-open-service="${esc(s.name)}">
         <span class="sq ${m.cls}">${m.icon}</span>
         <div class="row-main">
           <div class="row-title-line">
@@ -1872,7 +1960,7 @@ function renderHome(heroPop) {
     </div>
   ` : '';
 
-  const pendingOrderHtml = state.storePendingOrderId ? `
+  const pendingOrderHtml = hasPendingOrder ? `
     <div class="card vectra compact stagger-item is-scanning" style="--i:0">
       <div class="row" style="gap:8px;padding:4px 5px">
         <span class="pulse-dot"></span>
@@ -1880,7 +1968,7 @@ function renderHome(heroPop) {
           <div class="row-title">Ждём подтверждения оплаты…</div>
           ${state.storeStatus && state.storeStatus !== 'Ждём подтверждения оплаты…' ? `<div class="row-sub">${esc(state.storeStatus)}</div>` : ''}
         </div>
-        ${state.storePendingPaymentUrl ? `<button type="button" class="btn tonal btn-pill-26" data-action="open-pending-payment">Открыть оплату</button>` : ''}
+        ${state.storePendingPaymentUrl ? `<button type="button" class="btn primary btn-pill-26" data-action="open-pending-payment">Открыть оплату</button>` : ''}
         <button type="button" class="btn btn-pill-26" data-action="cancel-store-order">Отменить</button>
       </div>
     </div>
@@ -1895,7 +1983,7 @@ function renderHome(heroPop) {
       : 'Guard только предупреждает о риске.');
   const protectionRowHtml = `
     <div class="divider"></div>
-    <div class="row ${state.protectionEnabled ? 'clickable' : ''}" ${state.protectionEnabled ? 'data-action="toggle-protection"' : ''}>
+    <div class="row">
       <div class="row-main">
         <div class="row-title">Защита по IP</div>
         <div class="row-sub">${esc(protectionSub)}</div>
@@ -1924,7 +2012,7 @@ function renderHome(heroPop) {
     const manageLabel = savedProxies.length > 1 ? ('Все прокси (' + savedProxies.length + ')') : 'Управление';
     proxySectionHtml = `
       <div class="card stagger-item" style="--i:2">
-        <div class="row clickable" data-nav="proxy">
+        <div class="row clickable" role="button" tabindex="0" data-nav="proxy">
           <span class="sq cyan">${ICONS.globe}</span>
           <div class="row-main">
             <div class="row-title">Прокси</div>
@@ -1946,14 +2034,14 @@ function renderHome(heroPop) {
           <button type="button" class="btn btn-h32" data-nav="proxy">${esc(manageLabel)}</button>
           <button type="button" class="btn btn-h32" data-action="open-proxy">Добавить</button>
         </div>
-        ${state.storeStatus && !state.storePendingOrderId ? `<div class="row-sub" style="margin-top:6px;color:var(--cyan-light)">${esc(state.storeStatus)}</div>` : ''}
+        ${state.storeStatus && !hasPendingOrder ? `<div class="row-sub" style="margin-top:6px;color:var(--cyan-light)">${esc(state.storeStatus)}</div>` : ''}
         ${protectionRowHtml}
       </div>
     `;
   } else if (unconfigured) {
     proxySectionHtml = `
       <div class="card vectra stagger-item" style="--i:2">
-        <div class="row clickable" data-nav="proxy">
+        <div class="row clickable" role="button" tabindex="0" data-nav="proxy">
           <span class="sq cyan">${ICONS.globe}</span>
           <div class="row-main">
             <div class="row-title">Прокси</div>
@@ -1963,12 +2051,14 @@ function renderHome(heroPop) {
             <span class="chev">${ICONS.chev}</span>
           </div>
         </div>
-        <div class="summary-inline-row">
-          <span class="summary-inline-meta">${esc(ui.storeCountry)} · ${ui.storeMonths} мес</span>
-          <button type="button" class="inline-text-link" data-open-store="proxy">Изменить</button>
-        </div>
-        <button type="button" class="btn primary full btn-h36" data-home-quick-buy="1" ${state.storeBusy ? 'disabled' : ''}>${state.storeBusy ? 'Создаём заказ…' : ('Купить чистый IP' + esc(homePriceHint))}</button>
-        ${state.storeStatus && !state.storePendingOrderId ? `<div class="row-sub" style="margin-top:6px;color:var(--cyan-light)">${esc(state.storeStatus)}</div>` : ''}
+        ${!hasPendingOrder ? `
+          <div class="summary-inline-row">
+            <span class="summary-inline-meta">${esc(ui.storeCountry)} · ${ui.storeMonths} мес</span>
+            <button type="button" class="inline-text-link" data-open-store="proxy">Изменить</button>
+          </div>
+          <button type="button" class="btn primary full btn-h36" data-home-quick-buy="1" ${checkoutDisabled || !proxyQuickBuyAvail ? 'disabled' : ''}>${state.storeBusy ? 'Создаём заказ…' : (!proxyQuickBuyAvail ? 'Купить чистый IP · Скоро' : ('Купить чистый IP' + esc(homePriceHint)))}</button>
+        ` : ''}
+        ${state.storeStatus && !hasPendingOrder ? `<div class="row-sub" style="margin-top:6px;color:var(--cyan-light)">${esc(state.storeStatus)}</div>` : ''}
         <div class="${!signedIn ? 'action-row-2' : 'action-row-1'}" style="margin-top:8px">
           <button type="button" class="btn btn-h32" data-action="open-proxy">Свой прокси</button>
           ${!signedIn ? `<button type="button" class="btn btn-h32" data-action="vectra-login" ${authBusy ? 'disabled' : ''}>${authBusy ? 'Вход в браузере…' : 'Войти · Vectra ID'}</button>` : ''}
@@ -1992,7 +2082,7 @@ function renderHome(heroPop) {
       : '';
     proxySectionHtml = `
       <div class="card stagger-item" style="--i:2">
-        <div class="row clickable" data-nav="proxy">
+        <div class="row clickable" role="button" tabindex="0" data-nav="proxy">
           <span class="sq cyan">${ICONS.globe}</span>
           <div class="row-main">
             <div class="row-title-line">
@@ -2036,7 +2126,7 @@ function renderHome(heroPop) {
       ${proxySectionHtml}
 
       <div class="card compact stagger-item" style="--i:3">
-        <div class="row clickable" data-nav="connections">
+        <div class="row clickable" role="button" tabindex="0" data-nav="connections">
           <span class="sq cyan">${ICONS.arrows}</span>
           <div class="row-main"><div class="row-title">Активные подключения</div></div>
           <span class="chev">${ICONS.chev}</span>
@@ -2106,7 +2196,7 @@ function renderProxySlot(slot, idx, isPrimary, staggerIdx) {
       <div class="btn-row">
         <div class="btn-group">
           ${!slot.byField ? `<button type="button" class="btn tonal btn-h32" data-action="paste-proxy" data-idx="${idx}" ${locked ? 'disabled' : ''}>Вставить</button>` : ''}
-          <button type="button" class="btn btn-h32" data-precheck-slot="${idx}" ${pcBusy || !hasVal ? 'disabled' : ''}>${pcBusy ? '<span class="mini-spin"></span> Проверяем…' : 'Проверить'}</button>
+          <button type="button" class="btn btn-h32" data-precheck-slot="${idx}" aria-label="${pcBusy ? ('Проверяем прокси — ' + esc(slot.name)) : ('Проверить прокси — ' + esc(slot.name))}" ${pcBusy || !hasVal ? 'disabled' : ''}>${pcBusy ? '<span class="mini-spin"></span> Проверяем…' : 'Проверить'}</button>
         </div>
         ${isPrimary ? `
           <button type="button" class="btn ${state.relayActive ? 'danger-ghost' : 'primary'} btn-h32" data-action="toggle-connect" ${state.startEnabled ? '' : 'disabled'}>${esc(state.startText)}</button>
@@ -2156,7 +2246,7 @@ function renderProxyPage() {
               ${item.expiresAt ? proxyExpiryBadge(item.expiresAt) : ''}
             </div>
             <div class="u-proxy-actions">
-              <button type="button" class="btn btn-pill-26" data-action="precheck-saved" data-precheck-id="${esc(item.id)}" ${pcBusy ? 'disabled' : ''}>${pcBusy ? '<span class="mini-spin"></span>' : 'Тест'}</button>
+              <button type="button" class="btn btn-pill-26" data-action="precheck-saved" data-precheck-id="${esc(item.id)}" aria-label="${pcBusy ? ('Проверяем прокси ' + esc(mainLabel)) : ('Проверить прокси ' + esc(mainLabel))}" ${pcBusy ? 'disabled' : ''}>${pcBusy ? '<span class="mini-spin"></span>' : 'Тест'}</button>
               ${isActiveNow
                 ? `<button type="button" class="btn btn-pill-26 is-connected" disabled>Подключён</button>`
                 : `<button type="button" class="btn btn-pill-26 tonal" data-action="use-saved" data-id="${esc(item.id)}" data-connect="1">Подключить</button>`}
@@ -2169,7 +2259,7 @@ function renderProxyPage() {
   return {
     header: renderHeader(false, 'Общий прокси'),
     body: `
-      ${state.inputFeedback ? `<div class="feedback stagger-item" style="--i:0">${esc(state.inputFeedback)}</div>` : ''}
+      ${state.inputFeedback ? `<div class="feedback stagger-item" role="alert" style="--i:0">${esc(state.inputFeedback)}</div>` : ''}
       ${slots[0] ? renderProxySlot(slots[0], 0, true, 0) : ''}
 
       ${saved.length > 0 ? `
@@ -2192,7 +2282,7 @@ function renderProxyPage() {
       ` : ''}
 
       <div class="card compact stagger-item" style="--i:2">
-        <div class="row clickable" data-open-store="proxy">
+        <div class="row clickable" role="button" tabindex="0" data-open-store="proxy">
           <span class="sq cyan">${ICONS.globe}</span>
           <div class="row-main">
             <div class="row-title">Купить чистый прокси</div>
@@ -2203,7 +2293,7 @@ function renderProxyPage() {
       </div>
 
       <div class="card compact stagger-item" style="--i:3">
-        <div class="row clickable" data-action="toggle-routes">
+        <div class="row clickable" role="button" tabindex="0" aria-expanded="${state.showRouteOptions ? 'true' : 'false'}" data-action="toggle-routes">
           <span class="sq slate">${ICONS.sliders}</span>
           <div class="row-main">
             <div class="row-title">Отдельные прокси</div>
@@ -2218,8 +2308,8 @@ function renderProxyPage() {
           ${slots.slice(1).map((s, i) => renderProxySlot(s, i + 1, false, 0)).join('')}
           <div class="card">
             <label class="check-row">
-              <input type="checkbox" data-action="toggle-mismatch" ${state.allowMismatch ? 'checked' : ''} ${state.inputsEnabled ? '' : 'disabled'}>
-              Разрешить разные страны Google и IPinfo для Antigravity
+              <input type="checkbox" data-toggle-mismatch ${state.allowMismatch ? 'checked' : ''} ${state.inputsEnabled ? '' : 'disabled'}>
+              Разрешить разные страны Google и геолокации IP для Antigravity
             </label>
           </div>
         </div>
@@ -2278,7 +2368,7 @@ function renderSettings() {
             <div class="row-title">Запуск при входе</div>
             <div class="row-sub">Автоматически запускать Guard вместе с Windows</div>
           </div>
-          <button class="switch ${state.autostart ? 'on' : ''}" role="switch" aria-checked="${state.autostart ? 'true' : 'false'}" data-action="toggle-autostart"></button>
+          <button type="button" class="switch ${state.autostart ? 'on' : ''}" role="switch" aria-checked="${state.autostart ? 'true' : 'false'}" aria-label="Запуск при входе" data-action="toggle-autostart"></button>
         </div>
         <div class="divider"></div>
         <div class="row">
@@ -2320,7 +2410,7 @@ function renderDiagnosticsCard() {
       <div class="feedback ok" style="margin-top:8px">
         <div class="row" style="min-height:22px;gap:8px">
           <span style="flex:1">Отчёт отправлен · код <span class="diag-code selectable">${esc(d.reportId)}</span></span>
-          <button class="btn tonal sm ${ui.diagCodeCopied ? 'copied' : ''}" data-action="copy-diag-code" data-text="${esc(d.reportId)}">${ui.diagCodeCopied ? 'Скопировано' : 'Копировать код'}</button>
+          <button type="button" class="btn tonal sm ${ui.diagCodeCopied ? 'copied' : ''}" data-action="copy-diag-code" data-text="${esc(d.reportId)}" aria-label="Копировать код отчёта">${ui.diagCodeCopied ? 'Скопировано' : 'Копировать код'}</button>
         </div>
         <div class="row-sub" style="color:var(--teal-light);opacity:0.9;margin-top:4px">Передайте этот код в поддержку — вся диагностика уже у нас.</div>
       </div>
@@ -2346,10 +2436,10 @@ function renderDiagnosticsCard() {
       </div>
       <div class="btn-row">
         <div class="btn-group">
-          <button class="btn tonal sm ${ui.reportCopied ? 'copied' : ''}" data-action="diag-copy" ${busy ? 'disabled' : ''}>${ui.reportCopied ? 'Скопировано' : 'Скопировать'}</button>
-          <button class="btn sm" data-action="diag-save" ${busy ? 'disabled' : ''}>В файл</button>
+          <button type="button" class="btn tonal sm ${ui.reportCopied ? 'copied' : ''}" data-action="diag-copy" aria-label="Скопировать диагностический отчёт" ${busy ? 'disabled' : ''}>${ui.reportCopied ? 'Скопировано' : 'Скопировать'}</button>
+          <button type="button" class="btn sm" data-action="diag-save" ${busy ? 'disabled' : ''}>В файл</button>
         </div>
-        <button class="btn primary sm" data-action="diag-send" ${busy ? 'disabled' : ''}>${busy ? 'Отправляем…' : 'Отправить отчёт'}</button>
+        <button type="button" class="btn primary sm" data-action="diag-send" ${busy ? 'disabled' : ''}>${busy ? 'Отправляем…' : 'Отправить отчёт'}</button>
       </div>
       ${resultHtml}
     </div>
@@ -2360,19 +2450,69 @@ function storeProd(id) {
   return (state && state.storeProducts || []).find(p => p.id === id) || null;
 }
 
+function safeDecodeURIComponent(s) {
+  try {
+    return decodeURIComponent(s);
+  } catch (_) {
+    return s;
+  }
+}
+
 function parseProxyParts(raw) {
   if (!raw) return null;
-  const m = /^(socks5|https?):\/\/([^:@]+):([^@]+)@([^/\s]+)$/i.exec(String(raw).trim());
+  const s = String(raw).trim();
+  const m = /^(socks5h?|https?):\/\/(.+)$/i.exec(s);
   if (!m) return null;
-  return { proto: m[1].toUpperCase(), user: m[2], pass: m[3], hostPort: m[4] };
+  let proto = m[1].toUpperCase();
+  if (proto === 'SOCKS5H') proto = 'SOCKS5';
+  let rest = m[2].trim();
+  if (!rest || /\s/.test(rest)) return null;
+  rest = rest.replace(/\/+$/, '');
+  if (!rest) return null;
+  let user = '';
+  let pass = '';
+  let hostPort = rest;
+  const at = rest.lastIndexOf('@');
+  if (at >= 0) {
+    const userInfo = rest.slice(0, at);
+    hostPort = rest.slice(at + 1);
+    const colon = userInfo.indexOf(':');
+    if (colon >= 0) {
+      user = safeDecodeURIComponent(userInfo.slice(0, colon));
+      pass = safeDecodeURIComponent(userInfo.slice(colon + 1));
+    } else {
+      user = safeDecodeURIComponent(userInfo);
+    }
+  }
+  hostPort = hostPort.replace(/\/+$/, '');
+  if (!hostPort || !looksLikeHostPortJs(hostPort)) return null;
+  return { proto, user, pass, hostPort };
+}
+
+function maskProxyLine(raw, parts) {
+  if (!raw) return '';
+  if (parts && (parts.user || parts.pass)) {
+    return parts.proto.toLowerCase() + '://••••:••••@' + parts.hostPort;
+  }
+  const s = String(raw).trim();
+  const at = s.lastIndexOf('@');
+  if (at >= 0) {
+    const schemeIdx = s.indexOf('://');
+    const prefix = schemeIdx >= 0 ? s.slice(0, schemeIdx + 3) : '';
+    return prefix + '••••:••••@' + s.slice(at + 1);
+  }
+  return s;
 }
 
 function proxyExpiryBadge(raw) {
   if (!raw) return '';
-  let d = new Date(raw);
-  if (Number.isNaN(d.getTime())) {
-    const m = /^(\d{2})\.(\d{2})\.(\d{4})$/.exec(String(raw).trim());
-    if (m) d = new Date(`${m[3]}-${m[2]}-${m[1]}T23:59:59Z`);
+  const str = String(raw).trim();
+  let d;
+  const m = /^(\d{2})\.(\d{2})\.(\d{4})$/.exec(str);
+  if (m) {
+    d = new Date(`${m[3]}-${m[2]}-${m[1]}T23:59:59Z`);
+  } else {
+    d = new Date(str);
   }
   if (Number.isNaN(d.getTime())) return '';
   const diff = d.getTime() - Date.now();
@@ -2402,8 +2542,8 @@ function renderVectraAuthCard() {
             <div class="row-title">${esc(auth.displayName || 'Vectra ID')}</div>
             <div class="row-sub">Vectra ID подключён · покупки синхронизированы</div>
           </div>
-          <button class="btn tonal sm" data-store-auth="sync" ${auth.syncing ? 'disabled' : ''}>${auth.syncing ? '…' : 'Синхр.'}</button>
-          <button class="btn sm" data-store-auth="logout">Выйти</button>
+          <button type="button" class="btn tonal sm" data-store-auth="sync" aria-label="${auth.syncing ? 'Обновляем покупки…' : 'Обновить покупки'}" ${auth.syncing ? 'disabled' : ''}>${auth.syncing ? '…' : 'Обновить'}</button>
+          <button type="button" class="btn sm" data-store-auth="logout">Выйти</button>
         </div>
       </div>
     `;
@@ -2416,7 +2556,7 @@ function renderVectraAuthCard() {
           <div class="row-title">Vectra ID</div>
           <div class="row-sub">Восстановление покупок после переустановки</div>
         </div>
-        <button class="btn tonal sm" data-store-auth="start" ${auth.busy ? 'disabled' : ''}>${auth.busy ? 'Ждём…' : 'Войти'}</button>
+        <button type="button" class="btn tonal sm" data-store-auth="start" ${auth.busy ? 'disabled' : ''}>${auth.busy ? 'Ждём…' : 'Войти'}</button>
       </div>
     </div>
   `;
@@ -2433,7 +2573,7 @@ function renderStore() {
       ${renderVectraAuthCard()}
       <div class="card stagger-item" style="--i:1">
         <div class="card-label">Каталог Vectra</div>
-        <div class="row clickable" data-open-store="proxy">
+        <div class="row clickable" role="button" tabindex="0" data-open-store="proxy">
           <span class="sq cyan">${ICONS.globe}</span>
           <div class="row-main">
             <div class="row-title">Чистый прокси</div>
@@ -2443,7 +2583,7 @@ function renderStore() {
           <span class="chev">${ICONS.chev}</span>
         </div>
         <div class="divider tight"></div>
-        <div class="row clickable" data-open-store="card">
+        <div class="row clickable" role="button" tabindex="0" data-open-store="card">
           <span class="sq cyan">${ICONS.card}</span>
           <div class="row-main">
             <div class="row-title">Карта Vectra Pay</div>
@@ -2453,7 +2593,7 @@ function renderStore() {
           <span class="chev">${ICONS.chev}</span>
         </div>
         <div class="divider tight"></div>
-        <div class="row clickable" data-open-store="claude">
+        <div class="row clickable" role="button" tabindex="0" data-open-store="claude">
           <span class="sq amber">${ICONS.sparkle}</span>
           <div class="row-main">
             <div class="row-title">Аккаунт Claude</div>
@@ -2465,7 +2605,7 @@ function renderStore() {
       </div>
 
       <div class="card compact stagger-item" style="--i:1">
-        <div class="row clickable" data-open-store="purchases">
+        <div class="row clickable" role="button" tabindex="0" data-open-store="purchases">
           <span class="sq green">${ICONS.bagCheck}</span>
           <div class="row-main">
             <div class="row-title">Мои покупки</div>
@@ -2483,6 +2623,8 @@ function renderStoreDetail() {
   const kind = state.storeDetail || ui.storeDetail || 'proxy';
   let title = 'Магазин';
   let body = '';
+  const hasPendingOrder = Boolean(state.storePendingOrderId);
+  const checkoutDisabled = Boolean(state.storeBusy || hasPendingOrder);
   const statusHtml = state.storeStatus
     ? `<div class="row-sub" style="margin:6px 2px 0;color:var(--cyan-light)">${esc(state.storeStatus)}</div>`
     : '';
@@ -2508,7 +2650,7 @@ function renderStoreDetail() {
     const monthBtns = monthsList.map(m => {
       const mLabel = m === 1 ? '1 мес' : (m + ' мес');
       const mPrice = lookupRubPrice(prod, [String(m), m + 'm']);
-      return `<button type="button" class="${ui.storeMonths === m ? 'active' : ''}" data-store-months="${m}">${esc(mLabel)}${mPrice ? ' · ' + esc(mPrice) : ''}</button>`;
+      return `<button type="button" class="${ui.storeMonths === m ? 'active' : ''}" data-store-months="${esc(m)}">${esc(mLabel)}${mPrice ? ' · ' + esc(mPrice) : ''}</button>`;
     });
     const protoBtns = [
       `<button type="button" class="${ui.storeProtocol === 'socks5' ? 'active' : ''}" data-store-proto="socks5">SOCKS5</button>`,
@@ -2543,21 +2685,24 @@ function renderStoreDetail() {
           ${renderSegmented('store-proto', protoBtns, ui.storeProtocol === 'http' ? 1 : 0, 'cols-2', 'margin:0')}
         </div>
         ${avail
-          ? `<button class="btn primary full" data-store-pay="proxy" ${state.storeBusy || filteredCountries.length === 0 ? 'disabled' : ''}>Оплатить${esc(priceHint)}</button>`
-          : `<button class="btn soon" disabled>Оплатить · Скоро</button>`}
+          ? `<button type="button" class="btn primary full" data-store-pay="proxy" ${checkoutDisabled || filteredCountries.length === 0 ? 'disabled' : ''}>${hasPendingOrder ? 'Ожидает оплаты…' : (state.storeBusy ? 'Создаём заказ…' : ('Оплатить' + esc(priceHint)))}</button>`
+          : `<button type="button" class="btn soon" disabled>Оплатить · Скоро</button>`}
         ${statusHtml}
         <div class="row-sub" style="margin:0">После оплаты прокси сам добавится в Guard и подключится.</div>
       </div>
     `;
   } else if (kind === 'card') {
     const prod = storeProd('vectra_card');
-    const amounts = (prod && Array.isArray(prod.amountsUsd) && prod.amountsUsd.length > 0) ? prod.amountsUsd : [20, 100, 200];
+    const rawAmounts = (prod && Array.isArray(prod.amountsUsd) && prod.amountsUsd.length > 0)
+      ? prod.amountsUsd.map(Number).filter(n => Number.isFinite(n) && n > 0)
+      : [20, 100, 200];
+    const amounts = rawAmounts.length > 0 ? rawAmounts : [20, 100, 200];
     if (!amounts.includes(ui.storeAmount)) ui.storeAmount = amounts[0];
     const avail = Boolean(prod && prod.available);
     const priceHint = variantPriceHint(prod, [String(ui.storeAmount), '$' + ui.storeAmount]);
     title = 'Карта Vectra Pay';
     const amtBtns = amounts.map(a =>
-      `<button type="button" class="${ui.storeAmount === a ? 'active' : ''}" data-store-amount="${a}">$${a}</button>`
+      `<button type="button" class="${ui.storeAmount === a ? 'active' : ''}" data-store-amount="${esc(a)}">$${esc(a)}</button>`
     );
     body = `
       <div class="card vectra stagger-item" style="--i:0">
@@ -2575,8 +2720,8 @@ function renderStoreDetail() {
           ${renderSegmented('store-amount', amtBtns, Math.max(0, amounts.indexOf(ui.storeAmount)), '', 'margin:0')}
         </div>
         ${avail
-          ? `<button class="btn primary full" data-store-pay="vectra_card" ${state.storeBusy ? 'disabled' : ''}>Выпустить карту${esc(priceHint)}</button>`
-          : `<button class="btn soon" disabled>Выпустить карту · Скоро</button>`}
+          ? `<button type="button" class="btn primary full" data-store-pay="vectra_card" ${checkoutDisabled ? 'disabled' : ''}>${hasPendingOrder ? 'Ожидает оплаты…' : (state.storeBusy ? 'Создаём заказ…' : ('Выпустить карту' + esc(priceHint)))}</button>`
+          : `<button type="button" class="btn soon" disabled>Выпустить карту · Скоро</button>`}
         ${statusHtml}
         <div class="row-sub" style="margin:0">Карта появится в «Мои покупки» с копированием в 1 клик.</div>
       </div>
@@ -2605,8 +2750,8 @@ function renderStoreDetail() {
           Добавить личный IP (привяжется к Claude автоматически)
         </label>
         ${avail
-          ? `<button class="btn primary full" data-store-pay="claude_account" ${state.storeBusy ? 'disabled' : ''}>Оплатить${esc(priceHint)}</button>`
-          : `<button class="btn soon" disabled>Оплатить · Скоро</button>`}
+          ? `<button type="button" class="btn primary full" data-store-pay="claude_account" ${checkoutDisabled ? 'disabled' : ''}>${hasPendingOrder ? 'Ожидает оплаты…' : (state.storeBusy ? 'Создаём заказ…' : ('Оплатить' + esc(priceHint)))}</button>`
+          : `<button type="button" class="btn soon" disabled>Оплатить · Скоро</button>`}
         ${statusHtml}
         <div class="row-sub" style="margin:0">Логин, пароль и почта сохранятся в «Мои покупки».</div>
       </div>
@@ -2624,16 +2769,35 @@ function renderStoreDetail() {
         </div>
       ` : list.map((item, idx) => {
         const parts = parseProxyParts(item.proxyLine);
-        const curProto = (parts && parts.proto === 'HTTP') ? 'http' : 'socks5';
+        const curProto = parts ? parts.proto.toLowerCase() : 'socks5';
         const nextProto = curProto === 'socks5' ? 'http' : 'socks5';
         const effOid = item.orderId || (item.id && String(item.id).startsWith('ord_') ? item.id : '');
         const canManage = item.kind === 'proxy' && Boolean(effOid) && item.renewable !== false;
         const effBind = item.bindService || (item.kind === 'claude_account' ? 'Claude' : '');
         const secretKey = String(item.id || idx);
-        const isRevealed = Boolean(ui.revealedSecrets[secretKey]);
-        const secretLabel = item.accountPass ? 'Пароль' : (parts && parts.pass ? 'Пароль прокси' : (item.cardCvc ? 'CVC' : ''));
-        const secretPlain = item.accountPass || (parts && parts.pass) || item.cardCvc || '';
-        const secretMasked = item.cardCvc && !item.accountPass && !(parts && parts.pass) ? '•••' : '••••••••';
+        const secretRows = [];
+        if (item.cardCvc) {
+          secretRows.push({ key: secretKey + ':cvc', label: 'CVC', plain: item.cardCvc, masked: '•••' });
+        }
+        if (item.accountPass) {
+          secretRows.push({ key: secretKey + ':accountPass', label: 'Пароль аккаунта', plain: item.accountPass, masked: '••••••••' });
+        }
+        if (parts && parts.pass) {
+          secretRows.push({ key: secretKey + ':proxyPass', label: 'Пароль прокси', plain: parts.pass, masked: '••••••••' });
+        }
+        if (item.proxyLine && ((parts && (parts.user || parts.pass)) || String(item.proxyLine).indexOf('@') !== -1)) {
+          secretRows.push({ key: secretKey + ':proxyLine', label: 'Строка прокси', plain: item.proxyLine, masked: maskProxyLine(item.proxyLine, parts) });
+        }
+        const secretRowsHtml = secretRows.map(sr => {
+          const rev = Boolean(ui.revealedSecrets[sr.key]);
+          return `
+            <div class="secret-row">
+              <span class="row-sub" style="margin:0;flex-shrink:0">${esc(sr.label)}:</span>
+              <span class="secret-val ${rev ? 'selectable' : ''}">${esc(rev ? sr.plain : sr.masked)}</span>
+              <button type="button" class="btn sm" data-toggle-secret="${esc(sr.key)}" aria-label="${esc((rev ? 'Скрыть ' : 'Показать ') + sr.label)}">${rev ? 'Скрыть' : 'Показать'}</button>
+            </div>
+          `;
+        }).join('');
         const pPcKey = 'purchase:' + secretKey;
         const pEpKey = parts ? (parts.proto.toLowerCase() + '|' + parts.hostPort.toLowerCase()) : '';
         const pPcKeys = [pPcKey];
@@ -2644,28 +2808,22 @@ function renderStoreDetail() {
         <div class="card stack-gap stagger-item" style="--i:${Math.min(idx + 1, 5)}">
           <div class="row" style="justify-content:space-between;align-items:center">
             <div class="row-title">${esc(item.title || 'Покупка')}</div>
-            ${item.kind === 'proxy' ? `<span class="badge-count">${curProto.toUpperCase()}</span>` : ''}
+            ${item.kind === 'proxy' ? `<span class="badge-count">${esc(curProto.toUpperCase())}</span>` : ''}
           </div>
           ${item.expiresAt ? `<div class="row-sub" style="margin:0">До ${esc(item.expiresAt)}</div>` : ''}
           ${proxyExpiryBadge(item.expiresAt)}
-          ${secretPlain ? `
-            <div class="secret-row">
-              <span class="row-sub" style="margin:0">${esc(secretLabel)}:</span>
-              <span class="secret-val ${isRevealed ? 'selectable' : ''}">${esc(isRevealed ? secretPlain : secretMasked)}</span>
-              <button class="btn sm" data-toggle-secret="${esc(secretKey)}">${isRevealed ? 'Скрыть' : 'Показать'}</button>
-            </div>
-          ` : ''}
+          ${secretRowsHtml}
           <div class="btn-group" style="flex-wrap:wrap;gap:6px">
-            ${item.cardNumber ? `<button class="btn tonal sm ${ui.copiedTextKey === item.id + ':num' ? 'copied' : ''}" data-action="copy-text" data-copy-key="${esc(item.id + ':num')}" data-text="${esc(item.cardNumber)}">${ui.copiedTextKey === item.id + ':num' ? 'Скопировано' : 'Номер карты'}</button>` : ''}
-            ${item.cardExp ? `<button class="btn tonal sm ${ui.copiedTextKey === item.id + ':exp' ? 'copied' : ''}" data-action="copy-text" data-copy-key="${esc(item.id + ':exp')}" data-text="${esc(item.cardExp)}">${ui.copiedTextKey === item.id + ':exp' ? 'Скопировано' : 'Срок (' + esc(item.cardExp) + ')'}</button>` : ''}
-            ${item.cardCvc ? `<button class="btn tonal sm ${ui.copiedTextKey === item.id + ':cvc' ? 'copied' : ''}" data-action="copy-text" data-copy-key="${esc(item.id + ':cvc')}" data-text="${esc(item.cardCvc)}">${ui.copiedTextKey === item.id + ':cvc' ? 'Скопировано' : 'CVC'}</button>` : ''}
-            ${item.billingAddress ? `<button class="btn tonal sm ${ui.copiedTextKey === item.id + ':addr' ? 'copied' : ''}" data-action="copy-text" data-copy-key="${esc(item.id + ':addr')}" data-text="${esc(item.billingAddress)}">${ui.copiedTextKey === item.id + ':addr' ? 'Скопировано' : 'Billing Address'}</button>` : ''}
-            ${item.accountEmail ? `<button class="btn tonal sm ${ui.copiedTextKey === item.id + ':email' ? 'copied' : ''}" data-action="copy-text" data-copy-key="${esc(item.id + ':email')}" data-text="${esc(item.accountEmail)}">${ui.copiedTextKey === item.id + ':email' ? 'Скопировано' : 'Почта / Логин'}</button>` : ''}
-            ${item.accountPass ? `<button class="btn tonal sm ${ui.copiedTextKey === item.id + ':pass' ? 'copied' : ''}" data-action="copy-text" data-copy-key="${esc(item.id + ':pass')}" data-text="${esc(item.accountPass)}">${ui.copiedTextKey === item.id + ':pass' ? 'Скопировано' : 'Пароль'}</button>` : ''}
-            ${item.proxyLine ? `<button class="btn tonal sm ${ui.copiedTextKey === item.id + ':proxy' ? 'copied' : ''}" data-action="copy-text" data-copy-key="${esc(item.id + ':proxy')}" data-text="${esc(item.proxyLine)}">${ui.copiedTextKey === item.id + ':proxy' ? 'Скопировано' : 'Прокси (' + curProto.toUpperCase() + ')'}</button>` : ''}
-            ${parts ? `<button class="btn tonal sm ${ui.copiedTextKey === item.id + ':hp' ? 'copied' : ''}" data-action="copy-text" data-copy-key="${esc(item.id + ':hp')}" data-text="${esc(parts.hostPort)}">${ui.copiedTextKey === item.id + ':hp' ? 'Скопировано' : 'Host:Port'}</button>` : ''}
-            ${parts ? `<button class="btn tonal sm ${ui.copiedTextKey === item.id + ':u' ? 'copied' : ''}" data-action="copy-text" data-copy-key="${esc(item.id + ':u')}" data-text="${esc(parts.user)}">${ui.copiedTextKey === item.id + ':u' ? 'Скопировано' : 'Логин'}</button>` : ''}
-            ${parts ? `<button class="btn tonal sm ${ui.copiedTextKey === item.id + ':p' ? 'copied' : ''}" data-action="copy-text" data-copy-key="${esc(item.id + ':p')}" data-text="${esc(parts.pass)}">${ui.copiedTextKey === item.id + ':p' ? 'Скопировано' : 'Пароль'}</button>` : ''}
+            ${item.cardNumber ? `<button type="button" class="btn tonal sm ${ui.copiedTextKey === item.id + ':num' ? 'copied' : ''}" data-action="copy-text" data-copy-key="${esc(item.id + ':num')}" data-text="${esc(item.cardNumber)}" aria-label="Копировать номер карты">${ui.copiedTextKey === item.id + ':num' ? 'Скопировано' : 'Номер карты'}</button>` : ''}
+            ${item.cardExp ? `<button type="button" class="btn tonal sm ${ui.copiedTextKey === item.id + ':exp' ? 'copied' : ''}" data-action="copy-text" data-copy-key="${esc(item.id + ':exp')}" data-text="${esc(item.cardExp)}" aria-label="Копировать срок карты">${ui.copiedTextKey === item.id + ':exp' ? 'Скопировано' : 'Срок (' + esc(item.cardExp) + ')'}</button>` : ''}
+            ${item.cardCvc ? `<button type="button" class="btn tonal sm ${ui.copiedTextKey === item.id + ':cvc' ? 'copied' : ''}" data-action="copy-text" data-copy-key="${esc(item.id + ':cvc')}" data-text="${esc(item.cardCvc)}" aria-label="Копировать CVC">${ui.copiedTextKey === item.id + ':cvc' ? 'Скопировано' : 'CVC'}</button>` : ''}
+            ${item.billingAddress ? `<button type="button" class="btn tonal sm ${ui.copiedTextKey === item.id + ':addr' ? 'copied' : ''}" data-action="copy-text" data-copy-key="${esc(item.id + ':addr')}" data-text="${esc(item.billingAddress)}" aria-label="Копировать Billing Address">${ui.copiedTextKey === item.id + ':addr' ? 'Скопировано' : 'Billing Address'}</button>` : ''}
+            ${item.accountEmail ? `<button type="button" class="btn tonal sm ${ui.copiedTextKey === item.id + ':email' ? 'copied' : ''}" data-action="copy-text" data-copy-key="${esc(item.id + ':email')}" data-text="${esc(item.accountEmail)}" aria-label="Копировать почту аккаунта">${ui.copiedTextKey === item.id + ':email' ? 'Скопировано' : 'Почта аккаунта'}</button>` : ''}
+            ${item.accountPass ? `<button type="button" class="btn tonal sm ${ui.copiedTextKey === item.id + ':pass' ? 'copied' : ''}" data-action="copy-text" data-copy-key="${esc(item.id + ':pass')}" data-text="${esc(item.accountPass)}" aria-label="Копировать пароль аккаунта">${ui.copiedTextKey === item.id + ':pass' ? 'Скопировано' : 'Пароль аккаунта'}</button>` : ''}
+            ${item.proxyLine ? `<button type="button" class="btn tonal sm ${ui.copiedTextKey === item.id + ':proxy' ? 'copied' : ''}" data-action="copy-text" data-copy-key="${esc(item.id + ':proxy')}" data-text="${esc(item.proxyLine)}" aria-label="Копировать строку прокси">${ui.copiedTextKey === item.id + ':proxy' ? 'Скопировано' : 'Прокси (' + esc(curProto.toUpperCase()) + ')'}</button>` : ''}
+            ${parts ? `<button type="button" class="btn tonal sm ${ui.copiedTextKey === item.id + ':hp' ? 'copied' : ''}" data-action="copy-text" data-copy-key="${esc(item.id + ':hp')}" data-text="${esc(parts.hostPort)}" aria-label="Копировать адрес и порт прокси">${ui.copiedTextKey === item.id + ':hp' ? 'Скопировано' : 'Host:Port'}</button>` : ''}
+            ${parts && parts.user ? `<button type="button" class="btn tonal sm ${ui.copiedTextKey === item.id + ':u' ? 'copied' : ''}" data-action="copy-text" data-copy-key="${esc(item.id + ':u')}" data-text="${esc(parts.user)}" aria-label="Копировать логин прокси">${ui.copiedTextKey === item.id + ':u' ? 'Скопировано' : 'Логин прокси'}</button>` : ''}
+            ${parts && parts.pass ? `<button type="button" class="btn tonal sm ${ui.copiedTextKey === item.id + ':p' ? 'copied' : ''}" data-action="copy-text" data-copy-key="${esc(item.id + ':p')}" data-text="${esc(parts.pass)}" aria-label="Копировать пароль прокси">${ui.copiedTextKey === item.id + ':p' ? 'Скопировано' : 'Пароль прокси'}</button>` : ''}
           </div>
           ${item.proxyLine ? `
             ${renderPrecheckBadges(pPcRes, pPcBusy)}
@@ -2674,14 +2832,14 @@ function renderStoreDetail() {
               <button type="button" class="btn sm ${effBind === 'Claude' ? 'primary' : 'tonal'}" data-assign-purchased-service="Claude" data-proxy-line="${esc(item.proxyLine)}" data-country="${esc(item.country || '')}">Для Claude</button>
               <button type="button" class="btn sm ${effBind === 'ChatGPT' ? 'primary' : 'tonal'}" data-assign-purchased-service="ChatGPT" data-proxy-line="${esc(item.proxyLine)}" data-country="${esc(item.country || '')}">Для ChatGPT</button>
               <button type="button" class="btn sm ${effBind === 'Antigravity' ? 'primary' : 'tonal'}" data-assign-purchased-service="Antigravity" data-proxy-line="${esc(item.proxyLine)}" data-country="${esc(item.country || '')}">Для Antigravity</button>
-              <button type="button" class="btn sm" data-precheck-line="${esc(item.proxyLine)}" data-precheck-key="${esc(pPcKey)}" ${pPcBusy ? 'disabled' : ''}>${pPcBusy ? '<span class="mini-spin"></span>' : 'Проверить'}</button>
+              <button type="button" class="btn sm" data-precheck-line="${esc(item.proxyLine)}" data-precheck-key="${esc(pPcKey)}" aria-label="${pPcBusy ? ('Проверяем прокси ' + esc(item.title || 'покупки')) : ('Проверить прокси ' + esc(item.title || 'покупки'))}" ${pPcBusy ? 'disabled' : ''}>${pPcBusy ? '<span class="mini-spin"></span>' : 'Проверить'}</button>
             </div>
           ` : ''}
           ${canManage ? `
             <div class="btn-group" style="flex-wrap:wrap;gap:6px;padding-top:4px;border-top:1px solid var(--border-muted)">
-              <button class="btn tonal sm" data-store-renew="${esc(effOid)}" data-renew-months="1" ${state.storeBusy ? 'disabled' : ''}>Продлить +1 мес</button>
-              <button class="btn tonal sm" data-store-renew="${esc(effOid)}" data-renew-months="3" ${state.storeBusy ? 'disabled' : ''}>Продлить +3 мес</button>
-              <button class="btn sm" data-store-switch-proto="${esc(effOid)}" data-target-proto="${nextProto}" ${state.storeSwitching ? 'disabled' : ''}>Переключить на ${nextProto.toUpperCase()}</button>
+              <button type="button" class="btn tonal sm" data-store-renew="${esc(effOid)}" data-renew-months="1" ${checkoutDisabled ? 'disabled' : ''}>Продлить +1 мес</button>
+              <button type="button" class="btn tonal sm" data-store-renew="${esc(effOid)}" data-renew-months="3" ${checkoutDisabled ? 'disabled' : ''}>Продлить +3 мес</button>
+              <button type="button" class="btn sm" data-store-switch-proto="${esc(effOid)}" data-target-proto="${nextProto}" ${state.storeSwitching ? 'disabled' : ''}>Переключить на ${nextProto.toUpperCase()}</button>
             </div>
           ` : ''}
         </div>
@@ -2700,6 +2858,9 @@ function renderServiceDetail() {
   const noProxy = isUnconfiguredState(state);
   const signedIn = isSignedInAuth(state);
   const authBusy = Boolean(state.storeAuth && state.storeAuth.busy);
+  const hasPendingOrder = Boolean(state.storePendingOrderId);
+  const checkoutDisabled = Boolean(state.storeBusy || hasPendingOrder);
+  const proxyQuickBuyAvail = isProxyQuickBuyAvailable();
   const pProxy = storeProd('proxy');
   const buyMonths = noProxy ? ui.storeMonths : 1;
   const buyPriceHint = variantPriceHint(pProxy, [String(buyMonths), buyMonths + 'm']);
@@ -2745,7 +2906,7 @@ function renderServiceDetail() {
   const commonSelected = !hasDedicated;
 
   const commonRowHtml = showCommon ? `
-    <div class="u-proxy-row ${commonSelected ? 'is-selected' : 'clickable'}" ${hasDedicated ? `data-assign-service-common="${esc(name)}"` : ''}>
+    <div class="u-proxy-row ${commonSelected ? 'is-selected' : 'clickable'}" ${hasDedicated ? `role="button" tabindex="0" data-assign-service-common="${esc(name)}"` : ''}>
       <span class="radio-ind ${commonSelected ? 'checked' : ''}" aria-hidden="true">${commonSelected ? ICONS.radioCheck : ''}</span>
       <div class="u-proxy-mid">
         <div class="u-proxy-line1">
@@ -2758,7 +2919,7 @@ function renderServiceDetail() {
         </div>
       </div>
       <div class="u-proxy-actions">
-        <button type="button" class="btn btn-pill-26" data-precheck-slot="0" ${commonPcBusy ? 'disabled' : ''}>${commonPcBusy ? '<span class="mini-spin"></span>' : 'Тест'}</button>
+        <button type="button" class="btn btn-pill-26" data-precheck-slot="0" aria-label="${commonPcBusy ? 'Проверяем общий прокси' : 'Проверить общий прокси'}" ${commonPcBusy ? 'disabled' : ''}>${commonPcBusy ? '<span class="mini-spin"></span>' : 'Тест'}</button>
       </div>
     </div>
   ` : '';
@@ -2780,7 +2941,7 @@ function renderServiceDetail() {
     const mainLabel = item.country || item.hostPort || item.title || 'Прокси';
     const monoHost = item.country && item.hostPort ? extractHostOnlyJs(item.hostPort) : '';
     return `
-      <div class="u-proxy-row ${isDedicatedActive ? 'is-selected' : 'clickable'}" ${!isDedicatedActive ? `data-assign-service="${esc(name)}" data-id="${esc(item.id)}"` : ''}>
+      <div class="u-proxy-row ${isDedicatedActive ? 'is-selected' : 'clickable'}" ${!isDedicatedActive ? `role="button" tabindex="0" data-assign-service="${esc(name)}" data-id="${esc(item.id)}"` : ''}>
         <span class="radio-ind ${isDedicatedActive ? 'checked' : ''}" aria-hidden="true">${isDedicatedActive ? ICONS.radioCheck : ''}</span>
         <div class="u-proxy-mid">
           <div class="u-proxy-line1">
@@ -2793,7 +2954,7 @@ function renderServiceDetail() {
           </div>
         </div>
         <div class="u-proxy-actions">
-          <button type="button" class="btn btn-pill-26" data-action="precheck-saved" data-precheck-id="${esc(item.id)}" ${pcBusy ? 'disabled' : ''}>${pcBusy ? '<span class="mini-spin"></span>' : 'Тест'}</button>
+          <button type="button" class="btn btn-pill-26" data-action="precheck-saved" data-precheck-id="${esc(item.id)}" aria-label="${pcBusy ? ('Проверяем прокси ' + esc(mainLabel)) : ('Проверить прокси ' + esc(mainLabel))}" ${pcBusy ? 'disabled' : ''}>${pcBusy ? '<span class="mini-spin"></span>' : 'Тест'}</button>
         </div>
       </div>
     `;
@@ -2819,10 +2980,10 @@ function renderServiceDetail() {
       ${renderSegmented('svc-manual-' + name, manualSegBtns, Math.max(0, manualSchemes.indexOf(manualScheme)), '', 'margin:0')}
       <input class="input mono" type="text" data-svc-manual-input="${esc(name)}" value="${esc(manualLine)}" placeholder="user:pass@host:port">
       <div class="action-row-2">
-        <button type="button" class="btn btn-h32" data-precheck-svc-manual="${esc(name)}" ${manualPcBusy || !manualLine.trim() ? 'disabled' : ''}>${manualPcBusy ? '<span class="mini-spin"></span> Проверяем…' : 'Проверить'}</button>
+        <button type="button" class="btn btn-h32" data-precheck-svc-manual="${esc(name)}" aria-label="${manualPcBusy ? ('Проверяем прокси для ' + esc(name)) : ('Проверить прокси для ' + esc(name))}" ${manualPcBusy || !manualLine.trim() ? 'disabled' : ''}>${manualPcBusy ? '<span class="mini-spin"></span> Проверяем…' : 'Проверить'}</button>
         <button type="button" class="btn primary btn-h32" data-apply-svc-manual="${esc(name)}" ${!manualLine.trim() ? 'disabled' : ''}>Применить</button>
       </div>
-      ${manualPcSummary ? `<div class="u-proxy-status tone-${manualPcSummary.tone}">${manualPcBusy ? '<span class="mini-spin"></span>' : ''}<span>${esc(manualPcSummary.text)}</span></div>` : ''}
+      ${manualPcSummary ? `<div class="u-proxy-status tone-${manualPcSummary.tone}"${manualPcSummary.title ? ` title="${esc(manualPcSummary.title)}"` : ''}>${manualPcBusy ? '<span class="mini-spin"></span>' : ''}<span>${esc(manualPcSummary.text)}</span></div>` : ''}
     </div>
   ` : '';
 
@@ -2830,13 +2991,13 @@ function renderServiceDetail() {
   rows.push(['Маршрут', svc.routeKind || 'Общий прокси', false]);
   if (svc.ip) rows.push(['IP выхода', svc.ip, true]);
   if (svc.traceCountry) rows.push([name === 'Antigravity' ? 'Страна у Google' : 'Страна выхода', svc.traceCountry, false]);
-  if (svc.country && svc.country !== svc.traceCountry) rows.push(['Страна по IPinfo', svc.country, false]);
-  if (svc.network) rows.push(['Сеть (IPinfo)', svc.network, false]);
+  if (svc.country && svc.country !== svc.traceCountry) rows.push(['Страна по геолокации IP', svc.country, false]);
+  if (svc.network) rows.push(['Сеть и провайдер', svc.network, false]);
   if (svc.trust) rows.push(['Доверие ' + name, svc.trust + ' / 100', true]);
-  if (svc.risk) rows.push(['Общий риск IP123', svc.risk + ' / 100', true]);
+  if (svc.risk) rows.push(['Общий риск IP', svc.risk + ' / 100', true]);
   if (svc.detail) rows.push(['Подробности', svc.detail, false]);
-  if (svc.riskDetail) rows.push(['Риск IP123', svc.riskDetail, false]);
-  if (svc.infoDetail) rows.push(['IPinfo', svc.infoDetail, false]);
+  if (svc.riskDetail) rows.push(['Оценка риска IP', svc.riskDetail, false]);
+  if (svc.infoDetail) rows.push(['Сведения о геолокации', svc.infoDetail, false]);
 
   return {
     header: renderHeader(false, name),
@@ -2846,7 +3007,7 @@ function renderServiceDetail() {
         <div class="hero-body">
           <div class="hero-kicker">${esc(name)}</div>
           <div class="hero-title">${esc(cleanStatusText(svc.status))}</div>
-          <div class="hero-sub">${esc(svc.reason || 'Проверка выходного адреса через Guard')}</div>
+          <div class="hero-sub">${esc(humanizeHomeText(svc.reason) || 'Проверка выходного адреса через Guard')}</div>
         </div>
       </div>
 
@@ -2856,6 +3017,7 @@ function renderServiceDetail() {
           <span class="spacer"></span>
           <span class="pill ${routePillTone}">${esc(routePillText)}</span>
         </div>
+        ${state.inputFeedback ? `<div class="feedback" role="alert">${esc(state.inputFeedback)}</div>` : ''}
         ${hasSaved ? `
           ${showSearch ? `
             <div class="search-toolbar">
@@ -2874,7 +3036,7 @@ function renderServiceDetail() {
           </div>
           <div class="action-row-2">
             <button type="button" class="btn btn-h32 ${manualOpen ? 'tonal' : ''}" data-toggle-svc-manual="${esc(name)}">Свой прокси</button>
-            <button type="button" class="btn tonal btn-h32" data-service-quick-buy="${esc(name)}" ${state.storeBusy ? 'disabled' : ''}>${state.storeBusy ? 'Создаём заказ…' : ('Купить IP' + esc(buyPriceHint))}</button>
+            <button type="button" class="btn tonal btn-h32" data-service-quick-buy="${esc(name)}" data-buy-months="${esc(buyMonths)}" ${checkoutDisabled || !proxyQuickBuyAvail ? 'disabled' : ''}>${hasPendingOrder ? 'Ожидает оплаты…' : (state.storeBusy ? 'Создаём заказ…' : (!proxyQuickBuyAvail ? 'Купить IP · Скоро' : ('Купить IP' + esc(buyPriceHint))))}</button>
           </div>
         ` : `
           ${hasCommon ? `
@@ -2887,7 +3049,7 @@ function renderServiceDetail() {
               ${commonRowHtml}
             </div>
           ` : `<div class="row-sub" style="margin:0">Сохранённых прокси пока нет — подключите чистый IP или введите свой.</div>`}
-          <button type="button" class="btn primary full btn-h36" data-service-quick-buy="${noProxy ? '' : esc(name)}" ${state.storeBusy ? 'disabled' : ''}>${state.storeBusy ? 'Создаём заказ…' : ('Купить IP для ' + esc(name) + esc(buyPriceHint))}</button>
+          <button type="button" class="btn primary full btn-h36" data-service-quick-buy="${noProxy ? '' : esc(name)}" data-buy-months="${esc(buyMonths)}" ${checkoutDisabled || !proxyQuickBuyAvail ? 'disabled' : ''}>${hasPendingOrder ? 'Ожидает оплаты…' : (state.storeBusy ? 'Создаём заказ…' : (!proxyQuickBuyAvail ? 'Купить IP · Скоро' : ('Купить IP для ' + esc(name) + esc(buyPriceHint))))}</button>
           <div class="${!signedIn ? 'action-row-2' : 'action-row-1'}">
             <button type="button" class="btn btn-h32 ${manualOpen ? 'tonal' : ''}" data-toggle-svc-manual="${esc(name)}">Свой прокси</button>
             ${!signedIn ? `<button type="button" class="btn btn-h32" data-action="vectra-login" ${authBusy ? 'disabled' : ''}>${authBusy ? 'Вход…' : 'Vectra ID'}</button>` : ''}
@@ -2901,19 +3063,19 @@ function renderServiceDetail() {
         <div class="row" style="min-height:20px;margin-bottom:4px">
           <div class="card-label" style="margin:0">Технические сведения</div>
           <span class="spacer"></span>
-          <button type="button" class="btn tonal btn-pill-26 ${ui.reportCopied ? 'copied' : ''}" data-action="copy-report">${ui.reportCopied ? 'Скопировано' : 'Скопировать отчёт'}</button>
+          <button type="button" class="btn tonal btn-pill-26 ${ui.reportCopied ? 'copied' : ''}" data-action="copy-report" aria-label="Скопировать отчёт">${ui.reportCopied ? 'Скопировано' : 'Скопировать отчёт'}</button>
         </div>
         ${rows.map((r, i) => `
           ${i > 0 ? '<div class="divider tight"></div>' : ''}
-          <div class="row" style="min-height:24px">
-            <span class="row-sub" style="margin:0;flex:1">${esc(r[0])}</span>
-            <span class="row-title selectable" style="font-size:12px;font-variant-numeric:tabular-nums;${r[2] ? 'font-family:var(--font-mono)' : ''}">${esc(r[1])}</span>
+          <div class="row tech-row">
+            <span class="row-sub tech-label">${esc(r[0])}</span>
+            <span class="row-title selectable tech-val ${r[2] ? 'mono' : ''}">${esc(r[1])}</span>
           </div>
         `).join('')}
       </div>
 
       <div class="card compact stagger-item" style="--i:3">
-        <div class="row clickable" data-action="open-proxy-routes">
+        <div class="row clickable" role="button" tabindex="0" data-action="open-proxy-routes">
           <span class="sq cyan">${ICONS.sliders}</span>
           <div class="row-main">
             <div class="row-title">Настроить отдельный прокси</div>
@@ -2975,7 +3137,8 @@ function computePageStructuralSig(s, routeKey) {
   if (page === 'service') {
     const svc = (s.services || []).find(x => x.name === s.selectedService) || null;
     const savedSig = (s.savedProxies || []).map(p => [p.id, p.scheme, p.hostPort, p.activeSlots, !!p.fromStore]);
-    return JSON.stringify([routeKey, !!s.hasConfiguredProxy, !!s.relayActive, !!s.storeBusy, s.storeStatus, svc, savedSig, pcKeys, pcBusy]);
+    const slotSig = (s.proxySlots || []).map(sl => [sl.scheme, sl.url]);
+    return JSON.stringify([routeKey, !!s.hasConfiguredProxy, !!s.relayActive, !!s.storeBusy, s.storeStatus, s.storePendingOrderId, s.inputFeedback, s.svcAssignSeq, !!s.svcAssignOk, svc, savedSig, slotSig, pcKeys, pcBusy]);
   }
   if (page === 'settings') {
     return JSON.stringify([routeKey, !!s.autostart, !!s.dnsCleanupVisible, s.patch, s.update, s.diag]);
@@ -2992,12 +3155,24 @@ function render(fromHostSync) {
   const active = document.activeElement;
   const focusInfo = getFocusDescriptor(active);
   const prevScrollY = window.scrollY || document.documentElement.scrollTop || 0;
+  const prevProxyListScrolls = Array.from(document.querySelectorAll('.proxy-group-list')).map(el => el.scrollTop || 0);
 
   const meta = getRouteMeta(state);
   const sameRoute = Boolean(lastRouteKey && meta.key === lastRouteKey);
   const structuralSig = computePageStructuralSig(state, meta.key);
 
   if (fromHostSync && sameRoute && focusInfo && structuralSig && structuralSig === lastRenderedPageSig) {
+    if (active && active.dataset && active.dataset.slotUrl !== undefined) {
+      const sIdx = Number(active.dataset.slotUrl);
+      const hostSlot = state.proxySlots && state.proxySlots[sIdx];
+      if (hostSlot && typeof hostSlot.url === 'string' && wasSchemeStripped(active.value, hostSlot.url)) {
+        const diff = active.value.length - hostSlot.url.length;
+        const nextStart = focusInfo.selStart !== null ? Math.max(0, focusInfo.selStart - diff) : hostSlot.url.length;
+        const nextEnd = focusInfo.selEnd !== null ? Math.max(0, focusInfo.selEnd - diff) : nextStart;
+        active.value = hostSlot.url;
+        try { active.setSelectionRange(nextStart, nextEnd, focusInfo.selDir); } catch (_) {}
+      }
+    }
     return;
   }
 
@@ -3050,6 +3225,10 @@ function render(fromHostSync) {
 
   if (sameRoute) {
     window.scrollTo(0, prevScrollY);
+    const nextProxyLists = root.querySelectorAll('.proxy-group-list');
+    for (let i = 0; i < nextProxyLists.length && i < prevProxyListScrolls.length; i++) {
+      nextProxyLists[i].scrollTop = prevProxyListScrolls[i];
+    }
   } else {
     window.scrollTo(0, 0);
   }
@@ -3057,13 +3236,20 @@ function render(fromHostSync) {
   if (focusInfo && sameRoute) {
     const el = root.querySelector(focusInfo.selector);
     if (el) {
-      if (fromHostSync && focusInfo.isText && focusInfo.value !== null && !el.disabled && el.value !== focusInfo.value) {
+      const stripped = fromHostSync && focusInfo.isText && el.dataset && el.dataset.slotUrl !== undefined && wasSchemeStripped(focusInfo.value, el.value);
+      let selStart = focusInfo.selStart;
+      let selEnd = focusInfo.selEnd;
+      if (stripped) {
+        const diff = focusInfo.value.length - el.value.length;
+        if (selStart !== null) selStart = Math.max(0, selStart - diff);
+        if (selEnd !== null) selEnd = Math.max(0, selEnd - diff);
+      } else if (fromHostSync && focusInfo.isText && focusInfo.value !== null && !el.disabled && el.value !== focusInfo.value) {
         el.value = focusInfo.value;
       }
       try { el.focus({ preventScroll: true }); } catch (_) { el.focus(); }
-      if (focusInfo.selStart !== null) {
-        const end = focusInfo.selEnd !== null ? focusInfo.selEnd : focusInfo.selStart;
-        try { el.setSelectionRange(focusInfo.selStart, end, focusInfo.selDir); } catch (_) {}
+      if (selStart !== null) {
+        const end = selEnd !== null ? selEnd : selStart;
+        try { el.setSelectionRange(selStart, end, focusInfo.selDir); } catch (_) {}
       }
     }
   }
@@ -3129,6 +3315,7 @@ document.addEventListener('click', (e) => {
 
   const toggleSvcManual = e.target.closest('[data-toggle-svc-manual]');
   if (toggleSvcManual) {
+    if (toggleSvcManual.disabled) return;
     const svcName = toggleSvcManual.dataset.toggleSvcManual;
     ui.svcManualOpen[svcName] = !ui.svcManualOpen[svcName];
     render(false);
@@ -3137,6 +3324,7 @@ document.addEventListener('click', (e) => {
 
   const svcManualSchemeBtn = e.target.closest('[data-svc-manual-scheme]');
   if (svcManualSchemeBtn) {
+    if (svcManualSchemeBtn.disabled) return;
     const parts = svcManualSchemeBtn.dataset.svcManualScheme.split(':');
     if (parts.length === 2) {
       ui.svcManualScheme[parts[0]] = parts[1];
@@ -3151,14 +3339,13 @@ document.addEventListener('click', (e) => {
       const svcName = applySvcManual.dataset.applySvcManual;
       const line = String(ui.svcManualLine[svcName] || '').trim();
       if (line) {
+        ui.svcManualPendingSeq[svcName] = (state && typeof state.svcAssignSeq === 'number') ? state.svcAssignSeq : -1;
         post({
           type: 'assign-service-proxy',
           service: svcName,
           scheme: ui.svcManualScheme[svcName] || 'SOCKS5',
           proxyLine: line
         });
-        ui.svcManualOpen[svcName] = false;
-        render(false);
       }
     }
     return;
@@ -3166,6 +3353,7 @@ document.addEventListener('click', (e) => {
 
   const assignPurchasedSvc = e.target.closest('[data-assign-purchased-service]');
   if (assignPurchasedSvc) {
+    if (assignPurchasedSvc.disabled) return;
     post({
       type: 'assign-service-proxy',
       service: assignPurchasedSvc.dataset.assignPurchasedService,
@@ -3177,12 +3365,14 @@ document.addEventListener('click', (e) => {
 
   const assignSvcCommon = e.target.closest('[data-assign-service-common]');
   if (assignSvcCommon) {
+    if (assignSvcCommon.disabled) return;
     post({ type: 'assign-service-common', service: assignSvcCommon.dataset.assignServiceCommon });
     return;
   }
 
   const assignSvc = e.target.closest('[data-assign-service]');
   if (assignSvc) {
+    if (assignSvc.disabled) return;
     post({
       type: 'assign-service-proxy',
       service: assignSvc.dataset.assignService,
@@ -3192,13 +3382,14 @@ document.addEventListener('click', (e) => {
   }
 
   const nav = e.target.closest('[data-nav]');
-  if (nav) { post({ type: 'nav', page: nav.dataset.nav }); return; }
+  if (nav) { if (nav.disabled) return; post({ type: 'nav', page: nav.dataset.nav }); return; }
 
   const openSvc = e.target.closest('[data-open-service]');
-  if (openSvc) { post({ type: 'open-service', service: openSvc.dataset.openService }); return; }
+  if (openSvc) { if (openSvc.disabled) return; post({ type: 'open-service', service: openSvc.dataset.openService }); return; }
 
   const openStore = e.target.closest('[data-open-store]');
   if (openStore) {
+    if (openStore.disabled) return;
     ui.storeDetail = openStore.dataset.openStore;
     post({ type: 'open-store', kind: ui.storeDetail });
     return;
@@ -3206,6 +3397,7 @@ document.addEventListener('click', (e) => {
 
   const homeQuickBuy = e.target.closest('[data-home-quick-buy]');
   if (homeQuickBuy) {
+    if (homeQuickBuy.disabled || (state && (state.storeBusy || state.storePendingOrderId)) || !isProxyQuickBuyAvailable()) return;
     post({
       type: 'store-order',
       productId: 'proxy',
@@ -3218,12 +3410,17 @@ document.addEventListener('click', (e) => {
 
   const svcQuickBuy = e.target.closest('[data-service-quick-buy]');
   if (svcQuickBuy) {
+    if (svcQuickBuy.disabled || (state && (state.storeBusy || state.storePendingOrderId)) || !isProxyQuickBuyAvailable()) return;
     const bindSvc = svcQuickBuy.dataset.serviceQuickBuy || '';
+    const explicitMonths = Number(svcQuickBuy.dataset.buyMonths);
+    const months = (Number.isFinite(explicitMonths) && explicitMonths > 0)
+      ? explicitMonths
+      : (bindSvc ? 1 : ui.storeMonths);
     const orderMsg = {
       type: 'store-order',
       productId: 'proxy',
       country: ui.storeCountry,
-      months: bindSvc ? 1 : ui.storeMonths,
+      months,
       protocol: ui.storeProtocol
     };
     if (bindSvc) orderMsg.bindService = bindSvc;
@@ -3233,6 +3430,7 @@ document.addEventListener('click', (e) => {
 
   const secretToggle = e.target.closest('[data-toggle-secret]');
   if (secretToggle) {
+    if (secretToggle.disabled) return;
     const k = secretToggle.dataset.toggleSecret;
     ui.revealedSecrets[k] = !ui.revealedSecrets[k];
     render(false);
@@ -3241,19 +3439,21 @@ document.addEventListener('click', (e) => {
 
   const schemeBtn = e.target.closest('[data-slot-scheme]');
   if (schemeBtn) {
+    if (schemeBtn.disabled) return;
     const [idx, scheme] = schemeBtn.dataset.slotScheme.split(':');
     post({ type: 'set-scheme', idx: Number(idx), scheme });
     return;
   }
 
   const monthsBtn = e.target.closest('[data-store-months]');
-  if (monthsBtn) { ui.storeMonths = Number(monthsBtn.dataset.storeMonths); render(false); return; }
+  if (monthsBtn) { if (monthsBtn.disabled) return; ui.storeMonths = Number(monthsBtn.dataset.storeMonths); render(false); return; }
 
   const protoBtn = e.target.closest('[data-store-proto]');
-  if (protoBtn) { ui.storeProtocol = protoBtn.dataset.storeProto === 'http' ? 'http' : 'socks5'; render(false); return; }
+  if (protoBtn) { if (protoBtn.disabled) return; ui.storeProtocol = protoBtn.dataset.storeProto === 'http' ? 'http' : 'socks5'; render(false); return; }
 
   const authBtn = e.target.closest('[data-store-auth]');
   if (authBtn) {
+    if (authBtn.disabled) return;
     const act = authBtn.dataset.storeAuth;
     if (act === 'start') post({ type: 'store-auth-start' });
     else if (act === 'sync') post({ type: 'store-auth-sync' });
@@ -3263,6 +3463,7 @@ document.addEventListener('click', (e) => {
 
   const renewBtn = e.target.closest('[data-store-renew]');
   if (renewBtn) {
+    if (renewBtn.disabled || (state && (state.storeBusy || state.storePendingOrderId))) return;
     post({
       type: 'store-order',
       productId: 'proxy_renew',
@@ -3274,6 +3475,7 @@ document.addEventListener('click', (e) => {
 
   const switchProtoBtn = e.target.closest('[data-store-switch-proto]');
   if (switchProtoBtn) {
+    if (switchProtoBtn.disabled) return;
     post({
       type: 'store-switch-protocol',
       orderId: switchProtoBtn.dataset.storeSwitchProto,
@@ -3283,11 +3485,14 @@ document.addEventListener('click', (e) => {
   }
 
   const amtBtn = e.target.closest('[data-store-amount]');
-  if (amtBtn) { ui.storeAmount = Number(amtBtn.dataset.storeAmount); render(false); return; }
+  if (amtBtn) { if (amtBtn.disabled) return; ui.storeAmount = Number(amtBtn.dataset.storeAmount); render(false); return; }
 
   const payBtn = e.target.closest('[data-store-pay]');
   if (payBtn) {
+    if (payBtn.disabled || (state && (state.storeBusy || state.storePendingOrderId))) return;
     const pid = payBtn.dataset.storePay;
+    const prod = storeProd(pid);
+    if (prod && !prod.available) return;
     if (pid === 'proxy') {
       post({ type: 'store-order', productId: 'proxy', country: ui.storeCountry, months: ui.storeMonths, protocol: ui.storeProtocol });
     } else if (pid === 'vectra_card') {
@@ -3300,6 +3505,7 @@ document.addEventListener('click', (e) => {
 
   const connBtn = e.target.closest('[data-connect-purchased]');
   if (connBtn) {
+    if (connBtn.disabled) return;
     post({
       type: 'connect-purchased',
       proxyLine: connBtn.dataset.connectPurchased,
@@ -3349,13 +3555,22 @@ document.addEventListener('click', (e) => {
   post(msg);
 });
 
+document.addEventListener('keydown', (e) => {
+  if (e.key !== 'Enter' && e.key !== ' ' && e.key !== 'Spacebar') return;
+  const btnRow = e.target && e.target.closest ? e.target.closest('[role="button"][tabindex="0"]') : null;
+  if (!btnRow) return;
+  if (e.target !== btnRow && e.target.closest('button, input, select, textarea, a')) return;
+  e.preventDefault();
+  btnRow.click();
+});
+
 document.addEventListener('change', (e) => {
   const t = e.target;
   if (t.dataset.slotByfield !== undefined) {
     post({ type: 'set-byfield', idx: Number(t.dataset.slotByfield), value: t.checked });
   } else if (t.dataset.slotReveal !== undefined) {
     post({ type: 'set-reveal', idx: Number(t.dataset.slotReveal), value: t.checked });
-  } else if (t.dataset.action === 'toggle-mismatch') {
+  } else if (t.hasAttribute('data-toggle-mismatch')) {
     post({ type: 'set-mismatch', value: t.checked });
   } else if (t.hasAttribute('data-store-country')) {
     ui.storeCountry = t.value;
@@ -3415,6 +3630,31 @@ document.addEventListener('input', (e) => {
 window.guardRender = function(next) {
   state = next;
   if (next && next.storeDetail) ui.storeDetail = next.storeDetail;
+  if (next && next.page === 'service' && next.selectedService) {
+    const sn = next.selectedService;
+    if (ui.svcManualPendingSeq[sn] !== undefined) {
+      const prevSeq = ui.svcManualPendingSeq[sn];
+      if (typeof next.svcAssignSeq === 'number') {
+        if (next.svcAssignSeq > prevSeq) {
+          delete ui.svcManualPendingSeq[sn];
+          if (next.svcAssignOk) {
+            ui.svcManualOpen[sn] = false;
+            ui.svcManualLine[sn] = '';
+          } else {
+            ui.svcManualOpen[sn] = true;
+          }
+        }
+      } else {
+        delete ui.svcManualPendingSeq[sn];
+        if (!next.inputFeedback) {
+          ui.svcManualOpen[sn] = false;
+          ui.svcManualLine[sn] = '';
+        } else {
+          ui.svcManualOpen[sn] = true;
+        }
+      }
+    }
+  }
   render(true);
 };
 

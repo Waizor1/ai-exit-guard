@@ -2,12 +2,16 @@ use crate::config::Config;
 use crate::countries;
 use crate::crypto::{generate_token_id, PayloadCipher};
 use crate::db::{Db, GuardOrderRow};
-use crate::payments::{NormalizedPaymentStatus, PaymentGateways};
+use crate::payments::{
+    validate_payment_amount_and_currency, NormalizedPaymentStatus, PaymentGateways,
+};
+use crate::ratelimit::{BoundedCooldown, BoundedRateLimiter};
 use crate::suppliers::inventory::InventoryPool;
 use crate::suppliers::ProxySuppliers;
 use anyhow::{anyhow, Context, Result};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
+use std::time::Duration;
 use tracing::{error, info, warn};
 
 /// Exact wire contract expected by AI Exit Guard (`store.go` / `Store.swift` / `Guard.cs`).
@@ -64,6 +68,8 @@ pub struct NormalizedOrderOptions {
     pub protocol: Option<String>,
     #[serde(rename = "bindService", alias = "bind_service", default, skip_serializing_if = "Option::is_none")]
     pub bind_service: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy_cost_usd: Option<f64>,
 }
 
 #[derive(Clone)]
@@ -76,6 +82,10 @@ pub struct AppState {
     pub suppliers: ProxySuppliers,
     pub inventory: InventoryPool,
     pub payments: PaymentGateways,
+    pub order_rate_limiter: BoundedRateLimiter,
+    pub auth_rate_limiter: BoundedRateLimiter,
+    pub diag_rate_limiter: BoundedRateLimiter,
+    pub payment_poll_cooldown: BoundedCooldown,
 }
 
 impl AppState {
@@ -101,7 +111,7 @@ impl AppState {
             .send()
             .await;
         if let Err(e) = res {
-            warn!(error = %e, "failed to send Telegram admin alert");
+            warn!(error = %e.without_url(), "failed to send Telegram admin alert");
         }
     }
 
@@ -174,15 +184,32 @@ impl AppState {
                 false
             }
             Err(e) => {
-                warn!(error = %e, "failed to send Telegram diagnostic document");
+                warn!(error = %e.without_url(), "failed to send Telegram diagnostic document");
                 false
             }
         }
     }
 
-    /// Check provider payment status for an `awaiting_payment` order and trigger fulfillment if paid.
+    /// Check provider payment status for an `awaiting_payment` (or recently expired) order and
+    /// trigger fulfillment if paid. Throttled per `order_id` for client-driven HTTP polls.
     pub async fn poll_payment_and_maybe_fulfill(&self, order: &GuardOrderRow) -> Result<GuardOrderRow> {
-        if order.state != "awaiting_payment" {
+        self.poll_payment_and_maybe_fulfill_inner(order, true).await
+    }
+
+    /// Unthrottled payment status check used by the background reconciler loop.
+    pub async fn poll_payment_and_maybe_fulfill_unthrottled(
+        &self,
+        order: &GuardOrderRow,
+    ) -> Result<GuardOrderRow> {
+        self.poll_payment_and_maybe_fulfill_inner(order, false).await
+    }
+
+    async fn poll_payment_and_maybe_fulfill_inner(
+        &self,
+        order: &GuardOrderRow,
+        enforce_cooldown: bool,
+    ) -> Result<GuardOrderRow> {
+        if order.state != "awaiting_payment" && order.state != "expired" {
             return Ok(order.clone());
         }
         let (Some(provider), Some(pid)) = (
@@ -192,6 +219,10 @@ impl AppState {
             return Ok(order.clone());
         };
 
+        if enforce_cooldown && !self.cfg.dry_run && !self.payment_poll_cooldown.try_acquire(&order.order_id) {
+            return Ok(order.clone());
+        }
+
         let status_res = self
             .payments
             .check_payment(provider, &order.order_id, pid)
@@ -199,27 +230,34 @@ impl AppState {
 
         match status_res.status {
             NormalizedPaymentStatus::Succeeded => {
-                if let Some(paid_rub) = status_res.amount_rub {
-                    if paid_rub + 1.0 < order.amount_rub as f64 {
-                        let reason = format!(
-                            "underpaid: provider reported {paid_rub:.2} RUB < expected {} RUB",
-                            order.amount_rub
-                        );
-                        warn!(order_id = %order.order_id, %reason);
-                        self.db
-                            .mark_order_needs_review(&order.order_id, &reason)
-                            .await?;
-                        self.notify_admin(&format!(
-                            "⚠️ Guard Store: заказ {} недоплачен ({reason})",
-                            order.order_id
-                        ))
-                        .await;
-                        return self
-                            .db
-                            .get_guard_order(&order.order_id)
-                            .await?
-                            .ok_or_else(|| anyhow!("order vanished"));
-                    }
+                if let Err(reason) = validate_payment_amount_and_currency(
+                    provider,
+                    order.amount_rub,
+                    status_res.amount_rub,
+                    status_res.currency.as_deref(),
+                ) {
+                    warn!(
+                        order_id = %order.order_id,
+                        provider,
+                        reported_amount = ?status_res.amount_rub,
+                        reported_currency = ?status_res.currency,
+                        expected_rub = order.amount_rub,
+                        %reason,
+                        "payment status poll failed amount/currency validation -> needs_review"
+                    );
+                    self.db
+                        .mark_order_needs_review(&order.order_id, &reason)
+                        .await?;
+                    self.notify_admin(&format!(
+                        "⚠️ Guard Store: заказ {} требует проверки ({reason}; сумма={:?}, валюта={:?}, ожидалось {} RUB)",
+                        order.order_id, status_res.amount_rub, status_res.currency, order.amount_rub
+                    ))
+                    .await;
+                    return self
+                        .db
+                        .get_guard_order(&order.order_id)
+                        .await?
+                        .ok_or_else(|| anyhow!("order vanished"));
                 }
                 if self.db.mark_order_paid(&order.order_id).await? {
                     info!(order_id = %order.order_id, provider, "payment confirmed via status poll");
@@ -240,8 +278,9 @@ impl AppState {
             }
             NormalizedPaymentStatus::Canceled => {
                 // Only expire if the order itself is past TTL — user may retry with another rail.
-                if crate::db::is_expired_iso(&order.expires_at) {
-                    self.db.mark_order_expired(&order.order_id).await?;
+                if order.state == "awaiting_payment" && crate::db::is_expired_iso(&order.expires_at)
+                {
+                    let _ = self.db.mark_order_expired(&order.order_id).await?;
                 }
             }
             NormalizedPaymentStatus::Pending => {}
@@ -270,7 +309,8 @@ impl AppState {
             Ok((supplier_name, supplier_order_id, supplier_proxy_id, purchased)) => {
                 let payload_json = serde_json::to_string(&purchased)?;
                 let enc = self.cipher.encrypt_str(&payload_json)?;
-                self.db
+                let updated = self
+                    .db
                     .mark_order_fulfilled(
                         order_id,
                         &supplier_name,
@@ -279,12 +319,20 @@ impl AppState {
                         &enc,
                     )
                     .await?;
-                info!(
-                    order_id,
-                    product_id = %order.product_id,
-                    supplier = %supplier_name,
-                    "order fulfilled and encrypted at rest"
-                );
+                if updated {
+                    info!(
+                        order_id,
+                        product_id = %order.product_id,
+                        supplier = %supplier_name,
+                        "order fulfilled and encrypted at rest"
+                    );
+                } else {
+                    warn!(
+                        order_id,
+                        supplier = %supplier_name,
+                        "mark_order_fulfilled updated 0 rows (order was no longer in fulfilling state)"
+                    );
+                }
             }
             Err(err) => {
                 let reason = err.to_string();
@@ -300,6 +348,28 @@ impl AppState {
         Ok(())
     }
 
+    fn proxy_cost_ceiling_usd(
+        &self,
+        quoted_proxy_usd: f64,
+        amount_rub: i64,
+        fx_rate: f64,
+        fixed_other_cost_usd: f64,
+    ) -> Option<f64> {
+        if !quoted_proxy_usd.is_finite() || quoted_proxy_usd <= 0.0 {
+            return None;
+        }
+        let mut ceiling = quoted_proxy_usd * 1.20;
+        if fx_rate.is_finite() && fx_rate > 0.0 && amount_rub > 0 {
+            let worst_gw = crate::pricing::worst_enabled_gateway_cost_pct(&self.cfg);
+            let net_rub = (amount_rub as f64) * (1.0 - worst_gw / 100.0);
+            let max_affordable = (net_rub / fx_rate) - fixed_other_cost_usd;
+            if max_affordable.is_finite() {
+                ceiling = ceiling.min(max_affordable.max(0.0));
+            }
+        }
+        Some(ceiling)
+    }
+
     async fn execute_fulfillment(
         &self,
         order: &GuardOrderRow,
@@ -312,6 +382,7 @@ impl AppState {
             "proxy" => {
                 let cc = opts.country_iso2.as_deref().unwrap_or("NL");
                 let months = opts.months.unwrap_or(1);
+                let desired_proto = opts.protocol.as_deref().unwrap_or("socks5");
 
                 // Resume existing supplier order if we crashed after placing it!
                 let (supplier_name, supplier_oid, maybe_creds) =
@@ -321,26 +392,63 @@ impl AppState {
                     ) {
                         let c = self
                             .suppliers
-                            .fetch_existing_order_proxy(sup, oid, cc)
+                            .fetch_existing_order_proxy(sup, oid, cc, desired_proto)
                             .await?;
                         (sup.to_string(), oid.to_string(), c)
                     } else {
-                        let (created, creds) = self
+                        let max_cost_usd = self.proxy_cost_ceiling_usd(
+                            order.supplier_cost_usd,
+                            order.amount_rub,
+                            order.fx_rate,
+                            0.0,
+                        );
+                        let (created, dry_creds) = self
                             .suppliers
-                            .purchase_and_wait(
+                            .place_order(
                                 cc,
                                 months,
                                 opts.preferred_supplier.as_deref(),
-                                opts.protocol.as_deref().unwrap_or("socks5"),
+                                desired_proto,
+                                max_cost_usd,
                             )
                             .await?;
+                        let initial_pid = if created.supplier == "cyberyozh" {
+                            Some(created.supplier_order_id.as_str())
+                        } else {
+                            dry_creds.as_ref().and_then(|c| c.supplier_proxy_id.as_deref())
+                        };
+                        // Persist supplier_order_id IMMEDIATELY before polling so a crash during
+                        // activation polling can NEVER trigger a duplicate supplier purchase!
                         self.db
-                            .record_supplier_order(
+                            .record_supplier_order_with_proxy(
                                 &order.order_id,
                                 &created.supplier,
                                 &created.supplier_order_id,
+                                initial_pid,
                             )
                             .await?;
+                        let creds = if dry_creds.is_some() {
+                            dry_creds
+                        } else {
+                            let db = self.db.clone();
+                            let oid = order.order_id.clone();
+                            self.suppliers
+                                .wait_for_order_active(
+                                    &created.supplier,
+                                    &created.supplier_order_id,
+                                    cc,
+                                    desired_proto,
+                                    Duration::from_secs(30),
+                                    move || {
+                                        let db = db.clone();
+                                        let oid = oid.clone();
+                                        async move {
+                                            let _ = db.touch_order_heartbeat(&oid).await;
+                                        }
+                                    },
+                                )
+                                .await?
+                        };
                         (created.supplier, created.supplier_order_id, creds)
                     };
 
@@ -404,7 +512,8 @@ impl AppState {
                 };
 
                 // Double-extend protection: if a supplier_order_id is already recorded on this
-                // renewal order (e.g. crash after extend_and_fetch), NEVER extend a second time!
+                // renewal order (e.g. crash after place_extension), NEVER extend a second time!
+                // Recover by fetching the extended proxy directly by `proxy_id`.
                 let (supplier_name, supplier_oid, maybe_creds) = if let Some(existing_oid) =
                     order.supplier_order_id.as_deref().filter(|s| !s.is_empty())
                 {
@@ -415,7 +524,7 @@ impl AppState {
                         .unwrap_or("proxy_cheap");
                     let existing = self
                         .suppliers
-                        .fetch_existing_order_proxy(sup, existing_oid, fallback_cc)
+                        .fetch_proxy_by_id(sup, proxy_id, fallback_cc)
                         .await
                         .ok()
                         .flatten();
@@ -423,21 +532,40 @@ impl AppState {
                         (sup.to_string(), existing_oid.to_string(), Some(creds))
                     } else {
                         return Err(anyhow!(
-                            "proxy_renew supplier_order_id {existing_oid} already recorded; refusing duplicate extension"
+                            "proxy_renew supplier_order_id {existing_oid} already recorded; unable to fetch proxy {proxy_id}; refusing duplicate extension"
                         ));
                     }
                 } else {
-                    let (created, maybe_creds) = self
+                    let (created, direct_expires, dry_creds) = self
                         .suppliers
-                        .extend_and_fetch(proxy_id, months, fallback_cc)
+                        .place_extension(proxy_id, months, fallback_cc)
                         .await?;
+                    // Persist supplier_order_id & proxy_id IMMEDIATELY before fetching metadata.
                     self.db
-                        .record_supplier_order(
+                        .record_supplier_order_with_proxy(
                             &order.order_id,
                             &created.supplier,
                             &created.supplier_order_id,
+                            Some(proxy_id),
                         )
                         .await?;
+                    let _ = self.db.touch_order_heartbeat(&order.order_id).await;
+                    let maybe_creds = if dry_creds.is_some() {
+                        dry_creds
+                    } else {
+                        let mut fetched = self
+                            .suppliers
+                            .fetch_proxy_by_id(&created.supplier, proxy_id, fallback_cc)
+                            .await
+                            .ok()
+                            .flatten();
+                        if let (Some(c), Some(exp)) = (fetched.as_mut(), direct_expires) {
+                            if c.expires_at.is_none() {
+                                c.expires_at = Some(exp);
+                            }
+                        }
+                        fetched
+                    };
                     (created.supplier, created.supplier_order_id, maybe_creds)
                 };
 
@@ -568,21 +696,64 @@ impl AppState {
                             })?;
                         let c = self
                             .suppliers
-                            .fetch_existing_order_proxy(clean_sup, existing_oid, cc)
+                            .fetch_existing_order_proxy(clean_sup, existing_oid, cc, "socks5")
                             .await?;
                         (clean_sup.to_string(), existing_oid.to_string(), c)
                     } else {
-                        let (created, c) = self
+                        let quoted_proxy_usd = opts.proxy_cost_usd.unwrap_or_else(|| {
+                            (order.supplier_cost_usd - self.cfg.claude_account_cost_usd).max(0.0)
+                        });
+                        let max_cost_usd = self.proxy_cost_ceiling_usd(
+                            quoted_proxy_usd,
+                            order.amount_rub,
+                            order.fx_rate,
+                            self.cfg.claude_account_cost_usd,
+                        );
+                        let (created, dry_creds) = self
                             .suppliers
-                            .purchase_and_wait(cc, 1, opts.preferred_supplier.as_deref(), "socks5")
+                            .place_order(
+                                cc,
+                                1,
+                                opts.preferred_supplier.as_deref(),
+                                "socks5",
+                                max_cost_usd,
+                            )
                             .await?;
+                        let initial_pid = if created.supplier == "cyberyozh" {
+                            Some(created.supplier_order_id.as_str())
+                        } else {
+                            dry_creds.as_ref().and_then(|c| c.supplier_proxy_id.as_deref())
+                        };
                         self.db
-                            .record_supplier_order(
+                            .record_supplier_order_with_proxy(
                                 &order.order_id,
                                 &created.supplier,
                                 &created.supplier_order_id,
+                                initial_pid,
                             )
                             .await?;
+                        let c = if dry_creds.is_some() {
+                            dry_creds
+                        } else {
+                            let db = self.db.clone();
+                            let oid = order.order_id.clone();
+                            self.suppliers
+                                .wait_for_order_active(
+                                    &created.supplier,
+                                    &created.supplier_order_id,
+                                    cc,
+                                    "socks5",
+                                    Duration::from_secs(30),
+                                    move || {
+                                        let db = db.clone();
+                                        let oid = oid.clone();
+                                        async move {
+                                            let _ = db.touch_order_heartbeat(&oid).await;
+                                        }
+                                    },
+                                )
+                                .await?
+                        };
                         (created.supplier, created.supplier_order_id, c)
                     };
                     let creds = maybe_creds.ok_or_else(|| {
@@ -640,7 +811,7 @@ impl AppState {
     }
 }
 
-fn format_expiry_short(raw: &str) -> String {
+pub fn format_expiry_short(raw: &str) -> String {
     if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(raw) {
         return dt.format("%d.%m.%Y").to_string();
     }

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -854,5 +855,334 @@ func TestDiagnosticProbeHostsDoNotBecomeRelayDestinations(t *testing.T) {
 		if w.Code != http.StatusForbidden {
 			t.Fatalf("relay accepted diagnostic probe host %s with status %d", host, w.Code)
 		}
+	}
+}
+
+func TestCloneClientHTTP11NegotiatesHTTP11AgainstH2Server(t *testing.T) {
+	origBackoffs := trustRetryBackoffs
+	trustRetryBackoffs = []time.Duration{5 * time.Millisecond, 10 * time.Millisecond, 15 * time.Millisecond}
+	defer func() { trustRetryBackoffs = origBackoffs }()
+
+	var h2Hits, h1Hits atomic.Int32
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.ProtoMajor == 2 {
+			h2Hits.Add(1)
+			http.Error(w, "h2 broken", http.StatusBadGateway)
+			return
+		}
+		if r.ProtoMajor != 1 {
+			t.Errorf("unexpected proto %s", r.Proto)
+			http.Error(w, "bad proto", http.StatusBadRequest)
+			return
+		}
+		if r.TLS != nil && r.TLS.NegotiatedProtocol != "" && r.TLS.NegotiatedProtocol != "http/1.1" {
+			t.Errorf("HTTP/1.1 fallback negotiated unexpected ALPN %q", r.TLS.NegotiatedProtocol)
+		}
+		h1Hits.Add(1)
+		switch r.URL.Path {
+		case "/ip.json":
+			fmt.Fprint(w, `{"ip":"198.51.100.10"}`)
+		case "/ai_trust":
+			fmt.Fprint(w, `{"code":0,"data":{"claude":{"trust_score":91},"chatgpt":{"trust_score":89}}}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	srv.EnableHTTP2 = true
+	srv.StartTLS()
+	defer srv.Close()
+
+	base := srv.Client()
+	base.Transport.(*http.Transport).ForceAttemptHTTP2 = true
+
+	// Step 1: Verify base client negotiates HTTP/2 first (populating NextProtos with "h2").
+	resp, err := base.Get(srv.URL + "/ip.json")
+	if err != nil {
+		t.Fatalf("base H2 request failed: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadGateway || h2Hits.Load() == 0 {
+		t.Fatalf("expected base client to negotiate H2 and hit 502, got status=%d h2Hits=%d", resp.StatusCode, h2Hits.Load())
+	}
+
+	// Step 2: cloneClientHTTP11 MUST force ALPN "http/1.1" and succeed against the same H2 server.
+	h1 := cloneClientHTTP11(base, false)
+	defer h1.CloseIdleConnections()
+	tr := h1.Transport.(*http.Transport)
+	if tr.TLSClientConfig == nil || !reflect.DeepEqual(tr.TLSClientConfig.NextProtos, []string{"http/1.1"}) {
+		t.Fatalf("cloneClientHTTP11 NextProtos = %v, want [http/1.1]", tr.TLSClientConfig)
+	}
+	resp2, err := h1.Get(srv.URL + "/ip.json")
+	if err != nil {
+		t.Fatalf("cloned HTTP/1.1 client failed against H2 server: %v", err)
+	}
+	resp2.Body.Close()
+	if resp2.StatusCode != http.StatusOK || resp2.ProtoMajor != 1 || h1Hits.Load() == 0 {
+		t.Fatalf("expected HTTP/1.1 200 recovery, got status=%d proto=%s h1Hits=%d", resp2.StatusCode, resp2.Proto, h1Hits.Load())
+	}
+
+	// Step 3: End-to-end trustAtResilient recovers from H2 failure via HTTP/1.1 fallback.
+	h2Hits.Store(0)
+	h1Hits.Store(0)
+	got := trustAtResilient(context.Background(), base, srv.URL)
+	if got.err != nil || got.ip != "198.51.100.10" || !valid(got.scores["claude"].Score) || *got.scores["claude"].Score != 91 {
+		t.Fatalf("trustAtResilient failed to recover via HTTP/1.1: %+v", got)
+	}
+	if h2Hits.Load() == 0 || h1Hits.Load() < 2 {
+		t.Fatalf("expected H2 attempts then HTTP/1.1 recovery, got h2=%d h1=%d", h2Hits.Load(), h1Hits.Load())
+	}
+}
+
+func TestCheckGoogleDualStackParallelCacheAndEarlyMeasuring(t *testing.T) {
+	var mu sync.Mutex
+	cfIP := "2606:4700:4700::1111" // IPv6 from Cloudflare
+	ip123IP := "198.51.100.55"     // IPv4 from IP123
+	regionDelay := 120 * time.Millisecond
+	var regionDone atomic.Bool
+	var ip123StartedBeforeRegionDone atomic.Bool
+	counts := map[string]int{}
+
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		counts[r.Host+r.URL.Path]++
+		curCF := cfIP
+		curIP123 := ip123IP
+		delay := regionDelay
+		mu.Unlock()
+
+		switch {
+		case r.Host == googleHost && r.URL.Path == "/ServiceLogin":
+			time.Sleep(delay)
+			regionDone.Store(true)
+			fmt.Fprint(w, `<input name="region" value="DE">`)
+		case r.Host == fallbackIdentityHost && r.URL.Path == "/cdn-cgi/trace":
+			fmt.Fprintf(w, "h=%s\nip=%s\nloc=DE\n", fallbackIdentityHost, curCF)
+		case r.Host == "ip123.in" && r.URL.Path == "/api/v2/ip.json":
+			if !regionDone.Load() {
+				ip123StartedBeforeRegionDone.Store(true)
+			}
+			fmt.Fprintf(w, `{"ip":%q}`, curIP123)
+		case r.Host == "ip123.in" && r.URL.Path == "/api/v2/search_ip_page":
+			time.Sleep(40 * time.Millisecond)
+			fmt.Fprintf(w, `{"code":0,"data":{"ip":%q,"fraud_score":5}}`, r.URL.Query().Get("ip"))
+		case r.Host == "ipinfo.io":
+			reqIP := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/"), "/json")
+			fmt.Fprintf(w, `{"ip":%q,"country":"DE","org":"AS64500 DualStack"}`, reqIP)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	cachePath := filepath.Join(t.TempDir(), reputationCacheFilename)
+	cache := newReputationCache(cachePath)
+	probe := tlsClientForServer(srv)
+	defer probe.CloseIdleConnections()
+	direct := tlsClientForServer(srv)
+	defer direct.CloseIdleConnections()
+
+	// 1. Cold dual-stack run: prefers IPv4 (198.51.100.55) over Cloudflare IPv6, runs IP123 in parallel with region,
+	// emits early "measuring" observation, and stamps r.Checked AFTER measurement completes.
+	var observations []result
+	before := time.Now().UTC().Truncate(time.Second)
+	r1 := checkGoogleObserved(context.Background(), probe, direct, cache, false, func(obs result) {
+		observations = append(observations, obs)
+	})
+	if r1.Status != "google" || r1.IP != "198.51.100.55" || r1.AssessmentIP != "198.51.100.55" || !valid(r1.Risk) || *r1.Risk != 5 || r1.Country != "DE" {
+		t.Fatalf("dual-stack cold run failed: %+v", r1)
+	}
+	if !ip123StartedBeforeRegionDone.Load() {
+		t.Fatal("ip123 primary check waited for googleRegion instead of running in parallel")
+	}
+	if len(observations) == 0 || observations[0].Status != "measuring" || observations[0].IP != "198.51.100.55" {
+		t.Fatalf("expected early measuring observation for 198.51.100.55, got %+v", observations)
+	}
+	checkedAt, err := time.Parse(time.RFC3339, r1.Checked)
+	if err != nil || checkedAt.Before(before) {
+		t.Fatalf("unexpected r.Checked=%q (before=%v, err=%v)", r1.Checked, before, err)
+	}
+
+	// 2. Warm dual-stack run: Cloudflare returns IPv6, IP123 returns cached IPv4 -> cache HIT with 0 risk/geo calls!
+	mu.Lock()
+	counts = map[string]int{}
+	regionDelay = 10 * time.Millisecond
+	mu.Unlock()
+	r2 := checkGoogleWithClients(context.Background(), probe, direct, newReputationCache(cachePath), false)
+	mu.Lock()
+	riskCalls := counts["ip123.in/api/v2/search_ip_page"]
+	geoCalls := counts["ipinfo.io/198.51.100.55/json"]
+	mu.Unlock()
+	if r2.Status != "google" || r2.IP != "198.51.100.55" || r2.AssessmentIP != "198.51.100.55" || riskCalls != 0 || geoCalls != 0 {
+		t.Fatalf("warm dual-stack check failed cache hit: r=%+v riskCalls=%d geoCalls=%d", r2, riskCalls, geoCalls)
+	}
+
+	// 3. Genuine IPv4-vs-IPv4 split MUST NOT be masked by cached ip123IP.
+	mu.Lock()
+	cfIP = "203.0.113.99"
+	ip123IP = "198.51.100.55"
+	mu.Unlock()
+	r3 := checkGoogleWithClients(context.Background(), probe, direct, cache, false)
+	if r3.IP != "203.0.113.99" || r3.AssessmentIP != "198.51.100.55" {
+		t.Fatalf("IPv4 split was masked by cache: %+v", r3)
+	}
+}
+
+func TestPhaseTimeoutBoundsAndSingleAttemptRetries(t *testing.T) {
+	origTrustBudget := trustPhaseBudget
+	origBackoffs := trustRetryBackoffs
+	origGenBudget := generalPhaseBudget
+	origGenAttempt := generalAttemptBudget
+	origEnrichBudget := enrichmentPhaseBudget
+	origEnrichAttempt := enrichmentAttemptBudget
+	defer func() {
+		trustPhaseBudget = origTrustBudget
+		trustRetryBackoffs = origBackoffs
+		generalPhaseBudget = origGenBudget
+		generalAttemptBudget = origGenAttempt
+		enrichmentPhaseBudget = origEnrichBudget
+		enrichmentAttemptBudget = origEnrichAttempt
+	}()
+
+	// 1. Verify strategies 1..3 in trustAtResilient do NOT run inner retryOnce (2 + 1 + 1 + 1 = 5 calls, not 8).
+	trustPhaseBudget = 5 * time.Second
+	trustRetryBackoffs = []time.Duration{5 * time.Millisecond, 5 * time.Millisecond, 5 * time.Millisecond}
+	var ipCalls atomic.Int32
+	srv502 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/ip.json" {
+			ipCalls.Add(1)
+		}
+		http.Error(w, "bad gateway", http.StatusBadGateway)
+	}))
+	defer srv502.Close()
+	got := trustAtResilient(context.Background(), srv502.Client(), srv502.URL)
+	if got.err == nil || ipCalls.Load() != 5 {
+		t.Fatalf("expected 5 ip.json calls (2 on strategy 0 + 1 each on strategies 1..3), got %d (err=%v)", ipCalls.Load(), got.err)
+	}
+
+	// 2. Verify blackhole timeout caps on trustAtResilient, checker.general, and enrichment.lookupWithFallback.
+	trustPhaseBudget = 220 * time.Millisecond
+	generalPhaseBudget = 220 * time.Millisecond
+	generalAttemptBudget = 70 * time.Millisecond
+	enrichmentPhaseBudget = 220 * time.Millisecond
+	enrichmentAttemptBudget = 60 * time.Millisecond
+
+	blackhole := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-r.Context().Done()
+	}))
+	defer blackhole.Close()
+	client := tlsClientForServer(blackhole)
+	defer client.CloseIdleConnections()
+
+	start := time.Now()
+	if tr := trustAtResilient(context.Background(), client, "https://ip123.in/api/v2"); tr.err == nil {
+		t.Fatal("blackhole trust unexpectedly succeeded")
+	}
+	if d := time.Since(start); d > 900*time.Millisecond {
+		t.Fatalf("trustAtResilient exceeded phase budget: %v", d)
+	}
+
+	c := checker{ctx: context.Background(), client: client, upstream: client}
+	start = time.Now()
+	if rr := c.general("198.51.100.10"); rr.err == nil {
+		t.Fatal("blackhole general unexpectedly succeeded")
+	}
+	if d := time.Since(start); d > 900*time.Millisecond {
+		t.Fatalf("checker.general exceeded phase budget: %v", d)
+	}
+
+	var e enrichment
+	start = time.Now()
+	e.lookupWithFallback(context.Background(), client, client, "198.51.100.10")
+	if e.err == nil {
+		t.Fatal("blackhole enrichment unexpectedly succeeded")
+	}
+	if d := time.Since(start); d > 900*time.Millisecond {
+		t.Fatalf("enrichment.lookupWithFallback exceeded phase budget: %v", d)
+	}
+}
+
+func TestReputationCacheRejectsNaNAndInf(t *testing.T) {
+	cache := newReputationCache("")
+	for _, bad := range []float64{math.NaN(), math.Inf(1), math.Inf(-1), -0.1, 100.1} {
+		cache.PutTarget("198.51.100.10", "claude", bad, 5, "DE", "AS64500", nil)
+		cache.PutTarget("198.51.100.10", "claude", 90, bad, "DE", "AS64500", nil)
+		cache.PutGoogle("198.51.100.10", bad, "DE", "AS64500", nil)
+	}
+	if _, ok := cache.GetTarget("198.51.100.10", "claude"); ok {
+		t.Fatal("NaN/Inf target entry was accepted into cache")
+	}
+	if _, ok := cache.GetGoogle("198.51.100.10"); ok {
+		t.Fatal("NaN/Inf google entry was accepted into cache")
+	}
+	// Corrupt in-memory trust score with NaN -> GetTarget must reject it.
+	risk := 5.0
+	cache.entries["198.51.100.11"] = &cachedReputation{
+		IP:          "198.51.100.11",
+		Trust:       map[string]float64{"claude": math.NaN()},
+		Risk:        &risk,
+		Country:     "DE",
+		InfoChecked: true,
+	}
+	if _, ok := cache.GetTarget("198.51.100.11", "claude"); ok {
+		t.Fatal("GetTarget returned NaN trust score")
+	}
+}
+
+func TestProxyRefusalFailsFastWithClearRussianMessage(t *testing.T) {
+	// 1. formatGoogleRegionErr checks isProxyRefusal BEFORE *url.Error.
+	socksErr := &url.Error{Op: "Get", URL: "https://accounts.google.com/ServiceLogin", Err: errors.New("SOCKS authentication method")}
+	formatted := formatGoogleRegionErr(socksErr)
+	if !strings.Contains(formatted.Error(), "авторизации SOCKS") {
+		t.Fatalf("formatGoogleRegionErr(SOCKS auth) = %q, want SOCKS auth message", formatted)
+	}
+
+	// 2. checker.run MUST NOT retry c.trace on SOCKS auth refusal.
+	var traceCalls atomic.Int32
+	c := checker{
+		ctx:      context.Background(),
+		viaLocal: true,
+		trace: func(ctx context.Context, addr string) ([]byte, error) {
+			traceCalls.Add(1)
+			return nil, socksErr
+		},
+	}
+	r := c.run(target{"claude.ai", "claude"})
+	if traceCalls.Load() != 1 || !strings.Contains(r.Detail, "авторизации SOCKS") {
+		t.Fatalf("checker.run retried on SOCKS auth refusal: calls=%d detail=%q", traceCalls.Load(), r.Detail)
+	}
+
+	// 3. verifyTargets fails immediately on SOCKS5 auth-method refusal (0xff) with 1 connection per host.
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	var conns atomic.Int32
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			conns.Add(1)
+			go func(c net.Conn) {
+				defer c.Close()
+				_ = c.SetDeadline(time.Now().Add(2 * time.Second))
+				var hello [3]byte
+				_, _ = io.ReadFull(c, hello[:])
+				_, _ = c.Write([]byte{5, 0xff})
+			}(conn)
+		}
+	}()
+	h, p, _ := net.SplitHostPort(ln.Addr().String())
+	var port int
+	fmt.Sscanf(p, "%d", &port)
+	spec := proxySpec{Scheme: "socks5", Host: h, Port: port, User: "u", Password: "p"}
+	_, err = verifyTargets(context.Background(), spec, []target{{"claude.ai", "claude"}, {"api.anthropic.com", "claude"}})
+	if err == nil || !strings.Contains(err.Error(), "авторизации SOCKS") {
+		t.Fatalf("verifyTargets SOCKS refusal = %v, want Russian SOCKS auth message", err)
+	}
+	if conns.Load() != 2 {
+		t.Fatalf("verifyTargets retried SOCKS refusal: conns=%d, want 2", conns.Load())
 	}
 }
