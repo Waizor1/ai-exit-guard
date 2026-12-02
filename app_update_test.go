@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -204,7 +205,7 @@ func TestExtractZipSafeCapsTotalSize(t *testing.T) {
 	}
 	if fi, err := os.Stat(filepath.Join(modeOut, "suid.bin")); err != nil {
 		t.Fatal(err)
-	} else if fi.Mode()&os.ModeSetuid != 0 || fi.Mode().Perm()&0o022 != 0 || fi.Mode().Perm()&0o600 != 0o600 {
+	} else if fi.Mode()&os.ModeSetuid != 0 || (runtime.GOOS != "windows" && fi.Mode().Perm()&0o022 != 0) || fi.Mode().Perm()&0o600 != 0o600 {
 		t.Fatalf("suid.bin unsafe mode: %v", fi.Mode())
 	}
 	if fi, err := os.Stat(filepath.Join(modeOut, "zero.txt")); err != nil {
