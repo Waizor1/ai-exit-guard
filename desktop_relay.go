@@ -154,9 +154,32 @@ func (c desktopConfig) report(output io.Writer, state map[string]desktopRoute) {
 	json.NewEncoder(output).Encode(leases)
 }
 
+func resultIncomplete(r result, service string) bool {
+	if strings.Contains(r.Detail, "логин или пароль") || strings.Contains(r.Detail, "авторизации SOCKS") {
+		return false
+	}
+	if r.IP == "" || r.TraceCountry == "" {
+		return true
+	}
+	if r.Status == "split" {
+		return false
+	}
+	if r.AssessmentIP == "" || !valid(r.Risk) || !r.InfoChecked || !validCountry(r.Country) {
+		return true
+	}
+	if service == "Antigravity" {
+		return r.Status != "google"
+	}
+	return !valid(r.Trust)
+}
+
 func refreshDesktop(ctx context.Context, c desktopConfig, relay *serviceRelay, countries map[string]string, state map[string]desktopRoute, output io.Writer) {
+	refreshDesktopWithCache(ctx, c, relay, countries, state, output, nil, false)
+}
+
+func refreshDesktopWithCache(ctx context.Context, c desktopConfig, relay *serviceRelay, countries map[string]string, state map[string]desktopRoute, output io.Writer, cache *reputationCache, forceReputation bool) bool {
 	rows := map[string]result{}
-	collectPlan(ctx, c.proxyPlan, func(r result) error {
+	collectPlanWithCache(ctx, c.proxyPlan, cache, forceReputation, func(r result) error {
 		service := serviceForHost(r.Host)
 		rows[r.Host] = r
 		// Some checks emit an initial measurement before reputation is available.
@@ -174,6 +197,7 @@ func refreshDesktop(ctx context.Context, c desktopConfig, relay *serviceRelay, c
 		return nil
 	})
 
+	incomplete := false
 	for _, service := range services {
 		if _, active := c.activeEndpoint(service); !active {
 			if !c.ProxyOnly {
@@ -200,6 +224,9 @@ func refreshDesktop(ctx context.Context, c desktopConfig, relay *serviceRelay, c
 		var ip, country, traceCountry, network, trust, risk, detail, riskDetail, infoDetail string
 		for _, host := range group {
 			r := rows[host]
+			if resultIncomplete(r, service) {
+				incomplete = true
+			}
 			mIP, mCountry, mTrace, mNet, mTrust, mRisk := routeMeta(r)
 			if ip == "" && mIP != "" {
 				ip = mIP
@@ -263,6 +290,7 @@ func refreshDesktop(ctx context.Context, c desktopConfig, relay *serviceRelay, c
 		}
 	}
 	c.report(output, state)
+	return incomplete
 }
 
 // Status updates and connection snapshots share a private, line-oriented pipe.
@@ -371,14 +399,20 @@ func desktopRelay(parent context.Context, input io.Reader, output io.Writer) int
 		relay.control("mode proxy-only")
 	}
 	fmt.Fprintln(output, "READY")
+	cache := defaultReputationCache()
+	retryDelays := []time.Duration{5 * time.Second, 15 * time.Second, 30 * time.Second, 60 * time.Second}
+	retryIdx := 0
+	manual := false
+	waitingForCheck := c.ProxyOnly
 	for ctx.Err() == nil {
-		manual := false
-		if c.ProxyOnly {
+		if waitingForCheck {
 			select {
 			case <-ctx.Done():
 				return 0
 			case <-check:
 				manual = true
+				waitingForCheck = false
+				retryIdx = 0
 			}
 		}
 		nextCheck := time.Now().Add(90 * time.Second)
@@ -388,18 +422,50 @@ func desktopRelay(parent context.Context, input io.Reader, output io.Writer) int
 			nextState[k] = v
 		}
 		stateMu.Unlock()
-		refreshDesktop(ctx, c, relay, countries, nextState, output)
+		forceRep := manual || forceReputationFromEnv()
+		incomplete := refreshDesktopWithCache(ctx, c, relay, countries, nextState, output, cache, forceRep)
 		stateMu.Lock()
 		state = nextState
 		stateMu.Unlock()
 		if manual {
 			fmt.Fprintln(output, "CHECKED")
+			manual = false
+		}
+		if incomplete {
+			delay := retryDelays[min(retryIdx, len(retryDelays)-1)]
+			retryIdx++
+			if !c.ProxyOnly {
+				if until := time.Until(nextCheck); until < delay {
+					delay = max(5*time.Second, until)
+				}
+			}
+			timer := time.NewTimer(delay)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return 0
+			case <-timer.C:
+				continue
+			case <-check:
+				timer.Stop()
+				manual = true
+				retryIdx = 0
+				continue
+			}
+		}
+		retryIdx = 0
+		if c.ProxyOnly {
+			waitingForCheck = true
 			continue
 		}
+		timer := time.NewTimer(max(5*time.Second, time.Until(nextCheck)))
 		select {
 		case <-ctx.Done():
-		case <-time.After(max(5*time.Second, time.Until(nextCheck))):
+			timer.Stop()
+		case <-timer.C:
 		case <-check:
+			timer.Stop()
+			manual = true
 		}
 	}
 	return 0

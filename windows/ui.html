@@ -691,6 +691,18 @@
   }
   .btn.full { width: 100%; padding: 8.5px 14px; }
   .btn.sm { font-size: 11.5px; padding: 5px 10.5px; border-radius: var(--radius-md); }
+  .btn.btn-h36 { height: 36px; padding: 0 14px; font-size: 12.5px; line-height: 1; }
+  .btn.btn-h32 { height: 32px; padding: 0 12px; font-size: 12px; line-height: 1; }
+  .btn.btn-h30 { height: 30px; padding: 0 11px; font-size: 11.5px; line-height: 1; }
+  .btn.btn-pill-26 { height: 26px; padding: 0 8px; font-size: 11px; line-height: 1; border-radius: var(--radius-sm); }
+  .btn.btn-pill-26.icon-26 { width: 26px; height: 26px; padding: 0; }
+  .btn.btn-pill-26.is-connected {
+    background: rgba(18, 184, 134, 0.14);
+    border-color: rgba(18, 184, 134, 0.38);
+    color: var(--teal-light);
+    opacity: 1;
+    font-weight: 600;
+  }
   .btn.danger-ghost {
     background: rgba(224, 49, 49, 0.08);
     border-color: rgba(224, 49, 49, 0.32);
@@ -702,25 +714,20 @@
     border-color: rgba(224, 49, 49, 0.52);
     color: #FFA8A8;
   }
-  .link-btn {
+  .inline-text-link {
     background: transparent;
     border: none;
-    color: var(--muted);
+    padding: 0;
+    color: var(--cyan-light);
     font: inherit;
     font-size: 11.5px;
-    font-weight: 500;
+    font-weight: 600;
     cursor: pointer;
-    padding: 3px 8px;
-    border-radius: var(--radius-sm);
-    align-self: center;
-    transition: color 160ms var(--ease-control), background 160ms var(--ease-control);
+    transition: color 150ms var(--ease-control);
   }
-  .link-btn:hover {
-    color: var(--cyan-light);
-    background: rgba(59, 201, 219, 0.08);
-  }
-  .hero-cta {
-    margin-top: 8px;
+  .inline-text-link:hover {
+    color: var(--ink-strong);
+    text-decoration: underline;
   }
   .secret-row {
     display: flex;
@@ -952,7 +959,7 @@
     font-size: 11px;
   }
 
-  /* Saved proxies & store badges */
+  /* Saved proxies, unified proxy picker & precheck badges */
   .saved-row { display: flex; align-items: center; gap: 6px; padding: 6px 0; }
   .saved-row + .saved-row { border-top: 1px solid var(--border-muted); }
   .saved-name {
@@ -972,6 +979,312 @@
     border-radius: var(--radius-xs);
   }
   .stack-gap { display: flex; flex-direction: column; gap: 10px; }
+  .proto-pill {
+    display: inline-flex;
+    align-items: center;
+    font-family: var(--font-mono);
+    font-size: 9.5px;
+    font-weight: 600;
+    letter-spacing: 0.02em;
+    color: var(--muted);
+    background: rgba(13, 17, 23, 0.8);
+    border: 1px solid var(--border-muted);
+    padding: 1.5px 5.5px;
+    border-radius: var(--radius-xs);
+    flex-shrink: 0;
+  }
+  .proto-pill.vectra {
+    color: var(--cyan-light);
+    background: rgba(59, 201, 219, 0.10);
+    border-color: rgba(59, 201, 219, 0.28);
+  }
+  .route-tag {
+    display: inline-flex;
+    align-items: center;
+    font-size: 9.5px;
+    font-weight: 600;
+    color: var(--muted);
+    background: rgba(139, 148, 158, 0.10);
+    border: 1px solid var(--border-muted);
+    padding: 1px 6px;
+    border-radius: var(--radius-xs);
+    white-space: nowrap;
+  }
+  .route-tag.dedicated {
+    color: var(--cyan-light);
+    background: rgba(59, 201, 219, 0.12);
+    border-color: rgba(59, 201, 219, 0.30);
+  }
+  .row-title-line {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+    min-width: 0;
+  }
+  .action-row-2 {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 8px;
+  }
+  .action-row-1 {
+    display: grid;
+    grid-template-columns: 1fr;
+    gap: 8px;
+  }
+  .action-row-2 > .btn, .action-row-1 > .btn { width: 100%; }
+
+  .summary-inline-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin: 9px 0 8px;
+  }
+  .summary-inline-meta {
+    font-size: 11.5px;
+    color: var(--muted);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .home-proxy-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 9px 10px;
+    margin-top: 8px;
+    border-radius: var(--radius-sm);
+    background: rgba(13, 17, 23, 0.48);
+    border: 1px solid var(--border-muted);
+  }
+  .home-proxy-info {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .home-proxy-title {
+    font-size: 13px;
+    font-weight: 700;
+    color: var(--ink-strong);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .home-proxy-sub {
+    font-size: 11px;
+    color: var(--muted);
+    line-height: 1.3;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    font-variant-numeric: tabular-nums;
+  }
+  .home-proxy-sub.mono { font-family: var(--font-mono); }
+  .home-proxy-sub.tone-ok { color: var(--teal-light); }
+  .home-proxy-sub.tone-warn { color: var(--amber-light); }
+  .home-proxy-sub.tone-bad { color: var(--red-text); }
+  .home-proxy-sub.tone-busy { color: var(--cyan-light); }
+
+  .search-toolbar {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .search-input-30 {
+    flex: 1;
+    min-width: 0;
+    height: 30px;
+    padding: 0 10px;
+    font-size: 11.5px;
+    line-height: 30px;
+  }
+  .search-input-30::-webkit-search-cancel-button { cursor: pointer; }
+
+  .proxy-group-list {
+    border: 1px solid var(--border-muted);
+    border-radius: var(--radius-md);
+    background: rgba(13, 17, 23, 0.46);
+    overflow: hidden;
+  }
+  .proxy-group-list.scrollable-224 {
+    max-height: 224px;
+    overflow-y: auto;
+  }
+  .proxy-group-list.scrollable-240 {
+    max-height: 240px;
+    overflow-y: auto;
+  }
+  .u-proxy-row {
+    min-height: 46px;
+    padding: 8px 10px;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    transition: background 150ms var(--ease-control);
+  }
+  .u-proxy-row + .u-proxy-row {
+    border-top: 1px solid var(--border-muted);
+  }
+  .u-proxy-row.clickable { cursor: pointer; }
+  .u-proxy-row.clickable:hover { background: var(--row-hover); }
+  .u-proxy-row.is-selected { background: rgba(18, 184, 134, 0.08); }
+  .radio-ind {
+    width: 18px;
+    height: 18px;
+    border-radius: 50%;
+    flex-shrink: 0;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    border: 1.5px solid var(--border);
+    background: transparent;
+    color: var(--bg-deep);
+    transition: background 160ms var(--ease-control), border-color 160ms var(--ease-control);
+  }
+  .radio-ind.checked {
+    background: var(--teal);
+    border-color: var(--teal-light);
+    color: #0D1117;
+  }
+  .u-proxy-mid {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .u-proxy-line1 {
+    display: flex;
+    align-items: baseline;
+    gap: 5px;
+    min-width: 0;
+  }
+  .u-proxy-title {
+    font-size: 12.5px;
+    font-weight: 600;
+    color: var(--ink-strong);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    flex-shrink: 0;
+    max-width: 64%;
+  }
+  .u-proxy-ip {
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    color: var(--muted);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    min-width: 0;
+    flex: 1;
+  }
+  .u-proxy-status {
+    font-size: 11px;
+    line-height: 1.3;
+    color: var(--muted);
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    font-variant-numeric: tabular-nums;
+  }
+  .u-proxy-status.tone-ok { color: var(--teal-light); }
+  .u-proxy-status.tone-warn { color: var(--amber-light); }
+  .u-proxy-status.tone-bad { color: var(--red-text); }
+  .u-proxy-status.tone-busy { color: var(--cyan-light); }
+  .u-proxy-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    flex-shrink: 0;
+  }
+  .proxy-empty {
+    padding: 16px 10px;
+    text-align: center;
+    font-size: 11.5px;
+    color: var(--muted);
+  }
+
+  .mini-spin {
+    display: inline-block;
+    width: 11px;
+    height: 11px;
+    border-radius: 50%;
+    border: 1.8px solid rgba(102, 217, 232, 0.25);
+    border-top-color: var(--cyan-light);
+    animation: radar-spin 700ms linear infinite;
+    flex-shrink: 0;
+  }
+  .precheck-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px;
+  }
+  .pc-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    font-size: 10px;
+    font-weight: 600;
+    padding: 2px 6px;
+    border-radius: var(--radius-xs);
+    white-space: nowrap;
+    font-variant-numeric: tabular-nums;
+  }
+  .pc-chip.ok {
+    color: var(--teal-light);
+    background: rgba(18, 184, 134, 0.14);
+    border: 1px solid rgba(18, 184, 134, 0.34);
+  }
+  .pc-chip.warn {
+    color: var(--amber-light);
+    background: rgba(240, 140, 0, 0.14);
+    border: 1px solid rgba(240, 140, 0, 0.34);
+  }
+  .pc-chip.bad {
+    color: var(--red-text);
+    background: rgba(224, 49, 49, 0.14);
+    border: 1px solid rgba(224, 49, 49, 0.34);
+  }
+  .pc-chip.meta {
+    color: var(--muted);
+    background: rgba(13, 17, 23, 0.72);
+    border: 1px solid var(--border-muted);
+    font-family: var(--font-mono);
+  }
+  .svc-manual-box {
+    background: rgba(13, 17, 23, 0.56);
+    border: 1px solid var(--border-muted);
+    border-radius: var(--radius-md);
+    padding: 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .chip-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    padding-top: 4px;
+    border-top: 1px solid var(--border-muted);
+  }
+  .home-override-note {
+    font-size: 11px;
+    color: var(--cyan-light);
+    margin-top: 2px;
+    line-height: 1.35;
+  }
 
   /* Keyframes */
   @keyframes vp-slide-forward {
@@ -1057,7 +1370,9 @@ const ICONS = {
   bagCheck: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M6 8h12l1 12H5L6 8z" fill="currentColor" fill-opacity="0.14"/><path d="M9 8V6a3 3 0 0 1 6 0v2"/><path d="M9.5 14l1.7 1.7 3.3-3.4"/></svg>',
   wrench: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z" fill="currentColor" fill-opacity="0.14"/></svg>',
   download: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9" fill="currentColor" fill-opacity="0.14"/><path d="M12 8v8M8.5 12.5L12 16l3.5-3.5"/></svg>',
-  power: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M12 3v8"/><path d="M18.36 6.64a9 9 0 1 1-12.73 0"/></svg>'
+  power: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M12 3v8"/><path d="M18.36 6.64a9 9 0 1 1-12.73 0"/></svg>',
+  radioCheck: '<svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>',
+  trash: '<svg width="12.5" height="12.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"/><path d="M8 6V4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/></svg>'
 };
 
 const COUNTRIES = ['Нидерланды','Германия','США','Финляндия','Великобритания','Сингапур','Япония'];
@@ -1076,7 +1391,12 @@ let ui = {
   diagNote: '',
   diagContact: '',
   diagCodeCopied: false,
-  reportCopied: false
+  reportCopied: false,
+  svcManualOpen: {},
+  svcManualScheme: {},
+  svcManualLine: {},
+  serviceProxySearch: '',
+  proxyListSearch: ''
 };
 
 // Motion tracking (prevents animation re-fire during periodic state syncs)
@@ -1118,17 +1438,280 @@ function humanizeHomeText(raw) {
     .replace(/\bIPinfo\b/gi, 'геолокация');
 }
 
-function isUnconfiguredState(s) {
-  if (!s) return true;
-  const slot0 = (s.proxySlots && s.proxySlots[0]) || null;
-  const hasUrl = Boolean(s.hasConfiguredProxy || (slot0 && String(slot0.url || '').trim()));
-  const connected = Boolean(
+function isConnectedState(s) {
+  if (!s) return false;
+  return Boolean(
     s.relayActive
     || s.proxyBadge === 'Подключён'
     || s.proxyBadge === 'Подключаем…'
     || s.proxyBadge === 'Переподключение'
   );
-  return !hasUrl && !connected;
+}
+
+function isUnconfiguredState(s) {
+  if (!s) return true;
+  const slot0 = (s.proxySlots && s.proxySlots[0]) || null;
+  const hasUrl = Boolean(s.hasConfiguredProxy || (slot0 && String(slot0.url || '').trim()));
+  return !hasUrl && !isConnectedState(s);
+}
+
+function isSignedInAuth(s) {
+  if (!s || !s.storeAuth) return false;
+  if (typeof s.storeAuth === 'boolean') return s.storeAuth;
+  return Boolean(s.storeAuth.signedIn);
+}
+
+function extractHostPortJs(raw) {
+  let s = String(raw || '').trim();
+  if (!s) return '';
+  const idx = s.indexOf('://');
+  if (idx >= 0) s = s.slice(idx + 3);
+  const at = s.lastIndexOf('@');
+  if (at >= 0 && at + 1 < s.length) return s.slice(at + 1).trim();
+  if (!s.startsWith('[')) {
+    const parts = s.split(':');
+    if (parts.length === 4 && /^\d+$/.test(parts[1])) return parts[0] + ':' + parts[1];
+  }
+  return s;
+}
+
+function extractHostOnlyJs(raw) {
+  const hp = extractHostPortJs(raw);
+  if (!hp) return '';
+  if (hp.startsWith('[')) {
+    const close = hp.indexOf(']');
+    return close > 1 ? hp.slice(1, close) : hp;
+  }
+  const colon = hp.lastIndexOf(':');
+  if (colon > 0 && /^\d+$/.test(hp.slice(colon + 1))) {
+    return hp.slice(0, colon);
+  }
+  return hp;
+}
+
+function formatLatencyMs(ms) {
+  const n = Number(ms);
+  if (!Number.isFinite(n) || n <= 0) return '';
+  if (n < 1000) return Math.round(n) + ' мс';
+  return (n / 1000).toFixed(1) + ' с';
+}
+
+function pickPrimarySavedProxy(saved, commonHp) {
+  if (!Array.isArray(saved) || saved.length === 0) return null;
+  const bySlot = saved.find(p => Array.isArray(p.activeSlots) && p.activeSlots.indexOf('Общий') !== -1);
+  if (bySlot) return bySlot;
+  if (commonHp) {
+    const low = String(commonHp).toLowerCase();
+    const byHp = saved.find(p => p.hostPort && String(p.hostPort).toLowerCase() === low);
+    if (byHp) return byHp;
+  }
+  return saved[0];
+}
+
+function matchesProxySearch(item, query) {
+  if (!query) return true;
+  if (!item) return false;
+  const hay = [item.country, item.hostPort, item.title, item.scheme]
+    .filter(Boolean)
+    .join(' ')
+    .toLowerCase();
+  return hay.indexOf(query) !== -1;
+}
+
+function savedPrecheckKeys(item) {
+  const keys = [];
+  if (!item) return keys;
+  if (item.precheckKey) keys.push(String(item.precheckKey));
+  if (item.id) keys.push('id:' + item.id);
+  const sc = String(item.scheme || '').trim().toLowerCase();
+  const hp = String(item.hostPort || extractHostPortJs(item.line || '')).trim().toLowerCase();
+  if (sc && hp) keys.push(sc + '|' + hp);
+  return keys;
+}
+
+function lookupPrecheck(keys) {
+  const map = (state && state.proxyPrechecks) || {};
+  for (let i = 0; i < keys.length; i++) {
+    const k = keys[i];
+    if (k && map[k]) return map[k];
+  }
+  return null;
+}
+
+function isPrecheckBusy(keys) {
+  const busy = (state && Array.isArray(state.precheckBusy)) ? state.precheckBusy : [];
+  if (busy.length === 0) return false;
+  for (let i = 0; i < keys.length; i++) {
+    if (keys[i] && busy.indexOf(keys[i]) !== -1) return true;
+  }
+  return false;
+}
+
+function isAnyPrecheckBusy() {
+  return Boolean(state && Array.isArray(state.precheckBusy) && state.precheckBusy.length > 0);
+}
+
+function formatElapsedSec(ms) {
+  const n = Number(ms);
+  if (!Number.isFinite(n) || n <= 0) return '';
+  return (n / 1000).toFixed(1) + 'с';
+}
+
+function normalizeSvcPrecheckJs(val) {
+  if (val === undefined || val === null) return null;
+  if (typeof val === 'boolean') {
+    return { ok: val, status: val ? 'ok' : 'bad', country: '', ip: '', reason: '' };
+  }
+  if (typeof val === 'string') {
+    const low = val.trim().toLowerCase();
+    if (low === 'ok' || low === 'pass' || low === 'green' || low === 'open' || low === 'true') {
+      return { ok: true, status: 'ok', country: '', ip: '', reason: '' };
+    }
+    if (low === 'warn' || low === 'warning' || low === 'partial' || low === 'changed' || low === 'inconsistent') {
+      return { ok: false, status: 'warn', country: '', ip: '', reason: '' };
+    }
+    return { ok: false, status: 'bad', country: '', ip: '', reason: '' };
+  }
+  if (typeof val === 'object') {
+    const rawSt = String(val.status || val.state || '').trim().toLowerCase();
+    const ok = typeof val.ok === 'boolean'
+      ? val.ok
+      : (rawSt === 'ok' || rawSt === 'pass' || rawSt === 'green' || rawSt === 'open');
+    const st = ok ? 'ok' : ((rawSt === 'warn' || rawSt === 'warning' || rawSt === 'partial' || rawSt === 'changed' || rawSt === 'inconsistent') ? 'warn' : 'bad');
+    return {
+      ok,
+      status: st,
+      country: String(val.country || val.traceCountry || ''),
+      ip: String(val.ip || ''),
+      reason: String(val.reason || val.detail || val.error || '')
+    };
+  }
+  return null;
+}
+
+function formatPrecheckSummary(res, busy, focusService) {
+  if (busy) {
+    return { tone: 'busy', text: 'Проверяем…', title: '' };
+  }
+  if (!res || typeof res !== 'object') return null;
+  const svcs = (res.services && typeof res.services === 'object') ? res.services : {};
+  const lat = formatLatencyMs(res.elapsedMs);
+  const latSuffix = lat ? (' · ' + lat) : '';
+  const svcNames = ['Claude', 'ChatGPT', 'Antigravity'];
+
+  if (focusService) {
+    const f = normalizeSvcPrecheckJs(svcs[focusService]);
+    if (f) {
+      if (f.ok) {
+        return { tone: 'ok', text: '✓ Доступен' + latSuffix, title: '' };
+      }
+      if (f.status === 'warn') {
+        return { tone: 'warn', text: '! Есть замечание' + latSuffix, title: f.reason || '' };
+      }
+      return { tone: 'bad', text: '✕ Недоступен', title: f.reason || '' };
+    }
+    if (res.status === 'error') {
+      return { tone: 'bad', text: '✕ Недоступен', title: res.detail || '' };
+    }
+    if (res.status === 'ok') {
+      return { tone: 'ok', text: '✓ Доступен' + latSuffix, title: '' };
+    }
+    return { tone: 'bad', text: '✕ Недоступен', title: res.detail || '' };
+  }
+
+  const entries = svcNames
+    .map(sn => ({ name: sn, info: normalizeSvcPrecheckJs(svcs[sn]) }))
+    .filter(e => e.info);
+  if (res.status === 'error' && entries.length === 0) {
+    return { tone: 'bad', text: '✕ ' + (res.detail || 'Недоступен') + latSuffix, title: res.detail || '' };
+  }
+  if (entries.length > 0) {
+    const okCount = entries.filter(e => e.info.ok).length;
+    if (okCount === entries.length && entries.length === svcNames.length) {
+      return { tone: 'ok', text: '✓ Все сервисы' + latSuffix, title: '' };
+    }
+    if (okCount === 0) {
+      return { tone: 'bad', text: '✕ Недоступен' + latSuffix, title: res.detail || '' };
+    }
+    const okParts = entries.filter(e => e.info.ok).map(e => e.name + ' ✓');
+    const allParts = entries.map(e => e.name + ' ' + (e.info.ok ? '✓' : (e.info.status === 'warn' ? '!' : '✕')));
+    return { tone: 'warn', text: okParts.join(' · '), title: allParts.join(' · ') + latSuffix };
+  }
+  if (res.status === 'ok') {
+    return { tone: 'ok', text: '✓ Доступен' + latSuffix, title: '' };
+  }
+  return { tone: 'bad', text: '✕ ' + (res.detail || 'Недоступен'), title: res.detail || '' };
+}
+
+function renderPrecheckBadges(res, busy, focusService) {
+  if (busy) {
+    return `<div class="precheck-bar"><span class="pc-chip meta"><span class="mini-spin"></span>Проверяем…</span></div>`;
+  }
+  if (!res || typeof res !== 'object') return '';
+  const svcs = (res.services && typeof res.services === 'object') ? res.services : {};
+  const sec = formatElapsedSec(res.elapsedMs);
+  const svcNames = ['Claude', 'ChatGPT', 'Antigravity'];
+  const presentSvcs = svcNames.filter(n => svcs[n] !== undefined && svcs[n] !== null);
+
+  if (res.status === 'error' && presentSvcs.length === 0) {
+    return `
+      <div class="precheck-bar">
+        <span class="pc-chip bad">✕ ${esc(res.detail || 'Недоступен')}</span>
+        ${sec ? `<span class="pc-chip meta">${esc(sec)}</span>` : ''}
+      </div>
+    `;
+  }
+
+  const chips = [];
+  if (focusService) {
+    const f = normalizeSvcPrecheckJs(svcs[focusService]);
+    if (f) {
+      if (f.ok) {
+        chips.push(`<span class="pc-chip ok">${esc(focusService)} ✓</span>`);
+      } else if (f.status === 'warn') {
+        chips.push(`<span class="pc-chip warn" title="${esc(f.reason)}">${esc(focusService)} !</span>`);
+      } else {
+        chips.push(`<span class="pc-chip bad" title="${esc(f.reason)}">${esc(f.reason ? ('Недоступен · ' + f.reason) : 'Недоступен')}</span>`);
+      }
+      const ctry = f.country || res.country || '';
+      const ip = f.ip || res.ip || '';
+      if (ctry) chips.push(`<span class="pc-chip meta">${esc(ctry)}</span>`);
+      if (ip) chips.push(`<span class="pc-chip meta">${esc(ip)}</span>`);
+    } else if (res.status === 'ok') {
+      chips.push(`<span class="pc-chip ok">${esc(focusService)} ✓</span>`);
+      if (res.country) chips.push(`<span class="pc-chip meta">${esc(res.country)}</span>`);
+      if (res.ip) chips.push(`<span class="pc-chip meta">${esc(res.ip)}</span>`);
+    } else {
+      chips.push(`<span class="pc-chip bad">Недоступен</span>`);
+    }
+    if (sec) chips.push(`<span class="pc-chip meta">${esc(sec)}</span>`);
+  } else {
+    for (let i = 0; i < svcNames.length; i++) {
+      const sn = svcNames[i];
+      const info = normalizeSvcPrecheckJs(svcs[sn]);
+      if (!info) continue;
+      if (info.ok) {
+        chips.push(`<span class="pc-chip ok">${esc(sn)} ✓</span>`);
+      } else if (info.status === 'warn') {
+        chips.push(`<span class="pc-chip warn" title="${esc(info.reason)}">${esc(sn)} !</span>`);
+      } else {
+        chips.push(`<span class="pc-chip bad" title="${esc(info.reason)}">${esc(sn)} ✕</span>`);
+      }
+    }
+    if (res.country) chips.push(`<span class="pc-chip meta">${esc(res.country)}</span>`);
+    else if (res.ip) chips.push(`<span class="pc-chip meta">${esc(res.ip)}</span>`);
+    if (sec) chips.push(`<span class="pc-chip meta">${esc(sec)}</span>`);
+  }
+
+  if (chips.length === 0) return '';
+  return `<div class="precheck-bar">${chips.join('')}</div>`;
+}
+
+function savedDisplayTitle(item) {
+  if (!item) return 'Прокси';
+  if (item.country && item.hostPort) return item.country + ' · ' + item.hostPort;
+  if (item.title) return item.title;
+  return item.hostPort || 'Прокси';
 }
 
 function post(msg) {
@@ -1223,7 +1806,12 @@ function renderHeader(isHome, pageTitle) {
 function renderHome(heroPop) {
   const tone = state.verdictTone || 'neutral';
   const scanning = isActivelyScanning(state);
+  const connected = isConnectedState(state);
   const unconfigured = isUnconfiguredState(state);
+  const savedProxies = state.savedProxies || [];
+  const hasSavedProxies = savedProxies.length > 0;
+  const signedIn = isSignedInAuth(state);
+  const authBusy = Boolean(state.storeAuth && state.storeAuth.busy);
   const pProxy = storeProd('proxy');
   const homePriceHint = variantPriceHint(pProxy, [String(ui.storeMonths), ui.storeMonths + 'm']);
   const heroIcon = state.verdictIcon === 'globe' ? ICONS.globe
@@ -1236,11 +1824,10 @@ function renderHome(heroPop) {
     { icon: ICONS.sparkle, cls: 'violet' }
   ];
 
-  const heroNeedsProxyCta = unconfigured && (
-    tone === 'warn'
-    || tone === 'bad'
-    || (state.services || []).some(s => s.tone === 'warn' || s.tone === 'bad' || /прокси/i.test(String(s.reason || '')))
-  );
+  const slot0 = (state.proxySlots && state.proxySlots[0]) || null;
+  const hasCommon = Boolean(state.hasConfiguredProxy || (slot0 && String(slot0.url || '').trim()));
+  const cp = state.commonProxy || {};
+  const overrides = Array.isArray(state.serviceOverrides) ? state.serviceOverrides : [];
 
   const servicesHtml = (state.services || []).map((s, idx) => {
     const m = svcMeta[idx] || { icon: ICONS.globe, cls: 'slate' };
@@ -1249,12 +1836,19 @@ function renderHome(heroPop) {
       : s.tone === 'bad' ? ICONS.miniBad
       : '';
     const friendlyReason = humanizeHomeText(s.reason);
+    const isDedicated = Boolean(s.hasDedicatedProxy || s.routeKind === 'Свой прокси');
+    const routeTag = isDedicated
+      ? `<span class="route-tag dedicated">Свой прокси${s.slotCountry ? ' · ' + esc(s.slotCountry) : ''}</span>`
+      : ((connected || hasCommon) ? `<span class="route-tag">Общий прокси</span>` : '');
     return `
       ${idx > 0 ? '<div class="divider tight"></div>' : ''}
       <div class="row clickable" data-open-service="${esc(s.name)}">
         <span class="sq ${m.cls}">${m.icon}</span>
         <div class="row-main">
-          <div class="row-title">${esc(s.name)}</div>
+          <div class="row-title-line">
+            <span class="row-title">${esc(s.name)}</span>
+            ${routeTag}
+          </div>
           ${friendlyReason ? `<div class="row-sub">${esc(friendlyReason)}</div>` : ''}
         </div>
         <div class="row-right">
@@ -1273,7 +1867,7 @@ function renderHome(heroPop) {
           <div class="row-title">Доступно обновление ${esc(state.update.latest)}</div>
           <div class="row-sub">${esc(state.update.busy ? 'Загрузка с GitHub…' : 'Новая версия готова к установке')}</div>
         </div>
-        <button class="btn primary sm" data-action="update-install" ${state.update.busy ? 'disabled' : ''}>${state.update.busy ? 'Загрузка…' : 'Обновить'}</button>
+        <button type="button" class="btn primary btn-h30" data-action="update-install" ${state.update.busy ? 'disabled' : ''}>${state.update.busy ? 'Загрузка…' : 'Обновить'}</button>
       </div>
     </div>
   ` : '';
@@ -1286,8 +1880,8 @@ function renderHome(heroPop) {
           <div class="row-title">Ждём подтверждения оплаты…</div>
           ${state.storeStatus && state.storeStatus !== 'Ждём подтверждения оплаты…' ? `<div class="row-sub">${esc(state.storeStatus)}</div>` : ''}
         </div>
-        ${state.storePendingPaymentUrl ? `<button class="btn tonal sm" data-action="open-pending-payment">Открыть оплату</button>` : ''}
-        <button class="btn sm" data-action="cancel-store-order">Отменить</button>
+        ${state.storePendingPaymentUrl ? `<button type="button" class="btn tonal btn-pill-26" data-action="open-pending-payment">Открыть оплату</button>` : ''}
+        <button type="button" class="btn btn-pill-26" data-action="cancel-store-order">Отменить</button>
       </div>
     </div>
   ` : '';
@@ -1295,41 +1889,128 @@ function renderHome(heroPop) {
   const proxyBadgeTone = state.proxyBadge === 'Подключён' ? 'ok'
     : (state.proxyBadge === 'Переподключение' ? 'warn' : 'muted');
 
-  const proxySectionHtml = unconfigured ? `
-      <div class="card vectra stack-gap stagger-item" style="--i:2;gap:8px">
-        <div class="row" style="align-items:flex-start;gap:8px">
-          <span class="sq cyan">${ICONS.globe}</span>
-          <div class="row-main">
-            <div class="row-title">Чистый IP для ИИ</div>
-            <div class="row-sub">${esc(ui.storeCountry)} · ${ui.storeMonths} мес · подключится сам после оплаты</div>
-          </div>
-          <button class="btn sm" data-open-store="proxy">Изменить</button>
-        </div>
-        <button class="btn primary full" data-home-quick-buy="1" ${state.storeBusy ? 'disabled' : ''}>${state.storeBusy ? 'Создаём заказ…' : ('Подключить чистый IP' + esc(homePriceHint))}</button>
-        ${state.storeStatus && !state.storePendingOrderId ? `<div class="row-sub" style="margin:0;color:var(--cyan-light)">${esc(state.storeStatus)}</div>` : ''}
-        <button class="link-btn" data-action="open-proxy">У меня уже есть прокси</button>
+  const protectionSub = state.modeHint
+    || (state.protection
+      ? 'При опасном IP Guard блокирует запросы к ИИ через прокси.'
+      : 'Guard только предупреждает о риске.');
+  const protectionRowHtml = `
+    <div class="divider"></div>
+    <div class="row ${state.protectionEnabled ? 'clickable' : ''}" ${state.protectionEnabled ? 'data-action="toggle-protection"' : ''}>
+      <div class="row-main">
+        <div class="row-title">Защита по IP</div>
+        <div class="row-sub">${esc(protectionSub)}</div>
       </div>
-  ` : `
+      <button type="button" class="switch ${state.protection ? 'on' : ''}" role="switch" aria-checked="${state.protection ? 'true' : 'false'}" aria-label="Защита по IP"
+        data-action="toggle-protection" ${state.protectionEnabled ? '' : 'disabled'}></button>
+    </div>
+  `;
+
+  let proxySectionHtml = '';
+  if (!connected && hasSavedProxies) {
+    const primaryProxy = pickPrimarySavedProxy(savedProxies, cp.hostPort || extractHostPortJs(slot0 && slot0.url));
+    const keys = savedPrecheckKeys(primaryProxy);
+    const pcRes = (primaryProxy && primaryProxy.precheck) || lookupPrecheck(keys);
+    const pcBusy = isPrecheckBusy(keys);
+    const pcSummary = formatPrecheckSummary(pcRes, pcBusy, '');
+    const primaryTitle = (primaryProxy && (primaryProxy.country || primaryProxy.hostPort || primaryProxy.title)) || 'Прокси';
+    let primarySubHtml = '';
+    if (pcSummary) {
+      primarySubHtml = `<div class="home-proxy-sub tone-${pcSummary.tone}"${pcSummary.title ? ` title="${esc(pcSummary.title)}"` : ''}>${pcBusy ? '<span class="mini-spin"></span>' : ''}<span>${esc(pcSummary.text)}</span></div>`;
+    } else if (primaryProxy && primaryProxy.country && primaryProxy.hostPort) {
+      primarySubHtml = `<div class="home-proxy-sub mono">${esc(primaryProxy.hostPort)}</div>`;
+    } else if (primaryProxy && primaryProxy.scheme) {
+      primarySubHtml = `<div class="home-proxy-sub mono">${esc(primaryProxy.scheme)}</div>`;
+    }
+    const manageLabel = savedProxies.length > 1 ? ('Все прокси (' + savedProxies.length + ')') : 'Управление';
+    proxySectionHtml = `
       <div class="card stagger-item" style="--i:2">
         <div class="row clickable" data-nav="proxy">
           <span class="sq cyan">${ICONS.globe}</span>
-          <div class="row-main"><div class="row-title">${esc(state.proxyTitle || 'Прокси')}</div></div>
+          <div class="row-main">
+            <div class="row-title">Прокси</div>
+          </div>
+          <div class="row-right">
+            <span class="pill ${proxyBadgeTone}">${esc(state.proxyBadge || 'Выключен')}</span>
+            <span class="chev">${ICONS.chev}</span>
+          </div>
+        </div>
+        <div class="home-proxy-row">
+          <div class="home-proxy-info">
+            <div class="home-proxy-title">${esc(primaryTitle)}</div>
+            ${primarySubHtml}
+            ${primaryProxy && primaryProxy.expiresAt ? proxyExpiryBadge(primaryProxy.expiresAt) : ''}
+          </div>
+          <button type="button" class="btn primary btn-h30" data-action="use-saved" data-id="${esc(primaryProxy ? primaryProxy.id : '')}" data-connect="1">Подключить</button>
+        </div>
+        <div class="action-row-2" style="margin-top:8px">
+          <button type="button" class="btn btn-h32" data-nav="proxy">${esc(manageLabel)}</button>
+          <button type="button" class="btn btn-h32" data-action="open-proxy">Добавить</button>
+        </div>
+        ${state.storeStatus && !state.storePendingOrderId ? `<div class="row-sub" style="margin-top:6px;color:var(--cyan-light)">${esc(state.storeStatus)}</div>` : ''}
+        ${protectionRowHtml}
+      </div>
+    `;
+  } else if (unconfigured) {
+    proxySectionHtml = `
+      <div class="card vectra stagger-item" style="--i:2">
+        <div class="row clickable" data-nav="proxy">
+          <span class="sq cyan">${ICONS.globe}</span>
+          <div class="row-main">
+            <div class="row-title">Прокси</div>
+          </div>
+          <div class="row-right">
+            <span class="pill muted">${esc(state.proxyBadge || 'Выключен')}</span>
+            <span class="chev">${ICONS.chev}</span>
+          </div>
+        </div>
+        <div class="summary-inline-row">
+          <span class="summary-inline-meta">${esc(ui.storeCountry)} · ${ui.storeMonths} мес</span>
+          <button type="button" class="inline-text-link" data-open-store="proxy">Изменить</button>
+        </div>
+        <button type="button" class="btn primary full btn-h36" data-home-quick-buy="1" ${state.storeBusy ? 'disabled' : ''}>${state.storeBusy ? 'Создаём заказ…' : ('Купить чистый IP' + esc(homePriceHint))}</button>
+        ${state.storeStatus && !state.storePendingOrderId ? `<div class="row-sub" style="margin-top:6px;color:var(--cyan-light)">${esc(state.storeStatus)}</div>` : ''}
+        <div class="${!signedIn ? 'action-row-2' : 'action-row-1'}" style="margin-top:8px">
+          <button type="button" class="btn btn-h32" data-action="open-proxy">Свой прокси</button>
+          ${!signedIn ? `<button type="button" class="btn btn-h32" data-action="vectra-login" ${authBusy ? 'disabled' : ''}>${authBusy ? 'Вход в браузере…' : 'Войти · Vectra ID'}</button>` : ''}
+        </div>
+        ${protectionRowHtml}
+      </div>
+    `;
+  } else {
+    const activeCountry = cp.country || '';
+    const activeIp = cp.ip || '';
+    const activeHostPort = cp.hostPort || extractHostPortJs(slot0 && slot0.url);
+    const activeScheme = cp.scheme || (slot0 && slot0.scheme) || '';
+    const proxyCardTitle = activeCountry && activeIp
+      ? (activeCountry + ' · ' + activeIp)
+      : (cp.title || activeIp || activeHostPort || state.proxyTitle || 'Прокси');
+    const proxySubParts = [];
+    if (activeHostPort && proxyCardTitle.indexOf(activeHostPort) === -1) proxySubParts.push(activeHostPort);
+    if (activeIp && proxyCardTitle.indexOf(activeIp) === -1) proxySubParts.push('IP ' + activeIp);
+    const overrideNote = overrides.length > 0
+      ? overrides.map(o => o.service + ': свой прокси' + (o.country ? ' (' + o.country + ')' : '')).join(' · ')
+      : '';
+    proxySectionHtml = `
+      <div class="card stagger-item" style="--i:2">
+        <div class="row clickable" data-nav="proxy">
+          <span class="sq cyan">${ICONS.globe}</span>
+          <div class="row-main">
+            <div class="row-title-line">
+              <span class="row-title">${esc(proxyCardTitle)}</span>
+              ${activeScheme ? `<span class="proto-pill">${esc(activeScheme)}</span>` : ''}
+            </div>
+            ${proxySubParts.length > 0 ? `<div class="row-sub" style="font-family:var(--font-mono)">${esc(proxySubParts.join(' · '))}</div>` : ''}
+            ${overrideNote ? `<div class="home-override-note">${esc(overrideNote)}</div>` : ''}
+          </div>
           <div class="row-right">
             <span class="pill ${proxyBadgeTone}">${esc(state.proxyBadge)}</span>
             <span class="chev">${ICONS.chev}</span>
           </div>
         </div>
-        <div class="divider"></div>
-        <div class="row">
-          <div class="row-main">
-            <div class="row-title">Защита по IP</div>
-            <div class="row-sub">${esc(state.modeHint)}</div>
-          </div>
-          <button class="switch ${state.protection ? 'on' : ''}" role="switch" aria-checked="${state.protection ? 'true' : 'false'}"
-            data-action="toggle-protection" ${state.protectionEnabled ? '' : 'disabled'}></button>
-        </div>
+        ${protectionRowHtml}
       </div>
-  `;
+    `;
+  }
 
   return {
     header: renderHeader(true),
@@ -1344,7 +2025,6 @@ function renderHome(heroPop) {
         <div class="hero-body">
           <div class="hero-title">${esc(state.verdict)}</div>
           <div class="hero-sub">${esc(humanizeHomeText(state.status))}</div>
-          ${heroNeedsProxyCta ? `<div class="hero-cta"><button class="btn primary sm" data-home-quick-buy="1" ${state.storeBusy ? 'disabled' : ''}>${state.storeBusy ? 'Создаём заказ…' : ('Подключить чистый IP' + esc(homePriceHint))}</button></div>` : ''}
         </div>
       </div>
 
@@ -1363,25 +2043,12 @@ function renderHome(heroPop) {
         </div>
       </div>
 
-      ${!unconfigured ? `
-        <div class="card vectra stagger-item" style="--i:4">
-          <div class="row">
-            <span class="sq cyan">${ICONS.vectra}</span>
-            <div class="row-main">
-              <div class="row-title">Vectra Connect</div>
-              <div class="row-sub">Лучший VPN-сервис для быстрой и стабильной работы</div>
-            </div>
-            <button class="btn tonal sm" data-action="open-vectra">Открыть</button>
-          </div>
-        </div>
-      ` : ''}
-
       <div class="footer">
         <span class="footer-note ${scanning ? 'scanning' : ''}">
           ${scanning ? '<span class="pulse-dot"></span>' : ''}
           <span>${esc(state.lastResult)}</span>
         </span>
-        <button class="btn primary" data-action="check-address" ${state.checkEnabled ? '' : 'disabled'}>${esc(state.checkText || 'Проверить адрес')}</button>
+        <button type="button" class="btn ${state.checkEnabled ? 'primary' : ''} btn-h32" data-action="check-address" ${state.checkEnabled ? '' : 'disabled'}>${esc(state.checkText || 'Проверить адрес')}</button>
       </div>
     `
   };
@@ -1394,6 +2061,13 @@ function renderProxySlot(slot, idx, isPrimary, staggerIdx) {
   const segBtns = schemes.map(s =>
     `<button type="button" class="${slot.scheme === s ? 'active' : ''}" data-slot-scheme="${idx}:${s}" ${locked ? 'disabled' : ''}>${s}</button>`
   );
+  const slotHp = extractHostPortJs(slot.url || slot.address || '').toLowerCase();
+  const slotEpKey = slotHp ? (String(slot.scheme || 'HTTP').toLowerCase() + '|' + slotHp) : '';
+  const pcKeys = ['slot:' + idx];
+  if (slotEpKey) pcKeys.push(slotEpKey);
+  const pcRes = lookupPrecheck(pcKeys);
+  const pcBusy = isPrecheckBusy(pcKeys);
+  const hasVal = Boolean(String(slot.url || '').trim() || (slot.byField && String(slot.address || '').trim()));
   return `
     <div class="card stagger-item" style="--i:${staggerIdx || 0}">
       ${!isPrimary ? `<div class="card-label" style="margin-bottom:6px">${esc(slot.name)}</div>` : ''}
@@ -1425,18 +2099,20 @@ function renderProxySlot(slot, idx, isPrimary, staggerIdx) {
         <label class="field-label">Строка прокси · логин:пароль@адрес:порт</label>
         <input class="input mono" type="${slot.reveal ? 'text' : 'password'}" value="${esc(slot.url)}" placeholder="user:pass@host:port" data-slot-url="${idx}" ${locked ? 'disabled' : ''}>
       `}
+      <label class="check-row" style="color:var(--muted);margin-top:7px">
+        <input type="checkbox" data-slot-reveal="${idx}" ${slot.reveal ? 'checked' : ''}>
+        ${slot.byField ? 'Показать пароль' : 'Показать строку'}
+      </label>
       <div class="btn-row">
         <div class="btn-group">
-          ${!slot.byField ? `<button class="btn tonal sm" data-action="paste-proxy" data-idx="${idx}" ${locked ? 'disabled' : ''}>Вставить</button>` : ''}
-          <label class="check-row" style="color:var(--muted);margin-left:4px">
-            <input type="checkbox" data-slot-reveal="${idx}" ${slot.reveal ? 'checked' : ''}>
-            ${slot.byField ? 'Показать пароль' : 'Показать строку'}
-          </label>
+          ${!slot.byField ? `<button type="button" class="btn tonal btn-h32" data-action="paste-proxy" data-idx="${idx}" ${locked ? 'disabled' : ''}>Вставить</button>` : ''}
+          <button type="button" class="btn btn-h32" data-precheck-slot="${idx}" ${pcBusy || !hasVal ? 'disabled' : ''}>${pcBusy ? '<span class="mini-spin"></span> Проверяем…' : 'Проверить'}</button>
         </div>
         ${isPrimary ? `
-          <button class="btn ${state.relayActive ? 'danger-ghost' : 'primary'}" data-action="toggle-connect" ${state.startEnabled ? '' : 'disabled'}>${esc(state.startText)}</button>
+          <button type="button" class="btn ${state.relayActive ? 'danger-ghost' : 'primary'} btn-h32" data-action="toggle-connect" ${state.startEnabled ? '' : 'disabled'}>${esc(state.startText)}</button>
         ` : ''}
       </div>
+      ${renderPrecheckBadges(pcRes, pcBusy)}
     </div>
   `;
 }
@@ -1444,6 +2120,52 @@ function renderProxySlot(slot, idx, isPrimary, staggerIdx) {
 function renderProxyPage() {
   const slots = state.proxySlots || [];
   const saved = state.savedProxies || [];
+  const anyPcBusy = isAnyPrecheckBusy();
+  const showSearch = saved.length > 4;
+  const searchQuery = showSearch ? String(ui.proxyListSearch || '').trim().toLowerCase() : '';
+  const filteredSaved = searchQuery ? saved.filter(item => matchesProxySearch(item, searchQuery)) : saved;
+
+  const savedRowsHtml = filteredSaved.length === 0
+    ? `<div class="proxy-empty">Ничего не найдено</div>`
+    : filteredSaved.map(item => {
+        const keys = savedPrecheckKeys(item);
+        const pcRes = item.precheck || lookupPrecheck(keys);
+        const pcBusy = isPrecheckBusy(keys);
+        const activeSlots = Array.isArray(item.activeSlots) ? item.activeSlots : [];
+        const isCommonSlot = activeSlots.indexOf('Общий') !== -1;
+        const isActiveNow = isCommonSlot && Boolean(state.relayActive);
+        const extraServiceSlots = activeSlots.filter(s => s !== 'Общий');
+        const mainLabel = item.country || item.hostPort || item.title || 'Прокси';
+        const monoHost = item.country && item.hostPort ? extractHostOnlyJs(item.hostPort) : '';
+        const pcSummary = formatPrecheckSummary(pcRes, pcBusy, '');
+        const svcPrefix = extraServiceSlots.length > 0 ? (extraServiceSlots.join(', ') + ' · ') : '';
+        const statusTone = pcSummary ? pcSummary.tone : 'muted';
+        const statusText = pcSummary ? (svcPrefix + pcSummary.text) : (svcPrefix + 'Не проверен');
+        const statusTitle = pcSummary && pcSummary.title ? pcSummary.title : '';
+        return `
+          <div class="u-proxy-row ${isActiveNow ? 'is-selected' : ''}">
+            <div class="u-proxy-mid">
+              <div class="u-proxy-line1">
+                <span class="u-proxy-title">${esc(mainLabel)}</span>
+                ${monoHost ? `<span class="u-proxy-ip">${esc(monoHost)}</span>` : ''}
+              </div>
+              <div class="u-proxy-status tone-${statusTone}"${statusTitle ? ` title="${esc(statusTitle)}"` : ''}>
+                ${pcBusy ? '<span class="mini-spin"></span>' : ''}
+                <span>${esc(statusText)}</span>
+              </div>
+              ${item.expiresAt ? proxyExpiryBadge(item.expiresAt) : ''}
+            </div>
+            <div class="u-proxy-actions">
+              <button type="button" class="btn btn-pill-26" data-action="precheck-saved" data-precheck-id="${esc(item.id)}" ${pcBusy ? 'disabled' : ''}>${pcBusy ? '<span class="mini-spin"></span>' : 'Тест'}</button>
+              ${isActiveNow
+                ? `<button type="button" class="btn btn-pill-26 is-connected" disabled>Подключён</button>`
+                : `<button type="button" class="btn btn-pill-26 tonal" data-action="use-saved" data-id="${esc(item.id)}" data-connect="1">Подключить</button>`}
+              <button type="button" class="btn btn-pill-26 danger-ghost icon-26" data-action="del-saved" data-id="${esc(item.id)}" title="Удалить прокси" aria-label="Удалить прокси">${ICONS.trash}</button>
+            </div>
+          </div>
+        `;
+      }).join('');
+
   return {
     header: renderHeader(false, 'Общий прокси'),
     body: `
@@ -1451,16 +2173,21 @@ function renderProxyPage() {
       ${slots[0] ? renderProxySlot(slots[0], 0, true, 0) : ''}
 
       ${saved.length > 0 ? `
-        <div class="card stagger-item" style="--i:1">
-          <div class="card-label">Сохранённые прокси</div>
-          ${saved.map(item => `
-            <div class="saved-row">
-              <span class="saved-name">${esc(item.title)}</span>
-              <button class="btn tonal sm" data-action="use-saved" data-id="${esc(item.id)}">Выбрать</button>
-              <button class="btn sm ${ui.copiedId === item.id ? 'copied' : ''}" data-action="copy-saved" data-id="${esc(item.id)}">${ui.copiedId === item.id ? 'Скопировано' : 'Копировать'}</button>
-              <button class="btn sm danger-ghost" data-action="del-saved" data-id="${esc(item.id)}">×</button>
+        <div class="card stack-gap stagger-item" style="--i:1;gap:8px">
+          <div class="row" style="min-height:26px">
+            <div class="card-label" style="margin:0">Сохранённые прокси (${saved.length})</div>
+            <span class="spacer"></span>
+            ${!showSearch ? `<button type="button" class="btn btn-pill-26" data-action="precheck-all" ${anyPcBusy ? 'disabled' : ''}>${anyPcBusy ? '<span class="mini-spin"></span> Проверяем…' : 'Проверить все'}</button>` : ''}
+          </div>
+          ${showSearch ? `
+            <div class="search-toolbar">
+              <input class="input search-input-30" type="search" data-proxy-list-search value="${esc(ui.proxyListSearch)}" placeholder="Поиск по стране или IP…">
+              <button type="button" class="btn btn-h30" data-action="precheck-all" ${anyPcBusy ? 'disabled' : ''}>${anyPcBusy ? '<span class="mini-spin"></span> Проверяем…' : 'Проверить все'}</button>
             </div>
-          `).join('')}
+          ` : ''}
+          <div class="proxy-group-list ${showSearch ? 'scrollable-240' : ''}">
+            ${savedRowsHtml}
+          </div>
         </div>
       ` : ''}
 
@@ -1907,6 +2634,12 @@ function renderStoreDetail() {
         const secretLabel = item.accountPass ? 'Пароль' : (parts && parts.pass ? 'Пароль прокси' : (item.cardCvc ? 'CVC' : ''));
         const secretPlain = item.accountPass || (parts && parts.pass) || item.cardCvc || '';
         const secretMasked = item.cardCvc && !item.accountPass && !(parts && parts.pass) ? '•••' : '••••••••';
+        const pPcKey = 'purchase:' + secretKey;
+        const pEpKey = parts ? (parts.proto.toLowerCase() + '|' + parts.hostPort.toLowerCase()) : '';
+        const pPcKeys = [pPcKey];
+        if (pEpKey) pPcKeys.push(pEpKey);
+        const pPcRes = lookupPrecheck(pPcKeys);
+        const pPcBusy = isPrecheckBusy(pPcKeys);
         return `
         <div class="card stack-gap stagger-item" style="--i:${Math.min(idx + 1, 5)}">
           <div class="row" style="justify-content:space-between;align-items:center">
@@ -1933,8 +2666,17 @@ function renderStoreDetail() {
             ${parts ? `<button class="btn tonal sm ${ui.copiedTextKey === item.id + ':hp' ? 'copied' : ''}" data-action="copy-text" data-copy-key="${esc(item.id + ':hp')}" data-text="${esc(parts.hostPort)}">${ui.copiedTextKey === item.id + ':hp' ? 'Скопировано' : 'Host:Port'}</button>` : ''}
             ${parts ? `<button class="btn tonal sm ${ui.copiedTextKey === item.id + ':u' ? 'copied' : ''}" data-action="copy-text" data-copy-key="${esc(item.id + ':u')}" data-text="${esc(parts.user)}">${ui.copiedTextKey === item.id + ':u' ? 'Скопировано' : 'Логин'}</button>` : ''}
             ${parts ? `<button class="btn tonal sm ${ui.copiedTextKey === item.id + ':p' ? 'copied' : ''}" data-action="copy-text" data-copy-key="${esc(item.id + ':p')}" data-text="${esc(parts.pass)}">${ui.copiedTextKey === item.id + ':p' ? 'Скопировано' : 'Пароль'}</button>` : ''}
-            ${item.proxyLine ? `<button class="btn sm primary" data-connect-purchased="${esc(item.proxyLine)}" data-country="${esc(item.country || '')}" data-bind="${esc(effBind)}">${effBind ? 'Привязать к ' + esc(effBind) : 'Подключить прокси'}</button>` : ''}
           </div>
+          ${item.proxyLine ? `
+            ${renderPrecheckBadges(pPcRes, pPcBusy)}
+            <div class="chip-row">
+              <button type="button" class="btn sm primary" data-connect-purchased="${esc(item.proxyLine)}" data-country="${esc(item.country || '')}" data-bind="">Подключить как общий</button>
+              <button type="button" class="btn sm ${effBind === 'Claude' ? 'primary' : 'tonal'}" data-assign-purchased-service="Claude" data-proxy-line="${esc(item.proxyLine)}" data-country="${esc(item.country || '')}">Для Claude</button>
+              <button type="button" class="btn sm ${effBind === 'ChatGPT' ? 'primary' : 'tonal'}" data-assign-purchased-service="ChatGPT" data-proxy-line="${esc(item.proxyLine)}" data-country="${esc(item.country || '')}">Для ChatGPT</button>
+              <button type="button" class="btn sm ${effBind === 'Antigravity' ? 'primary' : 'tonal'}" data-assign-purchased-service="Antigravity" data-proxy-line="${esc(item.proxyLine)}" data-country="${esc(item.country || '')}">Для Antigravity</button>
+              <button type="button" class="btn sm" data-precheck-line="${esc(item.proxyLine)}" data-precheck-key="${esc(pPcKey)}" ${pPcBusy ? 'disabled' : ''}>${pPcBusy ? '<span class="mini-spin"></span>' : 'Проверить'}</button>
+            </div>
+          ` : ''}
           ${canManage ? `
             <div class="btn-group" style="flex-wrap:wrap;gap:6px;padding-top:4px;border-top:1px solid var(--border-muted)">
               <button class="btn tonal sm" data-store-renew="${esc(effOid)}" data-renew-months="1" ${state.storeBusy ? 'disabled' : ''}>Продлить +1 мес</button>
@@ -1951,13 +2693,139 @@ function renderStoreDetail() {
 
 function renderServiceDetail() {
   const name = state.selectedService || 'Claude';
+  const svcIndex = name === 'Claude' ? 1 : (name === 'ChatGPT' ? 2 : (name === 'Antigravity' ? 3 : 1));
   const svc = (state.services || []).find(s => s.name === name) || { name, status: 'Выключен', tone: 'muted', reason: '' };
   const tone = svc.tone === 'ok' ? 'ok' : svc.tone === 'warn' ? 'warn' : svc.tone === 'bad' ? 'bad' : 'neutral';
   const heroIcon = tone === 'ok' ? ICONS.heroOk : (tone === 'warn' || tone === 'bad') ? ICONS.heroWarn : ICONS.shield;
   const noProxy = isUnconfiguredState(state);
+  const signedIn = isSignedInAuth(state);
+  const authBusy = Boolean(state.storeAuth && state.storeAuth.busy);
   const pProxy = storeProd('proxy');
   const buyMonths = noProxy ? ui.storeMonths : 1;
   const buyPriceHint = variantPriceHint(pProxy, [String(buyMonths), buyMonths + 'm']);
+
+  const slots = state.proxySlots || [];
+  const slot0 = slots[0] || null;
+  const svcSlot = slots[svcIndex] || null;
+  const commonUrl = slot0 ? String(slot0.url || '').trim() : '';
+  const hasCommon = Boolean(state.hasConfiguredProxy || commonUrl);
+  const cp = state.commonProxy || {};
+  const commonScheme = cp.scheme || (slot0 && slot0.scheme) || '';
+  const commonHostPort = cp.hostPort || extractHostPortJs(commonUrl);
+  const commonHostOnly = extractHostOnlyJs(commonHostPort);
+  const commonCountry = cp.country || '';
+  const svcUrl = svcSlot ? String(svcSlot.url || '').trim() : '';
+  const hasDedicated = Boolean(svc.hasDedicatedProxy || svcUrl || svc.routeKind === 'Свой прокси');
+  const svcHostPort = svc.slotHostPort || extractHostPortJs(svcUrl);
+  const svcScheme = String(svc.slotScheme || (svcSlot && svcSlot.scheme) || '').toUpperCase();
+  const saved = state.savedProxies || [];
+  const hasSaved = saved.length > 0;
+  const anyPcBusy = isAnyPrecheckBusy();
+
+  const routePillText = hasDedicated ? 'Свой' : (hasCommon ? 'Общий' : 'Не выбран');
+  const routePillTone = hasDedicated ? 'ok' : 'muted';
+
+  const showSearch = saved.length > 4;
+  const searchQuery = showSearch ? String(ui.serviceProxySearch || '').trim().toLowerCase() : '';
+  const filteredSaved = searchQuery ? saved.filter(item => matchesProxySearch(item, searchQuery)) : saved;
+  const showCommon = hasCommon && (
+    !searchQuery
+    || 'общий прокси'.indexOf(searchQuery) !== -1
+    || (commonCountry + ' ' + commonHostPort).toLowerCase().indexOf(searchQuery) !== -1
+  );
+
+  const commonPcKeys = ['slot:0'];
+  if (commonScheme && commonHostPort) commonPcKeys.push(commonScheme.toLowerCase() + '|' + commonHostPort.toLowerCase());
+  const commonMatchSaved = commonHostPort
+    ? saved.find(p => p.hostPort && p.hostPort.toLowerCase() === commonHostPort.toLowerCase())
+    : null;
+  const commonPcRes = lookupPrecheck(commonPcKeys) || (commonMatchSaved && commonMatchSaved.precheck) || null;
+  const commonPcBusy = isPrecheckBusy(commonPcKeys) || (commonMatchSaved ? isPrecheckBusy(savedPrecheckKeys(commonMatchSaved)) : false);
+  const commonPcSummary = formatPrecheckSummary(commonPcRes, commonPcBusy, name);
+  const commonSelected = !hasDedicated;
+
+  const commonRowHtml = showCommon ? `
+    <div class="u-proxy-row ${commonSelected ? 'is-selected' : 'clickable'}" ${hasDedicated ? `data-assign-service-common="${esc(name)}"` : ''}>
+      <span class="radio-ind ${commonSelected ? 'checked' : ''}" aria-hidden="true">${commonSelected ? ICONS.radioCheck : ''}</span>
+      <div class="u-proxy-mid">
+        <div class="u-proxy-line1">
+          <span class="u-proxy-title">Общий прокси</span>
+          ${commonHostOnly ? `<span class="u-proxy-ip">${esc(commonHostOnly)}</span>` : ''}
+        </div>
+        <div class="u-proxy-status tone-${commonPcSummary ? commonPcSummary.tone : 'muted'}"${commonPcSummary && commonPcSummary.title ? ` title="${esc(commonPcSummary.title)}"` : ''}>
+          ${commonPcBusy ? '<span class="mini-spin"></span>' : ''}
+          <span>${esc(commonPcSummary ? commonPcSummary.text : 'Не проверен')}</span>
+        </div>
+      </div>
+      <div class="u-proxy-actions">
+        <button type="button" class="btn btn-pill-26" data-precheck-slot="0" ${commonPcBusy ? 'disabled' : ''}>${commonPcBusy ? '<span class="mini-spin"></span>' : 'Тест'}</button>
+      </div>
+    </div>
+  ` : '';
+
+  const savedRowsHtml = filteredSaved.map(item => {
+    const keys = savedPrecheckKeys(item);
+    const pcRes = item.precheck || lookupPrecheck(keys);
+    const pcBusy = isPrecheckBusy(keys);
+    const pcSummary = formatPrecheckSummary(pcRes, pcBusy, name);
+    const activeSlots = Array.isArray(item.activeSlots) ? item.activeSlots : [];
+    const isDedicatedActive = hasDedicated && (
+      activeSlots.indexOf(name) !== -1
+      || Boolean(
+        svcHostPort && item.hostPort
+        && item.hostPort.toLowerCase() === svcHostPort.toLowerCase()
+        && (!svcScheme || !item.scheme || String(item.scheme).toUpperCase() === svcScheme)
+      )
+    );
+    const mainLabel = item.country || item.hostPort || item.title || 'Прокси';
+    const monoHost = item.country && item.hostPort ? extractHostOnlyJs(item.hostPort) : '';
+    return `
+      <div class="u-proxy-row ${isDedicatedActive ? 'is-selected' : 'clickable'}" ${!isDedicatedActive ? `data-assign-service="${esc(name)}" data-id="${esc(item.id)}"` : ''}>
+        <span class="radio-ind ${isDedicatedActive ? 'checked' : ''}" aria-hidden="true">${isDedicatedActive ? ICONS.radioCheck : ''}</span>
+        <div class="u-proxy-mid">
+          <div class="u-proxy-line1">
+            <span class="u-proxy-title">${esc(mainLabel)}</span>
+            ${monoHost ? `<span class="u-proxy-ip">${esc(monoHost)}</span>` : ''}
+          </div>
+          <div class="u-proxy-status tone-${pcSummary ? pcSummary.tone : 'muted'}"${pcSummary && pcSummary.title ? ` title="${esc(pcSummary.title)}"` : ''}>
+            ${pcBusy ? '<span class="mini-spin"></span>' : ''}
+            <span>${esc(pcSummary ? pcSummary.text : 'Не проверен')}</span>
+          </div>
+        </div>
+        <div class="u-proxy-actions">
+          <button type="button" class="btn btn-pill-26" data-action="precheck-saved" data-precheck-id="${esc(item.id)}" ${pcBusy ? 'disabled' : ''}>${pcBusy ? '<span class="mini-spin"></span>' : 'Тест'}</button>
+        </div>
+      </div>
+    `;
+  }).join('');
+
+  const totalListRows = (showCommon ? 1 : 0) + filteredSaved.length;
+  const listScrollable = saved.length > 4 || totalListRows > 4;
+
+  const manualOpen = Boolean(ui.svcManualOpen[name]);
+  const manualScheme = ui.svcManualScheme[name] || 'SOCKS5';
+  const manualLine = ui.svcManualLine[name] || '';
+  const manualKey = 'svc-manual:' + name;
+  const manualPcRes = lookupPrecheck([manualKey]);
+  const manualPcBusy = isPrecheckBusy([manualKey]);
+  const manualPcSummary = formatPrecheckSummary(manualPcRes, manualPcBusy, name);
+  const manualSchemes = ['HTTP', 'HTTPS', 'SOCKS5'];
+  const manualSegBtns = manualSchemes.map(sc =>
+    `<button type="button" class="${manualScheme === sc ? 'active' : ''}" data-svc-manual-scheme="${esc(name)}:${sc}">${sc}</button>`
+  );
+
+  const manualDrawerHtml = manualOpen ? `
+    <div class="svc-manual-box">
+      ${renderSegmented('svc-manual-' + name, manualSegBtns, Math.max(0, manualSchemes.indexOf(manualScheme)), '', 'margin:0')}
+      <input class="input mono" type="text" data-svc-manual-input="${esc(name)}" value="${esc(manualLine)}" placeholder="user:pass@host:port">
+      <div class="action-row-2">
+        <button type="button" class="btn btn-h32" data-precheck-svc-manual="${esc(name)}" ${manualPcBusy || !manualLine.trim() ? 'disabled' : ''}>${manualPcBusy ? '<span class="mini-spin"></span> Проверяем…' : 'Проверить'}</button>
+        <button type="button" class="btn primary btn-h32" data-apply-svc-manual="${esc(name)}" ${!manualLine.trim() ? 'disabled' : ''}>Применить</button>
+      </div>
+      ${manualPcSummary ? `<div class="u-proxy-status tone-${manualPcSummary.tone}">${manualPcBusy ? '<span class="mini-spin"></span>' : ''}<span>${esc(manualPcSummary.text)}</span></div>` : ''}
+    </div>
+  ` : '';
+
   const rows = [];
   rows.push(['Маршрут', svc.routeKind || 'Общий прокси', false]);
   if (svc.ip) rows.push(['IP выхода', svc.ip, true]);
@@ -1982,16 +2850,50 @@ function renderServiceDetail() {
         </div>
       </div>
 
-      <div class="card vectra stack-gap stagger-item" style="--i:1;gap:8px">
-        <div class="row" style="align-items:flex-start;gap:8px">
-          <span class="sq cyan">${ICONS.globe}</span>
-          <div class="row-main">
-            <div class="row-title">${noProxy ? 'Чистый IP для ИИ' : ('Личный IP для ' + esc(name))}</div>
-            <div class="row-sub">${esc(ui.storeCountry)} · ${buyMonths} мес · ${noProxy ? 'подключится сам после оплаты' : ('привяжется к ' + esc(name) + ' автоматически')}</div>
-          </div>
-          <button class="btn sm" data-open-store="proxy">Изменить</button>
+      <div class="card stack-gap stagger-item" style="--i:1;gap:8px">
+        <div class="row" style="min-height:24px">
+          <div class="row-title">Прокси для ${esc(name)}</div>
+          <span class="spacer"></span>
+          <span class="pill ${routePillTone}">${esc(routePillText)}</span>
         </div>
-        <button class="btn primary full" data-service-quick-buy="${noProxy ? '' : esc(name)}" ${state.storeBusy ? 'disabled' : ''}>${state.storeBusy ? 'Создаём заказ…' : (noProxy ? ('Подключить чистый IP' + esc(buyPriceHint)) : ('Купить личный IP для ' + esc(name) + esc(buyPriceHint)))}</button>
+        ${hasSaved ? `
+          ${showSearch ? `
+            <div class="search-toolbar">
+              <input class="input search-input-30" type="search" data-service-proxy-search value="${esc(ui.serviceProxySearch)}" placeholder="Поиск по стране или IP…">
+              <button type="button" class="btn btn-h30" data-action="precheck-all" ${anyPcBusy ? 'disabled' : ''}>${anyPcBusy ? '<span class="mini-spin"></span> Проверяем…' : 'Проверить все'}</button>
+            </div>
+          ` : `
+            <div class="row" style="min-height:26px">
+              <div class="card-label" style="margin:0">Выберите прокси</div>
+              <span class="spacer"></span>
+              <button type="button" class="btn btn-pill-26" data-action="precheck-all" ${anyPcBusy ? 'disabled' : ''}>${anyPcBusy ? '<span class="mini-spin"></span> Проверяем…' : 'Проверить все'}</button>
+            </div>
+          `}
+          <div class="proxy-group-list ${listScrollable ? 'scrollable-224' : ''}">
+            ${totalListRows > 0 ? (commonRowHtml + savedRowsHtml) : `<div class="proxy-empty">Ничего не найдено</div>`}
+          </div>
+          <div class="action-row-2">
+            <button type="button" class="btn btn-h32 ${manualOpen ? 'tonal' : ''}" data-toggle-svc-manual="${esc(name)}">Свой прокси</button>
+            <button type="button" class="btn tonal btn-h32" data-service-quick-buy="${esc(name)}" ${state.storeBusy ? 'disabled' : ''}>${state.storeBusy ? 'Создаём заказ…' : ('Купить IP' + esc(buyPriceHint))}</button>
+          </div>
+        ` : `
+          ${hasCommon ? `
+            <div class="row" style="min-height:26px">
+              <div class="card-label" style="margin:0">Выберите прокси</div>
+              <span class="spacer"></span>
+              <button type="button" class="btn btn-pill-26" data-action="precheck-all" ${anyPcBusy ? 'disabled' : ''}>${anyPcBusy ? '<span class="mini-spin"></span> Проверяем…' : 'Проверить все'}</button>
+            </div>
+            <div class="proxy-group-list">
+              ${commonRowHtml}
+            </div>
+          ` : `<div class="row-sub" style="margin:0">Сохранённых прокси пока нет — подключите чистый IP или введите свой.</div>`}
+          <button type="button" class="btn primary full btn-h36" data-service-quick-buy="${noProxy ? '' : esc(name)}" ${state.storeBusy ? 'disabled' : ''}>${state.storeBusy ? 'Создаём заказ…' : ('Купить IP для ' + esc(name) + esc(buyPriceHint))}</button>
+          <div class="${!signedIn ? 'action-row-2' : 'action-row-1'}">
+            <button type="button" class="btn btn-h32 ${manualOpen ? 'tonal' : ''}" data-toggle-svc-manual="${esc(name)}">Свой прокси</button>
+            ${!signedIn ? `<button type="button" class="btn btn-h32" data-action="vectra-login" ${authBusy ? 'disabled' : ''}>${authBusy ? 'Вход…' : 'Vectra ID'}</button>` : ''}
+          </div>
+        `}
+        ${manualDrawerHtml}
         ${state.storeStatus ? `<div class="row-sub" style="margin:0;color:var(--cyan-light)">${esc(state.storeStatus)}</div>` : ''}
       </div>
 
@@ -1999,7 +2901,7 @@ function renderServiceDetail() {
         <div class="row" style="min-height:20px;margin-bottom:4px">
           <div class="card-label" style="margin:0">Технические сведения</div>
           <span class="spacer"></span>
-          <button class="btn tonal sm ${ui.reportCopied ? 'copied' : ''}" data-action="copy-report">${ui.reportCopied ? 'Скопировано' : 'Скопировать отчёт'}</button>
+          <button type="button" class="btn tonal btn-pill-26 ${ui.reportCopied ? 'copied' : ''}" data-action="copy-report">${ui.reportCopied ? 'Скопировано' : 'Скопировать отчёт'}</button>
         </div>
         ${rows.map((r, i) => `
           ${i > 0 ? '<div class="divider tight"></div>' : ''}
@@ -2015,7 +2917,7 @@ function renderServiceDetail() {
           <span class="sq cyan">${ICONS.sliders}</span>
           <div class="row-main">
             <div class="row-title">Настроить отдельный прокси</div>
-            <div class="row-sub">Выделить собственный IP для ${esc(name)}</div>
+            <div class="row-sub">Расширенные маршруты и параметры слотов</div>
           </div>
           <span class="chev">${ICONS.chev}</span>
         </div>
@@ -2032,10 +2934,16 @@ function getFocusDescriptor(el) {
     selector = '[data-slot-url="' + el.dataset.slotUrl + '"]';
   } else if (el.dataset && el.dataset.slotField !== undefined) {
     selector = '[data-slot-field="' + el.dataset.slotField + '"]';
+  } else if (el.dataset && el.dataset.svcManualInput !== undefined) {
+    selector = '[data-svc-manual-input="' + el.dataset.svcManualInput + '"]';
   } else if (el.dataset && el.dataset.diagField !== undefined) {
     selector = '[data-diag-field="' + el.dataset.diagField + '"]';
   } else if (el.hasAttribute && el.hasAttribute('data-store-country-search')) {
     selector = '[data-store-country-search]';
+  } else if (el.hasAttribute && el.hasAttribute('data-service-proxy-search')) {
+    selector = '[data-service-proxy-search]';
+  } else if (el.hasAttribute && el.hasAttribute('data-proxy-list-search')) {
+    selector = '[data-proxy-list-search]';
   } else if (el.hasAttribute && el.hasAttribute('data-store-country')) {
     selector = '[data-store-country]';
     isText = false;
@@ -2054,16 +2962,27 @@ function getFocusDescriptor(el) {
 
 function computePageStructuralSig(s, routeKey) {
   const page = s.page || 'home';
+  const pcKeys = Object.keys(s.proxyPrechecks || {}).sort().map(k => {
+    const v = s.proxyPrechecks[k];
+    return [k, v && v.status, v && v.checkedAt, v && v.elapsedMs];
+  });
+  const pcBusy = (s.precheckBusy || []).slice().sort();
   if (page === 'proxy') {
     const slotFlags = (s.proxySlots || []).map(sl => [sl.scheme, !!sl.byField, !!sl.reveal]);
-    return JSON.stringify([routeKey, !!s.inputsEnabled, !!s.relayActive, !!s.startEnabled, s.startText, !!s.showRouteOptions, !!s.allowMismatch, s.inputFeedback, (s.savedProxies || []).length, slotFlags]);
+    const savedSig = (s.savedProxies || []).map(p => [p.id, p.scheme, p.hostPort, p.activeSlots, !!p.fromStore]);
+    return JSON.stringify([routeKey, !!s.inputsEnabled, !!s.relayActive, !!s.startEnabled, s.startText, !!s.showRouteOptions, !!s.allowMismatch, s.inputFeedback, savedSig, slotFlags, pcKeys, pcBusy]);
+  }
+  if (page === 'service') {
+    const svc = (s.services || []).find(x => x.name === s.selectedService) || null;
+    const savedSig = (s.savedProxies || []).map(p => [p.id, p.scheme, p.hostPort, p.activeSlots, !!p.fromStore]);
+    return JSON.stringify([routeKey, !!s.hasConfiguredProxy, !!s.relayActive, !!s.storeBusy, s.storeStatus, svc, savedSig, pcKeys, pcBusy]);
   }
   if (page === 'settings') {
     return JSON.stringify([routeKey, !!s.autostart, !!s.dnsCleanupVisible, s.patch, s.update, s.diag]);
   }
   if (page === 'store-detail') {
     const prods = (s.storeProducts || []).map(p => [p.id, !!p.available, p.priceLabel, p.pricesRub, (p.countries || []).length, p.months, p.amountsUsd]);
-    return JSON.stringify([routeKey, !!s.storeBusy, !!s.storeSwitching, s.storeStatus, s.storePendingOrderId, s.storeAuth, (s.purchases || []).length, prods]);
+    return JSON.stringify([routeKey, !!s.storeBusy, !!s.storeSwitching, s.storeStatus, s.storePendingOrderId, s.storeAuth, (s.purchases || []).length, prods, pcKeys, pcBusy]);
   }
   return '';
 }
@@ -2160,6 +3079,118 @@ document.addEventListener('pointermove', (e) => {
 }, { passive: true });
 
 document.addEventListener('click', (e) => {
+  const precheckIdBtn = e.target.closest('[data-precheck-id]');
+  if (precheckIdBtn) {
+    e.stopPropagation();
+    if (!precheckIdBtn.disabled) {
+      post({ type: 'precheck-proxy', id: precheckIdBtn.dataset.precheckId });
+    }
+    return;
+  }
+
+  const precheckSlotBtn = e.target.closest('[data-precheck-slot]');
+  if (precheckSlotBtn) {
+    e.stopPropagation();
+    if (!precheckSlotBtn.disabled) {
+      const idx = Number(precheckSlotBtn.dataset.precheckSlot);
+      const slot = (state && state.proxySlots && state.proxySlots[idx]) || {};
+      const urlInput = document.querySelector('[data-slot-url="' + idx + '"]');
+      const liveLine = slot.byField ? '' : (urlInput ? urlInput.value : (slot.url || ''));
+      post({ type: 'precheck-proxy', idx, scheme: slot.scheme || 'HTTP', line: liveLine });
+    }
+    return;
+  }
+
+  const precheckLineBtn = e.target.closest('[data-precheck-line]');
+  if (precheckLineBtn) {
+    if (!precheckLineBtn.disabled) {
+      post({
+        type: 'precheck-proxy',
+        line: precheckLineBtn.dataset.precheckLine,
+        key: precheckLineBtn.dataset.precheckKey || ''
+      });
+    }
+    return;
+  }
+
+  const precheckSvcManual = e.target.closest('[data-precheck-svc-manual]');
+  if (precheckSvcManual) {
+    if (!precheckSvcManual.disabled) {
+      const svcName = precheckSvcManual.dataset.precheckSvcManual;
+      post({
+        type: 'precheck-proxy',
+        scheme: ui.svcManualScheme[svcName] || 'SOCKS5',
+        line: ui.svcManualLine[svcName] || '',
+        key: 'svc-manual:' + svcName
+      });
+    }
+    return;
+  }
+
+  const toggleSvcManual = e.target.closest('[data-toggle-svc-manual]');
+  if (toggleSvcManual) {
+    const svcName = toggleSvcManual.dataset.toggleSvcManual;
+    ui.svcManualOpen[svcName] = !ui.svcManualOpen[svcName];
+    render(false);
+    return;
+  }
+
+  const svcManualSchemeBtn = e.target.closest('[data-svc-manual-scheme]');
+  if (svcManualSchemeBtn) {
+    const parts = svcManualSchemeBtn.dataset.svcManualScheme.split(':');
+    if (parts.length === 2) {
+      ui.svcManualScheme[parts[0]] = parts[1];
+      render(false);
+    }
+    return;
+  }
+
+  const applySvcManual = e.target.closest('[data-apply-svc-manual]');
+  if (applySvcManual) {
+    if (!applySvcManual.disabled) {
+      const svcName = applySvcManual.dataset.applySvcManual;
+      const line = String(ui.svcManualLine[svcName] || '').trim();
+      if (line) {
+        post({
+          type: 'assign-service-proxy',
+          service: svcName,
+          scheme: ui.svcManualScheme[svcName] || 'SOCKS5',
+          proxyLine: line
+        });
+        ui.svcManualOpen[svcName] = false;
+        render(false);
+      }
+    }
+    return;
+  }
+
+  const assignPurchasedSvc = e.target.closest('[data-assign-purchased-service]');
+  if (assignPurchasedSvc) {
+    post({
+      type: 'assign-service-proxy',
+      service: assignPurchasedSvc.dataset.assignPurchasedService,
+      proxyLine: assignPurchasedSvc.dataset.proxyLine || '',
+      country: assignPurchasedSvc.dataset.country || ''
+    });
+    return;
+  }
+
+  const assignSvcCommon = e.target.closest('[data-assign-service-common]');
+  if (assignSvcCommon) {
+    post({ type: 'assign-service-common', service: assignSvcCommon.dataset.assignServiceCommon });
+    return;
+  }
+
+  const assignSvc = e.target.closest('[data-assign-service]');
+  if (assignSvc) {
+    post({
+      type: 'assign-service-proxy',
+      service: assignSvc.dataset.assignService,
+      id: assignSvc.dataset.id || ''
+    });
+    return;
+  }
+
   const nav = e.target.closest('[data-nav]');
   if (nav) { post({ type: 'nav', page: nav.dataset.nav }); return; }
 
@@ -2279,7 +3310,7 @@ document.addEventListener('click', (e) => {
   }
 
   const act = e.target.closest('[data-action]');
-  if (!act) return;
+  if (!act || act.disabled) return;
   const action = act.dataset.action;
   if (action === 'copy-saved') {
     ui.copiedId = act.dataset.id;
@@ -2308,7 +3339,14 @@ document.addEventListener('click', (e) => {
     post({ type: action, note: ui.diagNote, contact: ui.diagContact });
     return;
   }
-  post({ type: action, idx: act.dataset.idx ? Number(act.dataset.idx) : undefined, id: act.dataset.id, text: act.dataset.text });
+  const msg = {
+    type: action,
+    idx: act.dataset.idx ? Number(act.dataset.idx) : undefined,
+    id: act.dataset.id,
+    text: act.dataset.text
+  };
+  if (act.dataset.connect === '1') msg.connect = true;
+  post(msg);
 });
 
 document.addEventListener('change', (e) => {
@@ -2330,16 +3368,46 @@ document.addEventListener('change', (e) => {
 document.addEventListener('input', (e) => {
   const t = e.target;
   if (t.dataset.slotUrl !== undefined) {
-    post({ type: 'set-url', idx: Number(t.dataset.slotUrl), value: t.value });
+    const idx = Number(t.dataset.slotUrl);
+    if (state && state.proxySlots && state.proxySlots[idx]) state.proxySlots[idx].url = t.value;
+    const pcBtn = document.querySelector('[data-precheck-slot="' + idx + '"]');
+    if (pcBtn) {
+      const pcBusy = isPrecheckBusy(['slot:' + idx]);
+      pcBtn.disabled = pcBusy || !String(t.value || '').trim();
+    }
+    post({ type: 'set-url', idx, value: t.value });
   } else if (t.dataset.slotField !== undefined) {
     const [idx, field] = t.dataset.slotField.split(':');
-    post({ type: 'set-field', idx: Number(idx), field, value: t.value });
+    const nIdx = Number(idx);
+    if (state && state.proxySlots && state.proxySlots[nIdx]) state.proxySlots[nIdx][field] = t.value;
+    if (field === 'address') {
+      const pcBtn = document.querySelector('[data-precheck-slot="' + nIdx + '"]');
+      if (pcBtn) {
+        const pcBusy = isPrecheckBusy(['slot:' + nIdx]);
+        pcBtn.disabled = pcBusy || !String(t.value || '').trim();
+      }
+    }
+    post({ type: 'set-field', idx: nIdx, field, value: t.value });
+  } else if (t.dataset.svcManualInput !== undefined) {
+    const svcName = t.dataset.svcManualInput;
+    ui.svcManualLine[svcName] = t.value;
+    const hasLine = Boolean(String(t.value || '').trim());
+    const pcBtn = document.querySelector('[data-precheck-svc-manual="' + svcName + '"]');
+    if (pcBtn) pcBtn.disabled = isPrecheckBusy(['svc-manual:' + svcName]) || !hasLine;
+    const applyBtn = document.querySelector('[data-apply-svc-manual="' + svcName + '"]');
+    if (applyBtn) applyBtn.disabled = !hasLine;
   } else if (t.dataset.diagField === 'note') {
     ui.diagNote = t.value;
   } else if (t.dataset.diagField === 'contact') {
     ui.diagContact = t.value;
   } else if (t.hasAttribute('data-store-country-search')) {
     ui.storeCountrySearch = t.value;
+    render(false);
+  } else if (t.hasAttribute('data-service-proxy-search')) {
+    ui.serviceProxySearch = t.value;
+    render(false);
+  } else if (t.hasAttribute('data-proxy-list-search')) {
+    ui.proxyListSearch = t.value;
     render(false);
   }
 });

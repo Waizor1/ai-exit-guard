@@ -360,13 +360,23 @@ func (s proxySpec) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	<-done
 }
 
+func isDiagnosticProbeHost(host string) bool {
+	host = strings.ToLower(strings.TrimSuffix(host, "."))
+	switch host {
+	case fallbackIdentityHost, thirdIdentityHost, "ipinfo.io", "ipwho.is", "api.ip.sb":
+		return true
+	default:
+		return aiHost(host) || isIdentityHost(host)
+	}
+}
+
 // Each host reports the exit independently. A rotating proxy cannot establish a single expected IP.
 func (s proxySpec) probeClient() *http.Client {
 	c := newClient()
 	tr := c.Transport.(*http.Transport)
 	tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
 		h, p, e := net.SplitHostPort(addr)
-		if e != nil || p != "443" || (!aiHost(h) && !isIdentityHost(h) && h != fallbackIdentityHost) {
+		if e != nil || p != "443" || !isDiagnosticProbeHost(h) {
 			return nil, errors.New("unexpected host")
 		}
 		return s.tunnel(ctx, h)
@@ -454,7 +464,14 @@ func proxyCommand(ctx context.Context, mode string) int {
 	if mode == "proxy-monitor" {
 		probe := s.probeClient()
 		defer probe.CloseIdleConnections()
-		diagnostic := checker{ctx: ctx, client: newClient(), upstream: probe, viaLocal: true}
+		diagnostic := checker{
+			ctx:             ctx,
+			client:          newClient(),
+			upstream:        probe,
+			viaLocal:        true,
+			cache:           defaultReputationCache(),
+			forceReputation: forceReputationFromEnv(),
+		}
 		diagnostic.trace = func(ctx context.Context, address string) ([]byte, error) {
 			body, _, err := get(ctx, probe, address)
 			return body, err

@@ -83,9 +83,17 @@ final class Monitor: NSObject, ObservableObject {
     var policyDate: () -> Date = Date.init
     var changed: (() -> Void)?
     private var postPurchaseCheck: AnyCancellable?
+    private var purchaseSync: AnyCancellable?
 
     override init() {
         super.init()
+        proxy.syncPurchasedProxies(store.purchases)
+        purchaseSync = store.$purchases
+            .dropFirst()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] items in
+                self?.proxy.syncPurchasedProxies(items)
+            }
         store.onOrderPaid = { [weak self] item in
             guard let self else { return }
             if let line = item.proxyLine, !line.isEmpty {
@@ -553,14 +561,20 @@ final class Monitor: NSObject, ObservableObject {
         guard !running else {return}
         advisoryRetriesLeft = 4
         recoveryDelay=5
-        startCheck()
+        startCheck(forceReputation: false)
+    }
+    func checkManual() {
+        guard !running else {return}
+        advisoryRetriesLeft = 4
+        recoveryDelay=5
+        startCheck(forceReputation: true)
     }
     private func nextRecoveryDelay(_ current:TimeInterval) -> TimeInterval {
         if current < 10 { return 10 }
         if current < 30 { return 30 }
         return 60
     }
-    private func startCheck() {
+    private func startCheck(forceReputation: Bool = false) {
         updateProxy()
         guard online, directProbeAllowed, !running else{return}
         retryAt=nil
@@ -573,6 +587,11 @@ final class Monitor: NSObject, ObservableObject {
         let p=Process(), output=Pipe()
         p.executableURL=Bundle.main.resourceURL!.appendingPathComponent("guard")
         p.standardOutput=output
+        if forceReputation {
+            var env = ProcessInfo.processInfo.environment
+            env["AI_GUARD_FORCE_REPUTATION"] = "1"
+            p.environment = env
+        }
         do {
             let input = try proxy.expected.isEmpty ? nil : proxy.monitorInput(for:p)
             try p.run()
@@ -660,6 +679,14 @@ final class Monitor: NSObject, ObservableObject {
                 } else {self.recoveryDelay=5}
                 self.changed?()
             }
+        }
+    }
+    func setIPProtection(_ enabled:Bool) {
+        if proxy.ready {
+            setProxyOnly(!enabled)
+        } else {
+            proxy.setIPProtectionPreference(enabled)
+            changed?()
         }
     }
     func setProxyOnly(_ enabled:Bool) {

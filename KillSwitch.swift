@@ -47,9 +47,9 @@ final class KillSwitch:ObservableObject {
                 completion(applied)
             }
         }
-        let missing = "Откройте установщик Guard из DMG и разрешите установку помощника."
+        let missing = "Помощник устарел или недоступен. Откройте установщик (.pkg) из DMG, чтобы обновить помощник."
         connection.invalidationHandler = { finish(missing) }
-        connection.interruptionHandler = { finish("Связь с помощником прервалась. Попробуйте ещё раз.") }
+        connection.interruptionHandler = { finish(missing) }
         connection.resume()
         let remote = connection.remoteObjectProxyWithErrorHandler { _ in finish(missing) } as? GuardRuleControl
         remote?.setProtection(enabled) { ok in

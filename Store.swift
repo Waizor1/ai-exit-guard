@@ -176,7 +176,7 @@ enum StoreVault {
 
     static func saveAuth(_ auth: StoreVectraAuth?) {
         guard let auth else {
-            try? LocalVault.save(Data(), name: authVaultName)
+            LocalVault.clear(name: authVaultName)
             return
         }
         guard let data = try? JSONEncoder().encode(auth) else { return }
@@ -213,10 +213,12 @@ final class StoreModel: ObservableObject {
     @Published var revealedPasswordId = ""
     @Published var pendingOrderId = ""
     @Published var pendingPaymentUrl = ""
+    @Published var pendingAuthUrl = ""
     var onOrderPaid: ((StorePurchased) -> Void)?
     private var pollTimer: Timer?
     private var pollInFlight = false
     private var authPollTimer: Timer?
+    private var authPollInFlight = false
     private var openedDirectly = false
     private static let pendingOrderKey = "guardStorePendingOrderId"
     private static let pendingPaymentUrlKey = "guardStorePendingPaymentUrl"
@@ -343,11 +345,8 @@ final class StoreModel: ObservableObject {
     }
 
     func goBack() {
-        authPollTimer?.invalidate()
-        authPollTimer = nil
-        authBusy = false
         revealedPasswordId = ""
-        if !isAwaitingPayment {
+        if !isAwaitingPayment && !authBusy {
             statusMessage = ""
         }
         guard let current = screen else { return }
@@ -361,6 +360,22 @@ final class StoreModel: ObservableObject {
             screen = nil
         } else {
             screen = "list"
+        }
+    }
+
+    func openPendingAuth() {
+        guard let url = Self.validatedWebURL(pendingAuthUrl) else { return }
+        NSWorkspace.shared.open(url)
+    }
+
+    func cancelVectraLogin() {
+        authPollTimer?.invalidate()
+        authPollTimer = nil
+        authPollInFlight = false
+        authBusy = false
+        pendingAuthUrl = ""
+        if !isAwaitingPayment {
+            statusMessage = ""
         }
     }
 
@@ -425,9 +440,11 @@ final class StoreModel: ObservableObject {
                       let sid = rep.sessionId, let urlStr = rep.authUrl,
                       let url = Self.validatedWebURL(urlStr) else {
                     self.authBusy = false
+                    self.pendingAuthUrl = ""
                     self.statusMessage = rep?.detail ?? "Не удалось открыть вход через Vectra ID."
                     return
                 }
+                self.pendingAuthUrl = url.absoluteString
                 NSWorkspace.shared.open(url)
                 self.statusMessage = "Подтвердите вход в браузере…"
                 self.startAuthPolling(sessionId: sid)
@@ -437,27 +454,36 @@ final class StoreModel: ObservableObject {
 
     private func startAuthPolling(sessionId: String) {
         authPollTimer?.invalidate()
+        authPollInFlight = false
         var attempts = 0
-        authPollTimer = Timer.scheduledTimer(withTimeInterval: 2.5, repeats: true) { [weak self] timer in
+        let timer = Timer(timeInterval: 2.5, repeats: true) { [weak self] timer in
             guard let self else { timer.invalidate(); return }
+            guard !self.authPollInFlight else { return }
             attempts += 1
             if attempts > 120 {
                 timer.invalidate()
                 self.authPollTimer = nil
+                self.authPollInFlight = false
                 self.authBusy = false
+                self.pendingAuthUrl = ""
                 self.statusMessage = "Время входа через Vectra ID истекло."
                 return
             }
+            self.authPollInFlight = true
             DispatchQueue.global(qos: .utility).async {
-                guard let raw = self.runGuardCLI(["store-auth-poll", sessionId]),
-                      let rep = try? JSONDecoder().decode(StoreAuthPollReport.self, from: raw) else { return }
+                let raw = self.runGuardCLI(["store-auth-poll", sessionId])
+                let rep = raw.flatMap { try? JSONDecoder().decode(StoreAuthPollReport.self, from: $0) }
                 DispatchQueue.main.async {
+                    self.authPollInFlight = false
+                    guard self.authBusy else { return }
+                    guard let rep else { return }
                     if rep.state == "authenticated",
                        let tok = rep.token, !tok.isEmpty,
                        let uid = rep.vectraUserId {
                         timer.invalidate()
                         self.authPollTimer = nil
                         self.authBusy = false
+                        self.pendingAuthUrl = ""
                         let newAuth = StoreVectraAuth(
                             token: tok,
                             vectraUserId: uid,
@@ -471,11 +497,14 @@ final class StoreModel: ObservableObject {
                         timer.invalidate()
                         self.authPollTimer = nil
                         self.authBusy = false
+                        self.pendingAuthUrl = ""
                         self.statusMessage = rep.detail ?? "Вход не завершён."
                     }
                 }
             }
         }
+        RunLoop.main.add(timer, forMode: .common)
+        authPollTimer = timer
     }
 
     func syncVectraPurchases(silent: Bool = false) {
@@ -1023,10 +1052,67 @@ struct StoreView: View {
                 .vectraAppear(index: 0, trigger: screenKey)
 
                 if let line = item.proxyLine, !line.isEmpty {
-                    Button(item.bindService.map { "Привязать прокси к \($0)" } ?? "Подключить этот прокси") {
-                        proxy.addPurchasedProxy(country: item.country ?? "", line: line, bindService: item.bindService)
+                    let isCommonActive = proxy.isLineActiveAsCommon(line)
+                    VStack(alignment: .leading, spacing: 8) {
+                        Button {
+                            proxy.useAsCommon(line: line, scheme: item.activeProtocol, country: item.country)
+                        } label: {
+                            HStack(spacing: 5) {
+                                if isCommonActive {
+                                    Image(systemName: "checkmark.circle.fill")
+                                        .font(.system(size: 12, weight: .semibold))
+                                }
+                                Text(isCommonActive ? "Подключён как общий" : "Подключить как общий")
+                            }
+                        }
+                        .buttonStyle(VectraPrimaryButtonStyle(fullWidth: true))
+                        .disabled(proxy.busy || isCommonActive)
+
+                        VStack(alignment: .leading, spacing: 5) {
+                            VectraSectionLabel("Или назначить на сервис")
+                            HStack(spacing: 6) {
+                                ForEach(ProxyClient.services, id: \.self) { svc in
+                                    let assigned = proxy.isLineAssigned(line, to: svc)
+                                    Button {
+                                        proxy.useForService(svc, line: line, scheme: item.activeProtocol, country: item.country)
+                                    } label: {
+                                        HStack(spacing: 3) {
+                                            if assigned {
+                                                Image(systemName: "checkmark")
+                                                    .font(.system(size: 9.5, weight: .bold))
+                                            }
+                                            Text("Для \(svc)")
+                                                .lineLimit(1)
+                                                .minimumScaleFactor(0.78)
+                                        }
+                                        .frame(maxWidth: .infinity)
+                                    }
+                                    .buttonStyle(VectraTonalButtonStyle(compact: true, fullWidth: true, positive: assigned))
+                                    .disabled(proxy.busy)
+                                }
+                            }
+                        }
+
+                        if proxy.busy {
+                            HStack(spacing: 6) {
+                                ProgressView().controlSize(.small)
+                                Text(proxy.profileMessage.isEmpty ? proxy.message : proxy.profileMessage)
+                                    .font(VectraTheme.ui(10.5, weight: .medium))
+                                    .foregroundStyle(VectraTheme.cyanLight)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                        } else if !proxy.profileMessage.isEmpty {
+                            Text(proxy.profileMessage)
+                                .font(VectraTheme.ui(10.5, weight: .medium))
+                                .foregroundStyle(VectraTheme.cyanLight)
+                                .fixedSize(horizontal: false, vertical: true)
+                        } else if !proxy.message.isEmpty {
+                            Text(proxy.message)
+                                .font(VectraTheme.ui(10.5, weight: .regular))
+                                .foregroundStyle(VectraTheme.textMuted)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
                     }
-                    .buttonStyle(VectraPrimaryButtonStyle(fullWidth: true))
                     .vectraAppear(index: 1, trigger: screenKey)
                 }
 
@@ -1061,9 +1147,16 @@ struct StoreView: View {
                             Button(store.switchingProtocol
                                    ? "Переключаем…"
                                    : "Переключить на \(nextProto.uppercased())") {
+                                let oldLine = item.proxyLine ?? ""
                                 store.switchProtocol(for: item, to: nextProto) { updated in
-                                    if let line = updated.proxyLine, !line.isEmpty {
-                                        proxy.addPurchasedProxy(country: updated.country ?? item.country ?? "", line: line, bindService: updated.bindService)
+                                    if let newLine = updated.proxyLine, !newLine.isEmpty {
+                                        let wasCommon = !oldLine.isEmpty && proxy.isLineActiveAsCommon(oldLine)
+                                        let activeSvcs = oldLine.isEmpty ? [] : ProxyClient.services.filter { proxy.isLineAssigned(oldLine, to: $0) }
+                                        if wasCommon {
+                                            proxy.useAsCommon(line: newLine, scheme: updated.activeProtocol, country: updated.country ?? item.country)
+                                        } else if let firstSvc = activeSvcs.first {
+                                            proxy.useForService(firstSvc, line: newLine, scheme: updated.activeProtocol, country: updated.country ?? item.country)
+                                        }
                                     }
                                 }
                             }
@@ -1149,11 +1242,20 @@ struct StoreView: View {
                             .fixedSize(horizontal: false, vertical: true)
                     }
                     Spacer(minLength: 4)
-                    Button(store.authBusy ? "Ждём…" : "Войти") {
-                        store.startVectraLogin()
+                    if store.authBusy {
+                        HStack(spacing: 6) {
+                            ProgressView().controlSize(.small)
+                            Button("Отменить") {
+                                store.cancelVectraLogin()
+                            }
+                            .buttonStyle(VectraNeutralButtonStyle(compact: true))
+                        }
+                    } else {
+                        Button("Войти") {
+                            store.startVectraLogin()
+                        }
+                        .buttonStyle(VectraTonalButtonStyle(compact: true, positive: false))
                     }
-                    .buttonStyle(VectraTonalButtonStyle(compact: true, positive: false))
-                    .disabled(store.authBusy)
                 }
             }
         }
