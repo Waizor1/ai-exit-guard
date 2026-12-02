@@ -121,6 +121,14 @@ func TestSelectBestReleaseSkipsPrereleaseAndDraft(t *testing.T) {
 	if best == nil || best.TagName != "v1.15.0" || asset.BrowserDownloadURL != "https://example.test/stable.dmg" {
 		t.Fatalf("unexpected best release: %+v %+v", best, asset)
 	}
+	betaOnly := []githubRelease{
+		{TagName: "v1.18.0-beta", Prerelease: true, Assets: []githubAsset{{Name: "AI-Exit-Guard-1.18.0-beta.dmg", BrowserDownloadURL: "https://example.test/1.18.dmg"}}},
+		{TagName: "v1.19.0-beta", Prerelease: true, Assets: []githubAsset{{Name: "AI-Exit-Guard-1.19.0-beta.dmg", BrowserDownloadURL: "https://example.test/1.19.dmg"}}},
+	}
+	bestBeta, betaAsset, _ := selectBestRelease(betaOnly, "darwin")
+	if bestBeta == nil || bestBeta.TagName != "v1.19.0-beta" || betaAsset.BrowserDownloadURL != "https://example.test/1.19.dmg" {
+		t.Fatalf("expected prerelease fallback when only beta releases exist: %+v %+v", bestBeta, betaAsset)
+	}
 }
 
 func TestExtractZipSafeCapsTotalSize(t *testing.T) {

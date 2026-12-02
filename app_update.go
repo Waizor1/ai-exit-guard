@@ -201,25 +201,31 @@ func appUpdateFetchReleases(ctx context.Context) ([]githubRelease, error) {
 }
 
 func selectBestRelease(releases []githubRelease, goos string) (*githubRelease, githubAsset, string) {
-	var best *githubRelease
-	var bestAsset githubAsset
-	var bestSums string
-	for i := range releases {
-		rel := &releases[i]
-		if rel.Draft || rel.Prerelease {
-			continue
+	pick := func(allowPrerelease bool) (*githubRelease, githubAsset, string) {
+		var best *githubRelease
+		var bestAsset githubAsset
+		var bestSums string
+		for i := range releases {
+			rel := &releases[i]
+			if rel.Draft || (!allowPrerelease && rel.Prerelease) {
+				continue
+			}
+			asset, sums, ok := selectReleaseAsset(rel.Assets, goos)
+			if !ok {
+				continue
+			}
+			if best == nil || compareAppVersions(rel.TagName, best.TagName) > 0 {
+				best = rel
+				bestAsset = asset
+				bestSums = sums
+			}
 		}
-		asset, sums, ok := selectReleaseAsset(rel.Assets, goos)
-		if !ok {
-			continue
-		}
-		if best == nil || compareAppVersions(rel.TagName, best.TagName) > 0 {
-			best = rel
-			bestAsset = asset
-			bestSums = sums
-		}
+		return best, bestAsset, bestSums
 	}
-	return best, bestAsset, bestSums
+	if best, asset, sums := pick(false); best != nil {
+		return best, asset, sums
+	}
+	return pick(true)
 }
 
 func appUpdateLatest(ctx context.Context, current string) (appUpdateReport, *githubRelease, githubAsset, string) {
