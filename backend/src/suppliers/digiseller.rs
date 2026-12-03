@@ -161,8 +161,8 @@ impl DigisellerClient {
                     let replace = match &best {
                         None => true,
                         Some(cur) => {
-                            (offer.has_sbp, offer.agency_sum_usd, offer.agency_fee_pct)
-                                > (cur.has_sbp, cur.agency_sum_usd, cur.agency_fee_pct)
+                            (offer.has_sbp, offer.agency_fee_pct, offer.agency_sum_usd)
+                                > (cur.has_sbp, cur.agency_fee_pct, cur.agency_sum_usd)
                         }
                     };
                     if replace {

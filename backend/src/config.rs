@@ -212,7 +212,7 @@ impl Config {
             .map(|seller_id| {
                 let raw_kyc = env_str(
                     "DIGISELLER_KYC_PRODUCT_IDS",
-                    "6466694,5284163,6383208,5994753,6264614",
+                    "6466694,6383208",
                 );
                 let kyc_product_ids = raw_kyc
                     .split(',')
@@ -390,17 +390,17 @@ impl Config {
             fx_max_age_secs: env_i64("GUARD_FX_MAX_AGE_SECS", 48 * 3600)?,
             fx_max_jump_pct: env_f64("GUARD_FX_MAX_JUMP_PCT", 25.0)?,
             fx_buffer_pct: env_f64("GUARD_FX_BUFFER_PCT", 2.0)?,
-            proxy_price_1m_rub: env_i64("GUARD_PROXY_PRICE_1M_RUB", 690)?,
-            proxy_price_3m_rub: env_i64("GUARD_PROXY_PRICE_3M_RUB", 1790)?,
-            proxy_price_6m_rub: env_i64("GUARD_PROXY_PRICE_6M_RUB", 3290)?,
-            proxy_min_margin_pct: env_f64("GUARD_PROXY_MIN_MARGIN_PCT", 35.0)?,
-            card_markup_pct: env_f64("GUARD_CARD_MARKUP_PCT", 18.0)?,
-            card_issue_fee_usd: env_f64("GUARD_CARD_ISSUE_FEE_USD", 9.0)?,
-            card_topup_fee_usd: env_f64("GUARD_CARD_TOPUP_FEE_USD", 2.0)?,
-            card_topup_markup_pct: env_f64("GUARD_CARD_TOPUP_MARKUP_PCT", 16.0)?,
-            claude_account_rub: env_i64("GUARD_CLAUDE_ACCOUNT_RUB", 6490)?,
+            proxy_price_1m_rub: env_i64("GUARD_PROXY_PRICE_1M_RUB", 550)?,
+            proxy_price_3m_rub: env_i64("GUARD_PROXY_PRICE_3M_RUB", 1490)?,
+            proxy_price_6m_rub: env_i64("GUARD_PROXY_PRICE_6M_RUB", 2790)?,
+            proxy_min_margin_pct: env_f64("GUARD_PROXY_MIN_MARGIN_PCT", 25.0)?,
+            card_markup_pct: env_f64("GUARD_CARD_MARKUP_PCT", 10.0)?,
+            card_issue_fee_usd: env_f64("GUARD_CARD_ISSUE_FEE_USD", 5.0)?,
+            card_topup_fee_usd: env_f64("GUARD_CARD_TOPUP_FEE_USD", 1.0)?,
+            card_topup_markup_pct: env_f64("GUARD_CARD_TOPUP_MARKUP_PCT", 10.0)?,
+            claude_account_rub: env_i64("GUARD_CLAUDE_ACCOUNT_RUB", 5990)?,
             claude_account_cost_usd: env_f64("GUARD_CLAUDE_ACCOUNT_COST_USD", 38.0)?,
-            claude_ip_bundle_rub: env_i64("GUARD_CLAUDE_IP_BUNDLE_RUB", 600)?,
+            claude_ip_bundle_rub: env_i64("GUARD_CLAUDE_IP_BUNDLE_RUB", 490)?,
             claude_default_country: env_str("GUARD_CLAUDE_DEFAULT_COUNTRY", "US")
                 .to_uppercase(),
             order_ttl_secs: env_i64("GUARD_ORDER_TTL_SECS", 1800)?,
