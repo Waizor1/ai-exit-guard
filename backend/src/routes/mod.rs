@@ -1,7 +1,9 @@
 pub mod admin;
 pub mod auth;
+pub mod cards;
 pub mod checkout;
 pub mod diagnostics;
+pub mod digiseller;
 pub mod internal;
 pub mod public;
 pub mod webhooks;
@@ -26,6 +28,19 @@ pub fn build_router(state: AppState) -> Router {
             "/v1/guard/orders/{order_id}/protocol",
             post(public::switch_order_protocol),
         )
+        // Reloadable 3DS cards & Buvei webhook
+        .route("/v1/guard/cards/{order_id}/state", get(cards::get_card_state))
+        .route("/v1/guard/webhooks/buvei", post(cards::buvei_webhook))
+        // Two-way Digiseller integration (partner KYC redirect + Plati auto-delivery/redeem)
+        .route(
+            "/v1/guard/digiseller/redirect/{order_id}",
+            get(digiseller::redirect_partner),
+        )
+        .route(
+            "/v1/guard/digiseller/deliver",
+            get(digiseller::deliver).post(digiseller::deliver),
+        )
+        .route("/v1/guard/digiseller/redeem", post(digiseller::redeem_code))
         // Vectra ID device-link auth & cross-device purchase recovery
         .route("/v1/guard/auth/start", post(auth::start_auth))
         .route("/v1/guard/auth/poll/{session_id}", get(auth::poll_auth))
@@ -77,6 +92,11 @@ pub fn build_router(state: AppState) -> Router {
             "/v1/guard/admin/diagnostics/{report_id}",
             get(admin::get_diagnostic),
         )
+        .route(
+            "/v1/guard/admin/digiseller/sync-products",
+            post(digiseller::admin_sync_products),
+        )
+        .route("/v1/guard/admin/treasury", get(cards::admin_treasury_status))
         // Vectra Pay internal proxy supplier RPC (Bearer GUARD_INTERNAL_TOKEN)
         .route("/internal/v1/proxy/catalog", get(internal::proxy_catalog))
         .route("/internal/v1/proxy/balance", get(internal::proxy_balance))

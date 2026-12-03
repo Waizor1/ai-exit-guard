@@ -6,6 +6,9 @@ use crate::payments::{
     validate_payment_amount_and_currency, NormalizedPaymentStatus, PaymentGateways,
 };
 use crate::ratelimit::{BoundedCooldown, BoundedRateLimiter};
+use crate::suppliers::buvei::{self, BuveiClient};
+use crate::suppliers::darkstore::DarkStoreClient;
+use crate::suppliers::digiseller::DigisellerClient;
 use crate::suppliers::inventory::InventoryPool;
 use crate::suppliers::ProxySuppliers;
 use anyhow::{anyhow, Context, Result};
@@ -46,6 +49,8 @@ pub struct StorePurchased {
     pub order_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub renewable: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reloadable: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -70,6 +75,10 @@ pub struct NormalizedOrderOptions {
     pub bind_service: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy_cost_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub digiseller_product_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub digiseller_id_po: Option<i64>,
 }
 
 #[derive(Clone)]
@@ -80,6 +89,9 @@ pub struct AppState {
     pub cipher: PayloadCipher,
     pub fx: crate::fx::FxService,
     pub suppliers: ProxySuppliers,
+    pub digiseller: Option<DigisellerClient>,
+    pub darkstore: Option<DarkStoreClient>,
+    pub buvei: Option<BuveiClient>,
     pub inventory: InventoryPool,
     pub payments: PaymentGateways,
     pub order_rate_limiter: BoundedRateLimiter,
@@ -218,6 +230,9 @@ impl AppState {
         ) else {
             return Ok(order.clone());
         };
+        if provider == "digiseller_partner" {
+            return Ok(order.clone());
+        }
 
         if enforce_cooldown && !self.cfg.dry_run && !self.payment_poll_cooldown.try_acquire(&order.order_id) {
             return Ok(order.clone());
@@ -486,6 +501,7 @@ impl AppState {
                     bind_service: opts.bind_service.clone(),
                     order_id: Some(order.order_id.clone()),
                     renewable: Some(renewable),
+                    reloadable: None,
                 };
                 Ok((
                     supplier_name,
@@ -612,6 +628,7 @@ impl AppState {
                     bind_service,
                     order_id: Some(order.order_id.clone()),
                     renewable: Some(true),
+                    reloadable: None,
                 };
                 Ok((
                     supplier_name,
@@ -622,7 +639,7 @@ impl AppState {
             }
             "vectra_card" => {
                 let amount_usd = opts.amount_usd.unwrap_or(20);
-                let card = self
+                if let Some(card) = self
                     .inventory
                     .claim_card(
                         order.inventory_item_id.as_deref(),
@@ -630,57 +647,208 @@ impl AppState {
                         &order.order_id,
                     )
                     .await?
-                    .ok_or_else(|| {
-                        anyhow!("inventory exhausted for vectra_card ${amount_usd}")
-                    })?;
+                {
+                    let purchased = StorePurchased {
+                        id: item_id,
+                        kind: "vectra_card".to_string(),
+                        title: format!("Карта Vectra Pay · ${}", card.amount_usd),
+                        country: Some(card.country),
+                        expires_at: Some(card.card_exp.clone()),
+                        proxy_line: None,
+                        card_number: Some(card.card_number),
+                        card_exp: Some(card.card_exp),
+                        card_cvc: Some(card.card_cvc),
+                        billing_address: Some(card.billing_address),
+                        amount_usd: Some(card.amount_usd),
+                        account_email: None,
+                        account_pass: None,
+                        bind_service: None,
+                        order_id: Some(order.order_id.clone()),
+                        renewable: None,
+                        reloadable: Some(false),
+                    };
+                    return Ok((
+                        "inventory".to_string(),
+                        order.inventory_item_id.clone(),
+                        None,
+                        purchased,
+                    ));
+                }
+
+                let details = if let Some(buvei) = &self.buvei {
+                    buvei
+                        .create_card(amount_usd, &order.order_id, self.cfg.card_issue_fee_usd)
+                        .await?
+                } else if self.cfg.dry_run {
+                    buvei::dry_run_issue_card(
+                        &order.order_id,
+                        amount_usd,
+                        "251 Little Falls Dr, Wilmington, DE 19808, US",
+                    )
+                } else {
+                    return Err(anyhow!("inventory exhausted and buvei not configured for ${amount_usd}"));
+                };
+
+                self.db
+                    .upsert_issued_card(
+                        &order.order_id,
+                        &details.provider,
+                        &details.provider_card_id,
+                        i64::from(details.amount_usd) * 100,
+                        "active",
+                        &details.last_four,
+                    )
+                    .await?;
+                let _ = self
+                    .db
+                    .insert_card_event(
+                        &format!("open_{}", order.order_id),
+                        &order.order_id,
+                        &details.provider_card_id,
+                        "topup",
+                        None,
+                        "Открытие карты Vectra Pay",
+                        Some(i64::from(details.amount_usd) * 100),
+                        "USD",
+                        "SUCCEEDED",
+                    )
+                    .await;
 
                 let purchased = StorePurchased {
                     id: item_id,
                     kind: "vectra_card".to_string(),
-                    title: format!("Карта Vectra Pay · ${}", card.amount_usd),
-                    country: Some(card.country),
-                    expires_at: Some(card.card_exp.clone()),
+                    title: format!("Карта Vectra Pay · ${}", details.amount_usd),
+                    country: Some(details.country),
+                    expires_at: Some(details.card_exp.clone()),
                     proxy_line: None,
-                    card_number: Some(card.card_number),
-                    card_exp: Some(card.card_exp),
-                    card_cvc: Some(card.card_cvc),
-                    billing_address: Some(card.billing_address),
-                    amount_usd: Some(card.amount_usd),
+                    card_number: Some(details.card_number),
+                    card_exp: Some(details.card_exp),
+                    card_cvc: Some(details.card_cvc),
+                    billing_address: Some(details.billing_address),
+                    amount_usd: Some(details.amount_usd),
                     account_email: None,
                     account_pass: None,
                     bind_service: None,
                     order_id: Some(order.order_id.clone()),
                     renewable: None,
+                    reloadable: Some(true),
                 };
                 Ok((
-                    "inventory".to_string(),
-                    order.inventory_item_id.clone(),
-                    None,
+                    details.provider,
+                    Some(details.provider_card_id.clone()),
+                    Some(details.provider_card_id),
                     purchased,
                 ))
             }
-            "claude_account" => {
-                let acct = self
-                    .inventory
-                    .claim_claude_account(order.inventory_item_id.as_deref(), &order.order_id)
-                    .await?
-                    .ok_or_else(|| anyhow!("inventory exhausted for claude_account"))?;
+            "vectra_card_topup" => {
+                let card_order_id = opts
+                    .renew_order_id
+                    .as_deref()
+                    .ok_or_else(|| anyhow!("vectra_card_topup missing renew_order_id"))?
+                    .to_string();
+                let amount_usd = opts
+                    .amount_usd
+                    .ok_or_else(|| anyhow!("vectra_card_topup missing amount_usd"))?;
 
+                let card_row = self
+                    .db
+                    .get_issued_card_by_order(&card_order_id)
+                    .await?
+                    .ok_or_else(|| anyhow!("issued card not found for {card_order_id}"))?;
+                let orig_order = self
+                    .db
+                    .get_guard_order(&card_order_id)
+                    .await?
+                    .ok_or_else(|| anyhow!("original card order {card_order_id} missing"))?;
+                let mut orig_item = self
+                    .decrypt_delivered_item(&orig_order)?
+                    .ok_or_else(|| anyhow!("original card order {card_order_id} payload missing"))?;
+
+                let already_funded = order
+                    .supplier_order_id
+                    .as_deref()
+                    .is_some_and(|s| !s.is_empty());
+                if !already_funded {
+                    if card_row.provider == "buvei" {
+                        let buvei = self
+                            .buvei
+                            .as_ref()
+                            .ok_or_else(|| anyhow!("buvei not configured for card topup"))?;
+                        buvei
+                            .fund_card(&card_row.provider_card_id, amount_usd, &order.order_id)
+                            .await?;
+                    } else if card_row.provider != "dry_run" || !self.cfg.dry_run {
+                        return Err(anyhow!("card provider {} is not reloadable", card_row.provider));
+                    }
+                    self.db
+                        .record_supplier_order_with_proxy(
+                            &order.order_id,
+                            &card_row.provider,
+                            &order.order_id,
+                            Some(&card_row.provider_card_id),
+                        )
+                        .await?;
+                }
+
+                let updated_card = self
+                    .db
+                    .increment_issued_card_balance(&card_order_id, i64::from(amount_usd) * 100)
+                    .await?
+                    .unwrap_or_else(|| card_row.clone());
+                let new_usd = (updated_card.balance_cents / 100).max(0) as i32;
+                let _ = self
+                    .db
+                    .insert_card_event(
+                        &format!("topup_{}", order.order_id),
+                        &card_order_id,
+                        &card_row.provider_card_id,
+                        "topup",
+                        None,
+                        "Пополнение карты",
+                        Some(i64::from(amount_usd) * 100),
+                        "USD",
+                        "SUCCEEDED",
+                    )
+                    .await;
+
+                orig_item.amount_usd = Some(new_usd);
+                orig_item.title = format!("Карта Vectra Pay · ${new_usd}");
+                orig_item.order_id = Some(card_order_id.clone());
+                orig_item.reloadable = Some(true);
+                let orig_enc = self.cipher.encrypt_str(&serde_json::to_string(&orig_item)?)?;
+                let _ = self
+                    .db
+                    .update_delivered_payload(&card_order_id, &orig_enc)
+                    .await;
+
+                Ok((
+                    card_row.provider,
+                    Some(order.order_id.clone()),
+                    Some(card_row.provider_card_id),
+                    orig_item,
+                ))
+            }
+            "claude_account" => {
                 let mut proxy_line = None;
                 let mut bind_service = None;
                 let mut country_label = None;
-                let mut supplier_name = "inventory".to_string();
+                let mut supplier_name = if order.inventory_item_id.is_some() {
+                    "inventory".to_string()
+                } else {
+                    "darkstore".to_string()
+                };
                 let mut supplier_oid = order.inventory_item_id.clone();
                 let mut supplier_pid = None;
                 let mut expires_at = None;
                 let mut renewable = None;
 
+                // Buy any bundled IP BEFORE consuming external DarkStore balance so proxy retry
+                // never risks buying a second KYC account on retry.
                 if opts.with_proxy {
                     let cc = opts
                         .country_iso2
                         .as_deref()
                         .unwrap_or(&self.cfg.claude_default_country);
-                    // Double-buy protection: resume existing supplier order if already placed.
                     let (sup_raw, sup_oid, maybe_creds) = if let Some(existing_oid) =
                         order.supplier_order_id.as_deref().filter(|s| !s.is_empty())
                     {
@@ -703,11 +871,12 @@ impl AppState {
                         let quoted_proxy_usd = opts.proxy_cost_usd.unwrap_or_else(|| {
                             (order.supplier_cost_usd - self.cfg.claude_account_cost_usd).max(0.0)
                         });
+                        let acct_fixed_usd = order.supplier_cost_usd - quoted_proxy_usd;
                         let max_cost_usd = self.proxy_cost_ceiling_usd(
                             quoted_proxy_usd,
                             order.amount_rub,
                             order.fx_rate,
-                            self.cfg.claude_account_cost_usd,
+                            acct_fixed_usd.max(0.0),
                         );
                         let (created, dry_creds) = self
                             .suppliers
@@ -771,10 +940,29 @@ impl AppState {
                     renewable = Some(is_pc);
                 }
 
-                let title = if opts.with_proxy {
-                    "Аккаунт Claude + личный IP".to_string()
+                let (acct_email, acct_pass) = if order.inventory_item_id.is_some() {
+                    let acct = self
+                        .inventory
+                        .claim_claude_account(order.inventory_item_id.as_deref(), &order.order_id)
+                        .await?
+                        .ok_or_else(|| anyhow!("inventory exhausted for claude_account"))?;
+                    (acct.account_email, acct.account_pass)
+                } else if let Some(ds) = &self.darkstore {
+                    let max_acct_usd = order.supplier_cost_usd - opts.proxy_cost_usd.unwrap_or(0.0);
+                    let bought = ds.buy_one_account(max_acct_usd.max(1.0)).await?;
+                    if !opts.with_proxy {
+                        supplier_name = "darkstore".to_string();
+                        supplier_oid = Some(bought.supplier_order_id);
+                    }
+                    (bought.account_email, bought.account_pass)
                 } else {
-                    "Аккаунт Claude".to_string()
+                    return Err(anyhow!("no inventory or darkstore supplier configured for claude_account"));
+                };
+
+                let title = if opts.with_proxy {
+                    "Аккаунт Claude (KYC) + личный IP".to_string()
+                } else {
+                    "Аккаунт Claude (KYC)".to_string()
                 };
 
                 let purchased = StorePurchased {
@@ -789,11 +977,12 @@ impl AppState {
                     card_cvc: None,
                     billing_address: None,
                     amount_usd: None,
-                    account_email: Some(acct.account_email),
-                    account_pass: Some(acct.account_pass),
+                    account_email: Some(acct_email),
+                    account_pass: Some(acct_pass),
                     bind_service,
                     order_id: Some(order.order_id.clone()),
                     renewable,
+                    reloadable: None,
                 };
                 Ok((supplier_name, supplier_oid, supplier_pid, purchased))
             }
@@ -808,6 +997,24 @@ impl AppState {
         let plain = self.cipher.decrypt_str(enc)?;
         let item: StorePurchased = serde_json::from_str(&plain)?;
         Ok(Some(item))
+    }
+
+    pub async fn refresh_secondary_suppliers(&self) {
+        if let Some(ref ds) = self.digiseller {
+            if let Err(e) = ds.refresh_kyc_partner_pool().await {
+                warn!(error = %e, "failed to refresh Digiseller KYC partner pool");
+            }
+        }
+        if let Some(ref dark) = self.darkstore {
+            if let Err(e) = dark.refresh_snapshot().await {
+                warn!(error = %e, "failed to refresh DarkStore snapshot");
+            }
+        }
+        if let Some(ref buvei) = self.buvei {
+            if let Err(e) = buvei.refresh_balance_usd().await {
+                warn!(error = %e, "failed to refresh Buvei wallet balance");
+            }
+        }
     }
 }
 

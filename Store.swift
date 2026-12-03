@@ -31,6 +31,7 @@ struct StorePurchased: Codable, Identifiable {
     let bindService: String?
     let orderId: String?
     let renewable: Bool?
+    let reloadable: Bool?
 
     var effectiveOrderId: String? {
         if let oid = orderId, !oid.isEmpty { return oid }
@@ -44,6 +45,35 @@ struct StorePurchased: Codable, Identifiable {
         }
         return line.hasPrefix("http://") || line.hasPrefix("https://") ? "http" : "socks5"
     }
+}
+
+struct StoreCardOtp: Codable {
+    let code: String
+    let merchant: String
+    let createdAt: String
+}
+
+struct StoreCardEvent: Codable, Identifiable {
+    let id: String
+    let kind: String
+    let merchant: String
+    let amountUsd: Double?
+    let currency: String
+    let status: String
+    let createdAt: String
+}
+
+struct StoreCardStateReport: Decodable {
+    let ok: Bool?
+    let orderId: String?
+    let reloadable: Bool?
+    let balanceUsd: Double?
+    let status: String?
+    let lastFour: String?
+    let latestOtp: StoreCardOtp?
+    let events: [StoreCardEvent]?
+    let detail: String?
+    let rc: Int?
 }
 
 struct StoreVectraAuth: Codable {
@@ -282,12 +312,19 @@ final class StoreModel: ObservableObject {
     @Published var pendingPaymentUrl = ""
     @Published var pendingAuthUrl = ""
     @Published var pendingIsRenew = false
+    @Published var pendingIsTopup = false
+    @Published var cardStates: [String: StoreCardStateReport] = [:]
+    @Published var redeemCode = ""
+    @Published var redeeming = false
     var onOrderPaid: ((StorePurchased) -> Void)?
     var onPurchasesSynced: (([StorePurchased], Bool) -> Void)?
     private var pollTimer: Timer?
     private var pollInFlight = false
     private var authPollTimer: Timer?
     private var authPollInFlight = false
+    private var cardPollTimer: Timer?
+    private var cardPollInFlight = false
+    private var pollingCardOrderId = ""
     private var authEpoch = UUID()
     private var storeVaultCorrupt = false
     private var openedDirectly = false
@@ -295,6 +332,7 @@ final class StoreModel: ObservableObject {
     private static let pendingPaymentUrlKey = "guardStorePendingPaymentUrl"
     private static let pendingBindServiceKey = "guardStorePendingBindService"
     private static let pendingIsRenewKey = "guardStorePendingIsRenew"
+    private static let pendingIsTopupKey = "guardStorePendingIsTopup"
     private static let rubFormatter: NumberFormatter = {
         let nf = NumberFormatter()
         nf.numberStyle = .decimal
@@ -315,6 +353,7 @@ final class StoreModel: ObservableObject {
         pendingOrderId = UserDefaults.standard.string(forKey: Self.pendingOrderKey) ?? ""
         pendingPaymentUrl = UserDefaults.standard.string(forKey: Self.pendingPaymentUrlKey) ?? ""
         pendingIsRenew = UserDefaults.standard.bool(forKey: Self.pendingIsRenewKey)
+        pendingIsTopup = UserDefaults.standard.bool(forKey: Self.pendingIsTopupKey)
     }
 
     var isOpen: Bool { screen != nil }
@@ -408,6 +447,7 @@ final class StoreModel: ObservableObject {
 
     func goBack() {
         revealedPasswordId = ""
+        stopCardPolling()
         if !isAwaitingPayment && !authBusy {
             statusMessage = ""
         }
@@ -702,7 +742,9 @@ final class StoreModel: ObservableObject {
         guard !busy,
               let jsonData = try? JSONSerialization.data(withJSONObject: payload) else { return }
         let requestedBind = payload["bindService"] as? String
-        let isRenew = (payload["productId"] as? String) == "proxy_renew"
+        let pid = payload["productId"] as? String
+        let isRenew = pid == "proxy_renew"
+        let isTopup = pid == "vectra_card_topup"
         let token = self.auth?.token
         busy = true
         statusMessage = "Создаём заказ…"
@@ -720,12 +762,18 @@ final class StoreModel: ObservableObject {
                 self.pendingOrderId = orderId
                 self.pendingPaymentUrl = url.absoluteString
                 self.pendingIsRenew = isRenew
+                self.pendingIsTopup = isTopup
                 UserDefaults.standard.set(orderId, forKey: Self.pendingOrderKey)
                 UserDefaults.standard.set(url.absoluteString, forKey: Self.pendingPaymentUrlKey)
                 if isRenew {
                     UserDefaults.standard.set(true, forKey: Self.pendingIsRenewKey)
                 } else {
                     UserDefaults.standard.removeObject(forKey: Self.pendingIsRenewKey)
+                }
+                if isTopup {
+                    UserDefaults.standard.set(true, forKey: Self.pendingIsTopupKey)
+                } else {
+                    UserDefaults.standard.removeObject(forKey: Self.pendingIsTopupKey)
                 }
                 if let requestedBind, !requestedBind.isEmpty {
                     UserDefaults.standard.set(requestedBind, forKey: Self.pendingBindServiceKey)
@@ -750,7 +798,7 @@ final class StoreModel: ObservableObject {
             expiresAt: item.expiresAt, proxyLine: item.proxyLine, cardNumber: item.cardNumber,
             cardExp: item.cardExp, cardCvc: item.cardCvc, billingAddress: item.billingAddress,
             amountUsd: item.amountUsd, accountEmail: item.accountEmail, accountPass: item.accountPass,
-            bindService: savedBind, orderId: item.orderId, renewable: item.renewable
+            bindService: savedBind, orderId: item.orderId, renewable: item.renewable, reloadable: item.reloadable
         )
     }
 
@@ -761,10 +809,12 @@ final class StoreModel: ObservableObject {
         pendingOrderId = ""
         pendingPaymentUrl = ""
         pendingIsRenew = false
+        pendingIsTopup = false
         UserDefaults.standard.removeObject(forKey: Self.pendingOrderKey)
         UserDefaults.standard.removeObject(forKey: Self.pendingPaymentUrlKey)
         UserDefaults.standard.removeObject(forKey: Self.pendingBindServiceKey)
         UserDefaults.standard.removeObject(forKey: Self.pendingIsRenewKey)
+        UserDefaults.standard.removeObject(forKey: Self.pendingIsTopupKey)
     }
 
     private func startPolling(orderId: String, onPaid: ((StorePurchased) -> Void)? = nil) {
@@ -792,12 +842,21 @@ final class StoreModel: ObservableObject {
                     guard let rep else { return }
                     if rep.state == "paid", let rawItem = rep.item {
                         let wasRenew = self.pendingIsRenew || UserDefaults.standard.bool(forKey: Self.pendingIsRenewKey)
+                        let wasTopup = self.pendingIsTopup || UserDefaults.standard.bool(forKey: Self.pendingIsTopupKey)
                         let item = self.resolvePendingBindService(rawItem)
                         self.clearPendingOrderState()
                         self.upsertPurchase(item)
-                        if wasRenew {
+                        if wasTopup {
+                            self.statusMessage = "Карта пополнена."
+                            self.screen = "item:" + item.id
+                            if let oid = item.effectiveOrderId {
+                                self.refreshCardState(orderId: oid)
+                            }
+                        } else if wasRenew {
                             self.statusMessage = "Прокси продлён."
                             self.screen = "item:" + item.id
+                            self.onOrderPaid?(item)
+                            onPaid?(item)
                         } else {
                             self.statusMessage = "Готово! Сохранено в «Мои покупки»."
                             if item.kind == "proxy" {
@@ -820,6 +879,75 @@ final class StoreModel: ObservableObject {
         }
         RunLoop.main.add(timer, forMode: .common)
         pollTimer = timer
+    }
+
+    func refreshCardState(orderId: String) {
+        guard !cardPollInFlight else { return }
+        let token = self.auth?.token
+        cardPollInFlight = true
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            guard let self else { return }
+            let raw = self.runGuardCLI(["store-card-state", orderId], token: token)
+            let rep = raw.flatMap { try? JSONDecoder().decode(StoreCardStateReport.self, from: $0) }
+            DispatchQueue.main.async {
+                self.cardPollInFlight = false
+                if let rep, (rep.rc ?? 1) == 0 {
+                    self.cardStates[orderId] = rep
+                }
+            }
+        }
+    }
+
+    func startCardPollingIfNeeded(for item: StorePurchased) {
+        guard item.kind == "vectra_card", let oid = item.effectiveOrderId else {
+            stopCardPolling()
+            return
+        }
+        if pollingCardOrderId == oid && cardPollTimer != nil {
+            refreshCardState(orderId: oid)
+            return
+        }
+        stopCardPolling()
+        pollingCardOrderId = oid
+        refreshCardState(orderId: oid)
+        let timer = Timer(timeInterval: 4.0, repeats: true) { [weak self] _ in
+            guard let self, self.pollingCardOrderId == oid else { return }
+            self.refreshCardState(orderId: oid)
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        cardPollTimer = timer
+    }
+
+    func stopCardPolling() {
+        cardPollTimer?.invalidate()
+        cardPollTimer = nil
+        cardPollInFlight = false
+        pollingCardOrderId = ""
+    }
+
+    func redeemDigisellerCode() {
+        let trimmed = redeemCode.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !redeeming, !trimmed.isEmpty else { return }
+        let token = self.auth?.token
+        redeeming = true
+        statusMessage = "Проверяем код покупки Plati / Digiseller…"
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self else { return }
+            let raw = self.runGuardCLI(["store-redeem", trimmed], token: token)
+            let rep = raw.flatMap { try? JSONDecoder().decode(StoreOrderReport.self, from: $0) }
+            DispatchQueue.main.async {
+                self.redeeming = false
+                if let rep, (rep.rc ?? 1) == 0, let item = rep.item {
+                    self.redeemCode = ""
+                    self.upsertPurchase(item)
+                    self.statusMessage = "Прокси по коду активирован!"
+                    self.screen = "item:" + item.id
+                    self.onOrderPaid?(item)
+                } else {
+                    self.statusMessage = rep?.detail ?? "Не удалось проверить код покупки."
+                }
+            }
+        }
     }
 }
 
@@ -846,11 +974,11 @@ struct StoreView: View {
                                  trailing: store.product("proxy")?.priceLabel ?? "") { store.screen = "proxy" }
                         VectraDivider(verticalPadding: 1)
                         storeRow(icon: "creditcard.fill", tint: VectraTheme.cyanLight, bgTint: VectraTheme.cyanDark, title: "Карта Vectra Pay",
-                                 subtitle: "Для оплаты Claude, ChatGPT и Cursor",
+                                 subtitle: "Пополняемая 3DS-карта · коды прямо в Guard",
                                  trailing: store.product("vectra_card")?.priceLabel ?? "") { store.screen = "card" }
                         VectraDivider(verticalPadding: 1)
                         storeRow(icon: "sparkles", tint: VectraTheme.warningLight, bgTint: VectraTheme.warning, title: "Аккаунт Claude",
-                                 subtitle: "Верифицированный · можно сразу с IP",
+                                 subtitle: "Пройден паспортный KYC · родная почта",
                                  trailing: store.product("claude_account")?.priceLabel ?? "") { store.screen = "claude" }
                     }
                 }
@@ -996,7 +1124,7 @@ struct StoreView: View {
                     .fixedSize(horizontal: false, vertical: true)
             } else if store.screen == "card" {
                 let prod = store.product("vectra_card")
-                let amounts = prod?.amountsUsd ?? [20, 100, 200]
+                let amounts = prod?.amountsUsd ?? [5, 20, 50, 100, 200]
                 VectraCard(tone: VectraTheme.cyan, featured: true, padding: 12) {
                     HStack(spacing: 10) {
                         VectraIconWell(symbol: "creditcard.fill", tint: VectraTheme.cyanLight, backgroundTint: VectraTheme.cyan, size: 34)
@@ -1004,7 +1132,7 @@ struct StoreView: View {
                             Text("Карта Vectra Pay")
                                 .font(VectraTheme.ui(15, weight: .bold))
                                 .foregroundStyle(VectraTheme.textStrong)
-                            Text("Предоплаченная Visa с готовым Billing Address под оплату ИИ.")
+                            Text("Открывается один раз — дальше пополняете в 1 клик и получаете коды 3DS прямо здесь.")
                                 .font(VectraTheme.ui(11.5, weight: .regular))
                                 .foregroundStyle(VectraTheme.textMuted)
                                 .fixedSize(horizontal: false, vertical: true)
@@ -1012,9 +1140,14 @@ struct StoreView: View {
                     }
                 }
                 .vectraAppear(index: 0, trigger: screenKey)
+                .onAppear {
+                    if !amounts.contains(store.selectedAmount), let first = amounts.first {
+                        store.selectedAmount = first
+                    }
+                }
                 VectraCard(padding: 12) {
                     VStack(alignment: .leading, spacing: 6) {
-                        VectraSectionLabel("Номинал")
+                        VectraSectionLabel("Стартовый баланс")
                         VectraSegmentedControl(
                             options: amounts.map { ("$\($0)", $0) },
                             selection: $store.selectedAmount
@@ -1028,12 +1161,14 @@ struct StoreView: View {
                     store.createOrder(["productId": "vectra_card", "amountUsd": store.selectedAmount])
                 }
                 .vectraAppear(index: 2, trigger: screenKey)
-                Text("После оплаты карта появится в «Мои покупки» с копированием в 1 клик.")
+                Text("После оплаты карта, баланс и коды 3DS появятся в «Мои покупки».")
                     .font(VectraTheme.ui(11, weight: .regular))
                     .foregroundStyle(VectraTheme.textMuted)
                     .fixedSize(horizontal: false, vertical: true)
             } else if store.screen == "claude" {
                 let prod = store.product("claude_account")
+                let canBundleIp = (prod?.bundleLabel != nil)
+                let useIp = canBundleIp && store.includePersonalIP
                 VectraCard(tone: VectraTheme.warning, padding: 12) {
                     HStack(spacing: 10) {
                         VectraIconWell(symbol: "sparkles", tint: VectraTheme.warningLight, backgroundTint: VectraTheme.warning, size: 34)
@@ -1041,7 +1176,7 @@ struct StoreView: View {
                             Text("Аккаунт Claude")
                                 .font(VectraTheme.ui(15, weight: .bold))
                                 .foregroundStyle(VectraTheme.textStrong)
-                            Text("Верифицированный аккаунт с доступом к почте.")
+                            Text("Пройден паспортный KYC (Persona) · доступ к родной почте.")
                                 .font(VectraTheme.ui(11.5, weight: .regular))
                                 .foregroundStyle(VectraTheme.textMuted)
                                 .fixedSize(horizontal: false, vertical: true)
@@ -1049,30 +1184,32 @@ struct StoreView: View {
                     }
                 }
                 .vectraAppear(index: 0, trigger: screenKey)
-                VectraCard(padding: 12) {
-                    HStack(spacing: 10) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("Добавить личный IP")
-                                .font(VectraTheme.ui(12.5, weight: .semibold))
-                                .foregroundStyle(VectraTheme.textStrong)
-                            Text("Привяжется к Claude автоматически")
-                                .font(VectraTheme.ui(11, weight: .regular))
-                                .foregroundStyle(VectraTheme.textMuted)
+                if canBundleIp {
+                    VectraCard(padding: 12) {
+                        HStack(spacing: 10) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Добавить личный IP")
+                                    .font(VectraTheme.ui(12.5, weight: .semibold))
+                                    .foregroundStyle(VectraTheme.textStrong)
+                                Text("Привяжется к Claude автоматически")
+                                    .font(VectraTheme.ui(11, weight: .regular))
+                                    .foregroundStyle(VectraTheme.textMuted)
+                            }
+                            Spacer()
+                            Toggle("Добавить личный IP", isOn: $store.includePersonalIP)
+                                .labelsHidden().toggleStyle(VectraToggleStyle())
                         }
-                        Spacer()
-                        Toggle("Добавить личный IP", isOn: $store.includePersonalIP)
-                            .labelsHidden().toggleStyle(VectraToggleStyle())
                     }
+                    .vectraAppear(index: 1, trigger: screenKey)
                 }
-                .vectraAppear(index: 1, trigger: screenKey)
-                let claudeKey = store.includePersonalIP ? "withProxy" : "base"
+                let claudeKey = useIp ? "withProxy" : "base"
                 let priceHint = store.priceLabel(for: "claude_account", variantKey: claudeKey).map { " · \($0)" } ?? ""
                 orderButton(available: prod?.available == true,
                             title: prod?.available == true ? "Оплатить\(priceHint)" : "Оплатить · Скоро") {
-                    store.createOrder(["productId": "claude_account", "withProxy": store.includePersonalIP])
+                    store.createOrder(["productId": "claude_account", "withProxy": useIp])
                 }
                 .vectraAppear(index: 2, trigger: screenKey)
-                Text("Логин, пароль и почта сохранятся в «Мои покупки».")
+                Text("Логин, пароль и почта сохранятся в «Мои покупки» (или на почте заказа при оплате через Plati).")
                     .font(VectraTheme.ui(11, weight: .regular))
                     .foregroundStyle(VectraTheme.textMuted)
                     .fixedSize(horizontal: false, vertical: true)
@@ -1127,6 +1264,21 @@ struct StoreView: View {
                     }
                     .vectraAppear(index: 1, trigger: screenKey)
                 }
+                VectraCard(padding: 12) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        VectraSectionLabel("Код с Plati / Digiseller")
+                        HStack(spacing: 6) {
+                            TextField("16-значный код покупки…", text: $store.redeemCode)
+                                .vectraField(mono: true)
+                            Button(store.redeeming ? "…" : "Активировать") {
+                                store.redeemDigisellerCode()
+                            }
+                            .buttonStyle(VectraTonalButtonStyle(compact: true, positive: false))
+                            .disabled(store.redeeming || store.redeemCode.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        }
+                    }
+                }
+                .vectraAppear(index: 2, trigger: screenKey)
             } else if let current = store.screen, current.hasPrefix("item:"),
                       let item = store.purchases.first(where: { "item:" + $0.id == current }) {
                 let parts = parseProxyLineParts(item.proxyLine)
@@ -1230,6 +1382,13 @@ struct StoreView: View {
                         .vectraAppear(index: 2, trigger: screenKey)
                 }
 
+                if item.kind == "vectra_card", let oid = item.effectiveOrderId {
+                    manageCardSection(item: item, oid: oid)
+                        .vectraAppear(index: 1, trigger: screenKey)
+                        .onAppear { store.startCardPollingIfNeeded(for: item) }
+                        .onDisappear { store.stopCardPolling() }
+                }
+
                 let footerText: String = {
                     guard let exp = item.expiresAt, !exp.isEmpty else {
                         return "Хранится локально в зашифрованном хранилище."
@@ -1267,6 +1426,73 @@ struct StoreView: View {
         }
         .onAppear {
             store.resumePendingOrderIfNeeded()
+        }
+    }
+
+    @ViewBuilder
+    private func manageCardSection(item: StorePurchased, oid: String) -> some View {
+        let stateRep = store.cardStates[oid]
+        let isReloadable = (item.reloadable ?? false) || (stateRep?.reloadable == true)
+        let balanceStr = stateRep?.balanceUsd.map { String(format: "$%.2f", $0) }
+            ?? item.amountUsd.map { "$\($0).00" }
+            ?? "—"
+
+        VectraCard(tone: VectraTheme.cyan, padding: 10) {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    VectraSectionLabel("Баланс и коды 3DS")
+                    Spacer()
+                    Text(balanceStr)
+                        .font(VectraTheme.mono(13.5, weight: .bold))
+                        .foregroundStyle(VectraTheme.cyanLight)
+                    Button("Обновить") {
+                        store.refreshCardState(orderId: oid)
+                    }
+                    .buttonStyle(VectraNeutralButtonStyle(compact: true))
+                }
+
+                if let otp = stateRep?.latestOtp, !otp.code.isEmpty {
+                    HStack(spacing: 8) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(otp.merchant.isEmpty ? "Код подтверждения 3DS" : "3DS · \(otp.merchant)")
+                                .font(VectraTheme.ui(10.5, weight: .medium))
+                                .foregroundStyle(VectraTheme.textMuted)
+                            Text(otp.code)
+                                .font(VectraTheme.mono(16, weight: .bold))
+                                .foregroundStyle(VectraTheme.tealLight)
+                        }
+                        Spacer()
+                        copyButton(key: "otp-\(oid)", value: otp.code, label: "3DS-код")
+                    }
+                    .padding(8)
+                    .background(VectraTheme.bgDeep, in: RoundedRectangle(cornerRadius: VectraTheme.radiusMd, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: VectraTheme.radiusMd, style: .continuous).strokeBorder(VectraTheme.teal.opacity(0.45), lineWidth: 1))
+                } else {
+                    Text(isReloadable
+                         ? "Коды 3DS появятся здесь автоматически сразу после запроса оплаты в сервисе."
+                         : "Одноразовая предоплаченная карта (без 3DS-пополнения).")
+                        .font(VectraTheme.ui(11, weight: .regular))
+                        .foregroundStyle(VectraTheme.textMuted)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                if isReloadable {
+                    VectraSectionLabel("Пополнить карту")
+                    HStack(spacing: 6) {
+                        ForEach([10, 20, 50, 100], id: \.self) { amt in
+                            Button("+$\(amt)") {
+                                store.createOrder([
+                                    "productId": "vectra_card_topup",
+                                    "renewOrderId": oid,
+                                    "amountUsd": amt
+                                ])
+                            }
+                            .buttonStyle(VectraTonalButtonStyle(compact: true, fullWidth: true, positive: false))
+                            .disabled(store.busy || store.isAwaitingPayment)
+                        }
+                    }
+                }
+            }
         }
     }
 

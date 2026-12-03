@@ -48,6 +48,25 @@ pub async fn resolve_optional_user(
     state.db.resolve_user_token(&hash).await.ok().flatten()
 }
 
+/// Shared IDOR check for polling order/card state belonging to a Vectra ID user.
+pub async fn is_order_access_allowed(
+    state: &AppState,
+    headers: &HeaderMap,
+    order: &crate::db::GuardOrderRow,
+) -> bool {
+    let Some(owner_uid) = order.vectra_user_id else {
+        return true;
+    };
+    let authed_uid = resolve_optional_user(state, headers)
+        .await
+        .map(|u| u.vectra_user_id);
+    if order.created_with_auth != 0 {
+        authed_uid == Some(owner_uid)
+    } else {
+        authed_uid.is_none() || authed_uid == Some(owner_uid)
+    }
+}
+
 fn require_bearer_raw(headers: &HeaderMap) -> Option<String> {
     headers
         .get("authorization")
@@ -307,6 +326,7 @@ pub async fn list_my_purchases(
                 bind_service: None,
                 order_id: None,
                 renewable: Some(false),
+                reloadable: None,
             });
         }
     }

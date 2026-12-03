@@ -137,6 +137,71 @@ pub struct DiagnosticReportSummary {
     pub created_at: String,
 }
 
+#[derive(Debug, Clone, FromRow, Serialize)]
+pub struct DigisellerDeliveryRow {
+    pub unique_code: String,
+    pub invoice_id: i64,
+    pub digiseller_product_id: i64,
+    pub order_id: String,
+    pub amount_usd: f64,
+    pub state: String,
+    #[serde(skip_serializing)]
+    pub delivered_payload_enc: Option<String>,
+    pub error_text: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, FromRow, Serialize)]
+pub struct DigisellerAgentSaleRow {
+    pub sale_key: String,
+    pub product_id: i64,
+    pub order_id: Option<String>,
+    pub agent_amount: f64,
+    pub agent_currency: String,
+    pub operation_date: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, FromRow, Serialize)]
+pub struct IssuedCardRow {
+    pub card_order_id: String,
+    pub provider: String,
+    pub provider_card_id: String,
+    pub balance_cents: i64,
+    pub status: String,
+    pub last_four: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, FromRow)]
+pub struct CardEventRow {
+    pub event_id: String,
+    pub card_order_id: String,
+    pub provider_card_id: String,
+    pub kind: String,
+    pub otp_code_enc: Option<String>,
+    pub merchant: String,
+    pub amount_cents: Option<i64>,
+    pub currency: String,
+    pub status: String,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, FromRow, Serialize)]
+pub struct TreasuryPayoutRow {
+    pub payout_id: String,
+    pub target_supplier: String,
+    pub wallet_masked: String,
+    pub amount_usdt: f64,
+    pub platega_tx_id: Option<String>,
+    pub state: String,
+    pub error_text: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
 impl Db {
     pub async fn connect(database_url: &str) -> Result<Self> {
         let opts = SqliteConnectOptions::from_str(database_url)
@@ -1518,6 +1583,518 @@ impl Db {
         .fetch_optional(&self.pool)
         .await?;
         Ok(row)
+    }
+
+    // ── Digiseller outbound auto-delivery & partner sales ────────────────────
+
+    pub async fn get_digiseller_delivery(
+        &self,
+        unique_code: &str,
+    ) -> Result<Option<DigisellerDeliveryRow>> {
+        let row = sqlx::query_as::<_, DigisellerDeliveryRow>(
+            "SELECT * FROM digiseller_deliveries WHERE unique_code = ?",
+        )
+        .bind(unique_code)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row)
+    }
+
+    /// Atomically claim a Digiseller unique_code for delivery (re-claimable if previous attempt failed).
+    pub async fn claim_digiseller_delivery(
+        &self,
+        unique_code: &str,
+        invoice_id: i64,
+        digiseller_product_id: i64,
+        order_id: &str,
+        amount_usd: f64,
+    ) -> Result<bool> {
+        let now_str = Utc::now().to_rfc3339();
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let existing = sqlx::query_as::<_, DigisellerDeliveryRow>(
+            "SELECT * FROM digiseller_deliveries WHERE unique_code = ? OR invoice_id = ? LIMIT 1",
+        )
+        .bind(unique_code)
+        .bind(invoice_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+
+        match existing {
+            Some(row) if row.state == "fulfilled" || row.state == "fulfilling" => {
+                tx.rollback().await?;
+                Ok(false)
+            }
+            Some(_) => {
+                let affected = sqlx::query(
+                    r#"
+                    UPDATE digiseller_deliveries
+                    SET state = 'fulfilling',
+                        error_text = NULL,
+                        updated_at = ?
+                    WHERE unique_code = ? AND state = 'failed'
+                    "#,
+                )
+                .bind(&now_str)
+                .bind(unique_code)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected();
+                tx.commit().await?;
+                Ok(affected == 1)
+            }
+            None => {
+                sqlx::query(
+                    r#"
+                    INSERT INTO digiseller_deliveries (
+                        unique_code, invoice_id, digiseller_product_id, order_id,
+                        amount_usd, state, created_at, updated_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, 'fulfilling', ?, ?)
+                    "#,
+                )
+                .bind(unique_code)
+                .bind(invoice_id)
+                .bind(digiseller_product_id)
+                .bind(order_id)
+                .bind(amount_usd)
+                .bind(&now_str)
+                .bind(&now_str)
+                .execute(&mut *tx)
+                .await?;
+                tx.commit().await?;
+                Ok(true)
+            }
+        }
+    }
+
+    pub async fn mark_digiseller_delivery_fulfilled(
+        &self,
+        unique_code: &str,
+        delivered_payload_enc: &str,
+    ) -> Result<()> {
+        let now_str = Utc::now().to_rfc3339();
+        sqlx::query(
+            r#"
+            UPDATE digiseller_deliveries
+            SET state = 'fulfilled',
+                delivered_payload_enc = ?,
+                error_text = NULL,
+                updated_at = ?
+            WHERE unique_code = ?
+            "#,
+        )
+        .bind(delivered_payload_enc)
+        .bind(&now_str)
+        .bind(unique_code)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn mark_digiseller_delivery_failed(
+        &self,
+        unique_code: &str,
+        error_text: &str,
+    ) -> Result<()> {
+        let now_str = Utc::now().to_rfc3339();
+        sqlx::query(
+            r#"
+            UPDATE digiseller_deliveries
+            SET state = 'failed',
+                error_text = ?,
+                updated_at = ?
+            WHERE unique_code = ? AND state != 'fulfilled'
+            "#,
+        )
+        .bind(error_text)
+        .bind(&now_str)
+        .bind(unique_code)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Insert an already-fulfilled `guard_orders` record (e.g. from external Digiseller purchase).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn insert_fulfilled_guard_order(
+        &self,
+        order_id: &str,
+        product_id: &str,
+        options_json: &str,
+        amount_rub: i64,
+        supplier_cost_usd: f64,
+        fx_rate: f64,
+        payment_provider: &str,
+        provider_payment_id: &str,
+        supplier_name: &str,
+        supplier_order_id: Option<&str>,
+        supplier_proxy_id: Option<&str>,
+        delivered_payload_enc: &str,
+        vectra_user_id: Option<i64>,
+    ) -> Result<()> {
+        let now = Utc::now();
+        let now_str = now.to_rfc3339();
+        let exp_str = (now + Duration::hours(1)).to_rfc3339();
+        sqlx::query(
+            r#"
+            INSERT OR IGNORE INTO guard_orders (
+                order_id, product_id, options_json, amount_rub, supplier_cost_usd, fx_rate,
+                state, payment_provider, provider_payment_id, supplier_name,
+                supplier_order_id, supplier_proxy_id, vectra_user_id,
+                delivered_payload_enc, created_with_auth,
+                created_at, updated_at, expires_at, paid_at, fulfilled_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, 'fulfilled', ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)
+            "#,
+        )
+        .bind(order_id)
+        .bind(product_id)
+        .bind(options_json)
+        .bind(amount_rub)
+        .bind(supplier_cost_usd)
+        .bind(fx_rate)
+        .bind(payment_provider)
+        .bind(provider_payment_id)
+        .bind(supplier_name)
+        .bind(supplier_order_id)
+        .bind(supplier_proxy_id)
+        .bind(vectra_user_id)
+        .bind(delivered_payload_enc)
+        .bind(&now_str)
+        .bind(&now_str)
+        .bind(&exp_str)
+        .bind(&now_str)
+        .bind(&now_str)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn record_digiseller_agent_sale(
+        &self,
+        sale_key: &str,
+        product_id: i64,
+        order_id: Option<&str>,
+        agent_amount: f64,
+        agent_currency: &str,
+        operation_date: &str,
+    ) -> Result<bool> {
+        let now_str = Utc::now().to_rfc3339();
+        let affected = sqlx::query(
+            r#"
+            INSERT OR IGNORE INTO digiseller_agent_sales (
+                sale_key, product_id, order_id, agent_amount, agent_currency, operation_date, created_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            "#,
+        )
+        .bind(sale_key)
+        .bind(product_id)
+        .bind(order_id)
+        .bind(agent_amount)
+        .bind(agent_currency)
+        .bind(operation_date)
+        .bind(&now_str)
+        .execute(&self.pool)
+        .await?
+        .rows_affected();
+        Ok(affected == 1)
+    }
+
+    // ── Reloadable 3DS cards & OTP events ────────────────────────────────────
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn upsert_issued_card(
+        &self,
+        card_order_id: &str,
+        provider: &str,
+        provider_card_id: &str,
+        balance_cents: i64,
+        status: &str,
+        last_four: &str,
+    ) -> Result<()> {
+        let now_str = Utc::now().to_rfc3339();
+        sqlx::query(
+            r#"
+            INSERT INTO issued_cards (
+                card_order_id, provider, provider_card_id, balance_cents, status, last_four, created_at, updated_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(card_order_id) DO UPDATE SET
+                balance_cents = excluded.balance_cents,
+                status = excluded.status,
+                updated_at = excluded.updated_at
+            "#,
+        )
+        .bind(card_order_id)
+        .bind(provider)
+        .bind(provider_card_id)
+        .bind(balance_cents)
+        .bind(status)
+        .bind(last_four)
+        .bind(&now_str)
+        .bind(&now_str)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn get_issued_card_by_order(
+        &self,
+        card_order_id: &str,
+    ) -> Result<Option<IssuedCardRow>> {
+        let row = sqlx::query_as::<_, IssuedCardRow>(
+            "SELECT * FROM issued_cards WHERE card_order_id = ?",
+        )
+        .bind(card_order_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row)
+    }
+
+    pub async fn get_issued_card_by_provider_id(
+        &self,
+        provider_card_id: &str,
+    ) -> Result<Option<IssuedCardRow>> {
+        let row = sqlx::query_as::<_, IssuedCardRow>(
+            "SELECT * FROM issued_cards WHERE provider_card_id = ?",
+        )
+        .bind(provider_card_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row)
+    }
+
+    pub async fn increment_issued_card_balance(
+        &self,
+        card_order_id: &str,
+        delta_cents: i64,
+    ) -> Result<Option<IssuedCardRow>> {
+        let now_str = Utc::now().to_rfc3339();
+        sqlx::query(
+            r#"
+            UPDATE issued_cards
+            SET balance_cents = MAX(0, balance_cents + ?),
+                updated_at = ?
+            WHERE card_order_id = ?
+            "#,
+        )
+        .bind(delta_cents)
+        .bind(&now_str)
+        .bind(card_order_id)
+        .execute(&self.pool)
+        .await?;
+        self.get_issued_card_by_order(card_order_id).await
+    }
+
+    pub async fn set_issued_card_balance_and_status(
+        &self,
+        provider_card_id: &str,
+        balance_cents: Option<i64>,
+        status: Option<&str>,
+    ) -> Result<()> {
+        let now_str = Utc::now().to_rfc3339();
+        sqlx::query(
+            r#"
+            UPDATE issued_cards
+            SET balance_cents = COALESCE(?, balance_cents),
+                status = COALESCE(?, status),
+                updated_at = ?
+            WHERE provider_card_id = ?
+            "#,
+        )
+        .bind(balance_cents)
+        .bind(status)
+        .bind(&now_str)
+        .bind(provider_card_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn insert_card_event(
+        &self,
+        event_id: &str,
+        card_order_id: &str,
+        provider_card_id: &str,
+        kind: &str,
+        otp_code_enc: Option<&str>,
+        merchant: &str,
+        amount_cents: Option<i64>,
+        currency: &str,
+        status: &str,
+    ) -> Result<bool> {
+        let now_str = Utc::now().to_rfc3339();
+        let affected = sqlx::query(
+            r#"
+            INSERT OR IGNORE INTO card_events (
+                event_id, card_order_id, provider_card_id, kind, otp_code_enc,
+                merchant, amount_cents, currency, status, created_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            "#,
+        )
+        .bind(event_id)
+        .bind(card_order_id)
+        .bind(provider_card_id)
+        .bind(kind)
+        .bind(otp_code_enc)
+        .bind(merchant)
+        .bind(amount_cents)
+        .bind(currency)
+        .bind(status)
+        .bind(&now_str)
+        .execute(&self.pool)
+        .await?
+        .rows_affected();
+        Ok(affected == 1)
+    }
+
+    pub async fn list_card_events_for_order(
+        &self,
+        card_order_id: &str,
+        limit: i64,
+    ) -> Result<Vec<CardEventRow>> {
+        let rows = sqlx::query_as::<_, CardEventRow>(
+            r#"
+            SELECT * FROM card_events
+            WHERE card_order_id = ?
+            ORDER BY created_at DESC
+            LIMIT ?
+            "#,
+        )
+        .bind(card_order_id)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows)
+    }
+
+    /// Pending USD reserved on Buvei or DarkStore in-flight orders to prevent overselling.
+    pub async fn reserved_supplier_usd(&self, product_ids: &[&str]) -> Result<f64> {
+        if product_ids.is_empty() {
+            return Ok(0.0);
+        }
+        let now_str = Utc::now().to_rfc3339();
+        let placeholders = vec!["?"; product_ids.len()].join(", ");
+        let query_str = format!(
+            r#"
+            SELECT COALESCE(SUM(supplier_cost_usd), 0.0)
+            FROM guard_orders
+            WHERE product_id IN ({placeholders})
+              AND (payment_provider IS NULL OR payment_provider != 'digiseller_partner')
+              AND (
+                state IN ('paid_pending_fulfillment', 'fulfilling')
+                OR (state = 'awaiting_payment' AND provider_payment_id IS NOT NULL AND expires_at > ?)
+              )
+            "#
+        );
+        let mut q = sqlx::query_scalar::<_, Option<f64>>(&query_str);
+        for pid in product_ids {
+            q = q.bind(*pid);
+        }
+        let sum = q.bind(&now_str).fetch_one(&self.pool).await?;
+        Ok(sum.unwrap_or(0.0))
+    }
+
+    // ── AutoTreasury payouts ─────────────────────────────────────────────────
+
+    pub async fn insert_treasury_payout(
+        &self,
+        payout_id: &str,
+        target_supplier: &str,
+        wallet_masked: &str,
+        amount_usdt: f64,
+    ) -> Result<()> {
+        let now_str = Utc::now().to_rfc3339();
+        sqlx::query(
+            r#"
+            INSERT INTO treasury_payouts (
+                payout_id, target_supplier, wallet_masked, amount_usdt, state, created_at, updated_at
+            )
+            VALUES (?, ?, ?, ?, 'initiated', ?, ?)
+            "#,
+        )
+        .bind(payout_id)
+        .bind(target_supplier)
+        .bind(wallet_masked)
+        .bind(amount_usdt)
+        .bind(&now_str)
+        .bind(&now_str)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn update_treasury_payout_state(
+        &self,
+        payout_id: &str,
+        state: &str,
+        platega_tx_id: Option<&str>,
+        error_text: Option<&str>,
+    ) -> Result<()> {
+        let now_str = Utc::now().to_rfc3339();
+        sqlx::query(
+            r#"
+            UPDATE treasury_payouts
+            SET state = ?,
+                platega_tx_id = COALESCE(?, platega_tx_id),
+                error_text = ?,
+                updated_at = ?
+            WHERE payout_id = ?
+            "#,
+        )
+        .bind(state)
+        .bind(platega_tx_id)
+        .bind(error_text)
+        .bind(&now_str)
+        .bind(payout_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn sum_treasury_payouts_since(&self, since_iso: &str) -> Result<f64> {
+        let sum: Option<f64> = sqlx::query_scalar(
+            r#"
+            SELECT COALESCE(SUM(amount_usdt), 0.0)
+            FROM treasury_payouts
+            WHERE state IN ('initiated', 'succeeded') AND created_at >= ?
+            "#,
+        )
+        .bind(since_iso)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(sum.unwrap_or(0.0))
+    }
+
+    pub async fn latest_treasury_payout_for_supplier(
+        &self,
+        target_supplier: &str,
+    ) -> Result<Option<TreasuryPayoutRow>> {
+        let row = sqlx::query_as::<_, TreasuryPayoutRow>(
+            r#"
+            SELECT * FROM treasury_payouts
+            WHERE target_supplier = ? AND state IN ('initiated', 'succeeded')
+            ORDER BY created_at DESC
+            LIMIT 1
+            "#,
+        )
+        .bind(target_supplier)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row)
+    }
+
+    pub async fn list_recent_treasury_payouts(&self, limit: i64) -> Result<Vec<TreasuryPayoutRow>> {
+        let rows = sqlx::query_as::<_, TreasuryPayoutRow>(
+            "SELECT * FROM treasury_payouts ORDER BY created_at DESC LIMIT ?",
+        )
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows)
     }
 }
 

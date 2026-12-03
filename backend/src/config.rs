@@ -32,6 +32,8 @@ pub struct Config {
     pub proxy_min_margin_pct: f64,
     pub card_markup_pct: f64,
     pub card_issue_fee_usd: f64,
+    pub card_topup_fee_usd: f64,
+    pub card_topup_markup_pct: f64,
     pub claude_account_rub: i64,
     pub claude_account_cost_usd: f64,
     pub claude_ip_bundle_rub: i64,
@@ -41,6 +43,10 @@ pub struct Config {
     // Suppliers
     pub proxy_cheap: Option<ProxyCheapConfig>,
     pub cyberyozh: Option<CyberYozhConfig>,
+    pub digiseller: Option<DigisellerConfig>,
+    pub darkstore: Option<DarkStoreConfig>,
+    pub buvei: Option<BuveiConfig>,
+    pub treasury: TreasuryConfig,
     pub supplier_low_balance_usd: f64,
 
     // Payment gateways
@@ -69,6 +75,44 @@ pub struct CyberYozhConfig {
 }
 
 #[derive(Debug, Clone)]
+pub struct DigisellerConfig {
+    pub base_url: String,
+    pub payment_form_url: String,
+    pub seller_id: i64,
+    pub api_key: Option<String>,
+    pub kyc_product_ids: Vec<i64>,
+    pub proxy_product_map: std::collections::HashMap<i64, u32>,
+}
+
+#[derive(Debug, Clone)]
+pub struct DarkStoreConfig {
+    pub base_url: String,
+    pub api_key: String,
+    pub claude_product_id: Option<String>,
+    pub deposit_usdt_trc20: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct BuveiConfig {
+    pub base_url: String,
+    pub api_key: String,
+    pub api_secret: String,
+    pub bin_id: Option<String>,
+    pub billing_address: String,
+    pub deposit_usdt_trc20: Option<String>,
+    pub webhook_secret: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct TreasuryConfig {
+    pub enabled: bool,
+    pub low_watermark_usd: f64,
+    pub topup_chunk_usd: f64,
+    pub daily_cap_usd: f64,
+    pub cooldown_secs: i64,
+}
+
+#[derive(Debug, Clone)]
 pub struct AntilopayConfig {
     pub base_url: String,
     pub project_id: String,
@@ -90,6 +134,9 @@ pub struct PlategaConfig {
     pub payment_method: Option<i32>,
     pub min_charge_rub: i64,
     pub gateway_cost_pct: f64,
+    pub payout_kid: Option<String>,
+    pub payout_secret: Option<String>,
+    pub payout_wallet_id: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -159,6 +206,83 @@ impl Config {
             api_key,
         });
 
+        let digiseller = env_opt("DIGISELLER_SELLER_ID")
+            .and_then(|s| s.parse::<i64>().ok())
+            .filter(|&id| id > 0)
+            .map(|seller_id| {
+                let raw_kyc = env_str(
+                    "DIGISELLER_KYC_PRODUCT_IDS",
+                    "6466694,5284163,6383208,5994753,6264614",
+                );
+                let kyc_product_ids = raw_kyc
+                    .split(',')
+                    .filter_map(|p| p.trim().parse::<i64>().ok())
+                    .filter(|&id| id > 0)
+                    .collect();
+                let raw_map = env_str("DIGISELLER_PROXY_PRODUCT_MAP", "");
+                let mut proxy_product_map = std::collections::HashMap::new();
+                for entry in raw_map.split(',') {
+                    let trimmed = entry.trim();
+                    if let Some((pid_s, months_s)) = trimmed.split_once(':') {
+                        if let (Ok(pid), Ok(months)) =
+                            (pid_s.trim().parse::<i64>(), months_s.trim().parse::<u32>())
+                        {
+                            if pid > 0 && matches!(months, 1 | 3 | 6) {
+                                proxy_product_map.insert(pid, months);
+                            }
+                        }
+                    }
+                }
+                DigisellerConfig {
+                    base_url: env_str("DIGISELLER_BASE_URL", "https://api.digiseller.com")
+                        .trim_end_matches('/')
+                        .to_string(),
+                    payment_form_url: env_str(
+                        "DIGISELLER_PAYMENT_FORM_URL",
+                        "https://oplata.info/asp2/pay.asp",
+                    ),
+                    seller_id,
+                    api_key: env_opt("DIGISELLER_API_KEY"),
+                    kyc_product_ids,
+                    proxy_product_map,
+                }
+            });
+
+        let darkstore = env_opt("DARKSTORE_API_KEY").map(|api_key| DarkStoreConfig {
+            base_url: env_str("DARKSTORE_BASE_URL", "https://darkstore.bz")
+                .trim_end_matches('/')
+                .to_string(),
+            api_key,
+            claude_product_id: env_opt("DARKSTORE_CLAUDE_PRODUCT_ID"),
+            deposit_usdt_trc20: env_opt("DARKSTORE_DEPOSIT_USDT_TRC20"),
+        });
+
+        let buvei = match (env_opt("BUVEI_API_KEY"), env_opt("BUVEI_API_SECRET")) {
+            (Some(api_key), Some(api_secret)) => Some(BuveiConfig {
+                base_url: env_str("BUVEI_BASE_URL", "https://api.buvei.com/open-api/v1")
+                    .trim_end_matches('/')
+                    .to_string(),
+                api_key,
+                api_secret,
+                bin_id: env_opt("BUVEI_BIN_ID"),
+                billing_address: env_str(
+                    "BUVEI_BILLING_ADDRESS",
+                    "251 Little Falls Dr, Wilmington, DE 19808, US",
+                ),
+                deposit_usdt_trc20: env_opt("BUVEI_DEPOSIT_USDT_TRC20"),
+                webhook_secret: env_opt("BUVEI_WEBHOOK_SECRET"),
+            }),
+            _ => None,
+        };
+
+        let treasury = TreasuryConfig {
+            enabled: env_bool("GUARD_TREASURY_ENABLED", true),
+            low_watermark_usd: env_f64("GUARD_TREASURY_LOW_WATERMARK_USD", 100.0)?,
+            topup_chunk_usd: env_f64("GUARD_TREASURY_TOPUP_CHUNK_USD", 120.0)?,
+            daily_cap_usd: env_f64("GUARD_TREASURY_DAILY_CAP_USD", 600.0)?,
+            cooldown_secs: env_i64("GUARD_TREASURY_COOLDOWN_SECS", 7200)?,
+        };
+
         let antilopay = if env_bool("GUARD_ANTILOPAY_ENABLED", true) {
             match (
                 env_opt("ANTILOPAY_PROJECT_ID"),
@@ -218,6 +342,9 @@ impl Config {
                     min_charge_rub: env_i64("PLATEGA_MIN_CHARGE_RUB", 100)?,
                     // Measured all-in fee + FX spread vs Rapira (~6.5%), conservative default 8%.
                     gateway_cost_pct: env_f64("PLATEGA_GATEWAY_COST_PCT", 8.0)?,
+                    payout_kid: env_opt("PLATEGA_PAYOUT_KID"),
+                    payout_secret: env_opt("PLATEGA_PAYOUT_SECRET"),
+                    payout_wallet_id: env_opt("PLATEGA_PAYOUT_WALLET_ID"),
                 }),
                 _ => None,
             }
@@ -263,20 +390,26 @@ impl Config {
             fx_max_age_secs: env_i64("GUARD_FX_MAX_AGE_SECS", 48 * 3600)?,
             fx_max_jump_pct: env_f64("GUARD_FX_MAX_JUMP_PCT", 25.0)?,
             fx_buffer_pct: env_f64("GUARD_FX_BUFFER_PCT", 2.0)?,
-            proxy_price_1m_rub: env_i64("GUARD_PROXY_PRICE_1M_RUB", 490)?,
-            proxy_price_3m_rub: env_i64("GUARD_PROXY_PRICE_3M_RUB", 1290)?,
-            proxy_price_6m_rub: env_i64("GUARD_PROXY_PRICE_6M_RUB", 2490)?,
-            proxy_min_margin_pct: env_f64("GUARD_PROXY_MIN_MARGIN_PCT", 15.0)?,
-            card_markup_pct: env_f64("GUARD_CARD_MARKUP_PCT", 12.0)?,
-            card_issue_fee_usd: env_f64("GUARD_CARD_ISSUE_FEE_USD", 3.0)?,
-            claude_account_rub: env_i64("GUARD_CLAUDE_ACCOUNT_RUB", 1490)?,
-            claude_account_cost_usd: env_f64("GUARD_CLAUDE_ACCOUNT_COST_USD", 6.0)?,
-            claude_ip_bundle_rub: env_i64("GUARD_CLAUDE_IP_BUNDLE_RUB", 400)?,
+            proxy_price_1m_rub: env_i64("GUARD_PROXY_PRICE_1M_RUB", 690)?,
+            proxy_price_3m_rub: env_i64("GUARD_PROXY_PRICE_3M_RUB", 1790)?,
+            proxy_price_6m_rub: env_i64("GUARD_PROXY_PRICE_6M_RUB", 3290)?,
+            proxy_min_margin_pct: env_f64("GUARD_PROXY_MIN_MARGIN_PCT", 35.0)?,
+            card_markup_pct: env_f64("GUARD_CARD_MARKUP_PCT", 18.0)?,
+            card_issue_fee_usd: env_f64("GUARD_CARD_ISSUE_FEE_USD", 9.0)?,
+            card_topup_fee_usd: env_f64("GUARD_CARD_TOPUP_FEE_USD", 2.0)?,
+            card_topup_markup_pct: env_f64("GUARD_CARD_TOPUP_MARKUP_PCT", 16.0)?,
+            claude_account_rub: env_i64("GUARD_CLAUDE_ACCOUNT_RUB", 6490)?,
+            claude_account_cost_usd: env_f64("GUARD_CLAUDE_ACCOUNT_COST_USD", 38.0)?,
+            claude_ip_bundle_rub: env_i64("GUARD_CLAUDE_IP_BUNDLE_RUB", 600)?,
             claude_default_country: env_str("GUARD_CLAUDE_DEFAULT_COUNTRY", "US")
                 .to_uppercase(),
             order_ttl_secs: env_i64("GUARD_ORDER_TTL_SECS", 1800)?,
             proxy_cheap,
             cyberyozh,
+            digiseller,
+            darkstore,
+            buvei,
+            treasury,
             supplier_low_balance_usd: env_f64("GUARD_SUPPLIER_LOW_BALANCE_USD", 25.0)?,
             antilopay,
             platega,

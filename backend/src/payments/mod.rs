@@ -8,6 +8,8 @@ use crate::payments::platega::PlategaClient;
 use crate::payments::rollypay::RollyPayClient;
 use anyhow::{bail, Result};
 use serde::Serialize;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use tracing::warn;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -100,6 +102,7 @@ pub struct PaymentGateways {
     pub platega: Option<PlategaClient>,
     pub rollypay: Option<RollyPayClient>,
     pub dry_run: bool,
+    prefer_platega_for_treasury: Arc<AtomicBool>,
 }
 
 impl PaymentGateways {
@@ -118,7 +121,16 @@ impl PaymentGateways {
             platega,
             rollypay,
             dry_run: cfg.dry_run,
+            prefer_platega_for_treasury: Arc::new(AtomicBool::new(false)),
         })
+    }
+
+    pub fn set_prefer_platega_for_treasury(&self, val: bool) {
+        self.prefer_platega_for_treasury.store(val, Ordering::Relaxed);
+    }
+
+    pub fn prefer_platega_for_treasury(&self) -> bool {
+        self.prefer_platega_for_treasury.load(Ordering::Relaxed)
     }
 
     pub fn provider_chain_for_method(&self, method_or_provider: &str, amount_rub: i64) -> Vec<&'static str> {
@@ -135,21 +147,11 @@ impl PaymentGateways {
             .rollypay
             .as_ref()
             .is_some_and(|c| amount_rub >= c.min_charge_rub());
+        let prefer_pl = can_pl && self.prefer_platega_for_treasury();
 
         match method_or_provider {
-            "sbp" => {
-                if can_ap {
-                    chain.push("antilopay");
-                }
-                if can_pl {
-                    chain.push("platega");
-                }
-                if can_rp {
-                    chain.push("rollypay");
-                }
-            }
-            "card" => {
-                if can_pl {
+            "sbp" | "card" => {
+                if prefer_pl {
                     chain.push("platega");
                 }
                 if can_ap {
@@ -157,6 +159,9 @@ impl PaymentGateways {
                 }
                 if can_rp {
                     chain.push("rollypay");
+                }
+                if can_pl && !prefer_pl {
+                    chain.push("platega");
                 }
             }
             "crypto" if can_rp => {

@@ -9,6 +9,7 @@ pub mod pricing;
 pub mod ratelimit;
 pub mod routes;
 pub mod suppliers;
+pub mod treasury;
 pub mod worker;
 
 use crate::config::Config;
@@ -18,6 +19,9 @@ use crate::fulfill::AppState;
 use crate::fx::FxService;
 use crate::payments::PaymentGateways;
 use crate::ratelimit::{BoundedCooldown, BoundedRateLimiter, MAX_RATE_LIMIT_KEYS};
+use crate::suppliers::buvei::BuveiClient;
+use crate::suppliers::darkstore::DarkStoreClient;
+use crate::suppliers::digiseller::DigisellerClient;
 use crate::suppliers::inventory::InventoryPool;
 use crate::suppliers::ProxySuppliers;
 use anyhow::Result;
@@ -35,6 +39,18 @@ pub async fn build_state(cfg: Config) -> Result<AppState> {
     let cipher = PayloadCipher::new(&cfg.payload_secret, &cfg.payload_secret_old)?;
     let fx = FxService::new(&cfg, db.clone(), http.clone()).await?;
     let suppliers = ProxySuppliers::new(&cfg, http.clone());
+    let digiseller = cfg
+        .digiseller
+        .clone()
+        .map(|c| DigisellerClient::new(http.clone(), c));
+    let darkstore = cfg
+        .darkstore
+        .clone()
+        .map(|c| DarkStoreClient::new(http.clone(), c));
+    let buvei = cfg
+        .buvei
+        .clone()
+        .map(|c| BuveiClient::new(http.clone(), c));
     let inventory = InventoryPool::new(db.clone(), cipher.clone());
     let payments = PaymentGateways::new(&cfg, http.clone())?;
 
@@ -45,6 +61,9 @@ pub async fn build_state(cfg: Config) -> Result<AppState> {
         cipher,
         fx,
         suppliers,
+        digiseller,
+        darkstore,
+        buvei,
         inventory,
         payments,
         order_rate_limiter: BoundedRateLimiter::new(

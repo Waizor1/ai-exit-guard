@@ -44,11 +44,13 @@ sealed class GuardWindow : Form {
         public string CardExp {get;set;}
         public string CardCvc {get;set;}
         public string BillingAddress {get;set;}
+        public int AmountUsd {get;set;}
         public string AccountEmail {get;set;}
         public string AccountPass {get;set;}
         public string BindService {get;set;}
         public string OrderId {get;set;}
         public bool Renewable {get;set;}
+        public bool Reloadable {get;set;}
     }
     sealed class StoreVectraAuth {
         public string Token {get;set;}
@@ -66,7 +68,9 @@ sealed class GuardWindow : Form {
         public bool TimedOut;
     }
     List<Dictionary<string,object>> storeCatalog=new List<Dictionary<string,object>>();
-    bool storeBusy, storeAuthBusy, storeSyncing, storeSwitchingProto, storePollInFlight, storeAuthPollInFlight;
+    bool storeBusy, storeAuthBusy, storeSyncing, storeSwitchingProto, storePollInFlight, storeAuthPollInFlight, storeRedeeming;
+    readonly Dictionary<string,object> storeCardStates=new Dictionary<string,object>();
+    readonly HashSet<string> cardRefreshInFlight=new HashSet<string>();
     int storeSyncGen;
     int svcAssignSeq;
     bool svcAssignOk;
@@ -1194,11 +1198,15 @@ sealed class GuardWindow : Form {
                     {"country",pr.Country??""},{"expiresAt",pr.ExpiresAt??""},
                     {"cardNumber",pr.CardNumber??""},{"cardExp",pr.CardExp??""},
                     {"cardCvc",pr.CardCvc??""},{"billingAddress",pr.BillingAddress??""},
+                    {"amountUsd",pr.AmountUsd},
                     {"accountEmail",pr.AccountEmail??""},{"accountPass",pr.AccountPass??""},
                     {"proxyLine",pr.ProxyLine??""},{"bindService",pr.BindService??""},
-                    {"orderId",effOrderId},{"renewable",pr.Renewable || (!String.IsNullOrEmpty(effOrderId) && pr.Kind=="proxy")}
+                    {"orderId",effOrderId},{"renewable",pr.Renewable || (!String.IsNullOrEmpty(effOrderId) && pr.Kind=="proxy")},
+                    {"reloadable",pr.Reloadable}
                 });
             }
+            var cardStatesCopy=new Dictionary<string,object>();
+            foreach(var kv in storeCardStates)cardStatesCopy[kv.Key]=kv.Value;
             string patchTone="muted";
             if(patchStateCode=="patched")patchTone="ok";
             else if(patchStateCode=="partial" || patchStateCode=="unsupported" || patchStateCode=="error" || patchState.ForeColor.R>200)patchTone="warn";
@@ -1265,6 +1273,8 @@ sealed class GuardWindow : Form {
                 {"storeProducts",storeCatalog},
                 {"storeBusy",storeBusy},
                 {"storeSwitching",storeSwitchingProto},
+                {"storeRedeeming",storeRedeeming},
+                {"cardStates",cardStatesCopy},
                 {"storeStatus",storeStatusMessage},
                 {"storePendingOrderId",storePendingOrderId},
                 {"storePendingPaymentUrl",storePendingPaymentUrl},
@@ -1348,6 +1358,14 @@ sealed class GuardWindow : Form {
                 string kind=msg.ContainsKey("kind")?Convert.ToString(msg["kind"]):"proxy";
                 currentStoreDetail=kind;
                 RefreshStoreCatalog();
+                if(kind=="purchases"){
+                    foreach(var pr in storePurchases){
+                        if(pr!=null && String.Equals(pr.Kind,"vectra_card",StringComparison.OrdinalIgnoreCase)){
+                            string coid=!String.IsNullOrEmpty(pr.OrderId)?pr.OrderId:(pr.Id!=null && pr.Id.StartsWith("ord_")?pr.Id:"");
+                            if(!String.IsNullOrEmpty(coid))RefreshStoreCardState(coid);
+                        }
+                    }
+                }
                 OpenStoreDetail(kind);
                 SyncWebUi(true);
                 break;
@@ -1374,6 +1392,16 @@ sealed class GuardWindow : Form {
                 string oid=msg.ContainsKey("orderId")?Convert.ToString(msg["orderId"]):"";
                 string proto=msg.ContainsKey("protocol")?Convert.ToString(msg["protocol"]):"socks5";
                 SwitchStoreProxyProtocol(oid,proto);
+                break;
+            }
+            case "store-card-refresh":{
+                string oid=msg.ContainsKey("orderId")?Convert.ToString(msg["orderId"]):"";
+                RefreshStoreCardState(oid);
+                break;
+            }
+            case "store-redeem":{
+                string code=msg.ContainsKey("code")?Convert.ToString(msg["code"]):"";
+                RedeemDigisellerCode(code);
                 break;
             }
             case "connect-purchased":{
@@ -1820,13 +1848,18 @@ sealed class GuardWindow : Form {
     static StorePurchaseItem ParseStorePurchaseItem(Dictionary<string,object> it){
         Func<string,string> gs=k=>it.ContainsKey(k) && it[k]!=null?Convert.ToString(it[k]):"";
         bool renewable=it.ContainsKey("renewable") && it["renewable"]!=null && Convert.ToBoolean(it["renewable"]);
+        bool reloadable=it.ContainsKey("reloadable") && it["reloadable"]!=null && Convert.ToBoolean(it["reloadable"]);
+        int amtUsd=0;
+        if(it.ContainsKey("amountUsd") && it["amountUsd"]!=null){
+            try{amtUsd=Convert.ToInt32(it["amountUsd"]);}catch{}
+        }
         return new StorePurchaseItem{
             Id=gs("id"),Kind=gs("kind"),Title=gs("title"),Country=gs("country"),
             ExpiresAt=gs("expiresAt"),ProxyLine=gs("proxyLine"),
             CardNumber=gs("cardNumber"),CardExp=gs("cardExp"),CardCvc=gs("cardCvc"),
-            BillingAddress=gs("billingAddress"),AccountEmail=gs("accountEmail"),
+            BillingAddress=gs("billingAddress"),AmountUsd=amtUsd,AccountEmail=gs("accountEmail"),
             AccountPass=gs("accountPass"),BindService=gs("bindService"),
-            OrderId=gs("orderId"),Renewable=renewable
+            OrderId=gs("orderId"),Renewable=renewable,Reloadable=reloadable
         };
     }
     void UpsertStorePurchase(StorePurchaseItem item){
@@ -2141,10 +2174,15 @@ sealed class GuardWindow : Form {
                         SyncWebUi(true);
                         AddPurchasedProxy(item.Country,item.ProxyLine,effBind,true);
                     }else{
-                        storeStatusMessage="Готово! Сохранено в «Мои покупки».";
+                        storeStatusMessage=String.Equals(item.Kind,"vectra_card",StringComparison.OrdinalIgnoreCase) && !String.IsNullOrEmpty(paidOid) && storeCardStates.ContainsKey(paidOid)
+                            ?"Готово! Карта обновлена."
+                            :"Готово! Сохранено в «Мои покупки».";
                         currentStoreDetail="purchases";
                         pages.SelectedIndex=5;
                         SyncWebUi(true);
+                        if(String.Equals(item.Kind,"vectra_card",StringComparison.OrdinalIgnoreCase) && !String.IsNullOrEmpty(paidOid)){
+                            RefreshStoreCardState(paidOid);
+                        }
                         if(!String.IsNullOrEmpty(item.ProxyLine)){
                             AddPurchasedProxy(item.Country,item.ProxyLine,effBind,false);
                         }
@@ -2161,6 +2199,78 @@ sealed class GuardWindow : Form {
             finally{storePollInFlight=false;}
         };
         storePollTimer.Start();
+    }
+    async void RefreshStoreCardState(string orderId){
+        string oid=(orderId??"").Trim();
+        if(!IsValidStoreId(oid) || cardRefreshInFlight.Contains(oid))return;
+        cardRefreshInFlight.Add(oid);
+        string tok=storeAuth!=null?storeAuth.Token:"";
+        string output="";
+        try{
+            output=await Task.Run(()=>RunGuardStoreCli("store-card-state "+oid,null,tok,10000));
+        }catch{}
+        finally{cardRefreshInFlight.Remove(oid);}
+        if(IsDisposed || Disposing)return;
+        try{
+            var lines=output.Split(new[]{'\r','\n'},StringSplitOptions.RemoveEmptyEntries);
+            var rep=lines.Length>0?json.Deserialize<Dictionary<string,object>>(lines[lines.Length-1]):null;
+            int rc=rep!=null && rep.ContainsKey("rc")?Convert.ToInt32(rep["rc"]):1;
+            if(rc==0 && rep!=null){
+                storeCardStates[oid]=rep;
+                SyncWebUi(true);
+            }
+        }catch{}
+    }
+    async void RedeemDigisellerCode(string rawCode){
+        if(storeRedeeming)return;
+        string raw=rawCode??"";
+        var sb=new System.Text.StringBuilder(raw.Length);
+        bool badChar=false;
+        for(int i=0;i<raw.Length;i++){
+            char c=raw[i];
+            if(c==' ' || c=='\t' || c=='\r' || c=='\n' || c=='-' || c=='_')continue;
+            if((c>='a' && c<='z') || (c>='A' && c<='Z') || (c>='0' && c<='9')){sb.Append(c);}
+            else{badChar=true;break;}
+        }
+        string code=sb.ToString();
+        if(badChar || code.Length!=16){
+            storeStatusMessage="Код Digiseller должен состоять из 16 латинских букв и цифр.";
+            SyncWebUi(true);
+            return;
+        }
+        storeRedeeming=true;storeStatusMessage="Проверяем код покупки Plati / Digiseller…";SyncWebUi(true);
+        string tok=storeAuth!=null?storeAuth.Token:"";
+        string output="";
+        try{
+            output=await Task.Run(()=>RunGuardStoreCli("store-redeem "+code,null,tok,35000));
+        }catch{}
+        if(IsDisposed || Disposing)return;
+        storeRedeeming=false;
+        try{
+            var lines=output.Split(new[]{'\r','\n'},StringSplitOptions.RemoveEmptyEntries);
+            var rep=lines.Length>0?json.Deserialize<Dictionary<string,object>>(lines[lines.Length-1]):null;
+            int rc=rep!=null && rep.ContainsKey("rc")?Convert.ToInt32(rep["rc"]):1;
+            if(rc==0 && rep!=null && rep.ContainsKey("item") && rep["item"] is Dictionary<string,object>){
+                var item=ParseStorePurchaseItem((Dictionary<string,object>)rep["item"]);
+                string paidOid=!String.IsNullOrEmpty(item.OrderId)?item.OrderId:(item.Id!=null && item.Id.StartsWith("ord_")?item.Id:"");
+                UndismissProxyTokens(ExtractHostPort(item.ProxyLine),paidOid,item.Id);
+                UpsertStorePurchase(item);
+                storeStatusMessage="Прокси по коду активирован!";
+                currentStoreDetail="purchases";
+                pages.SelectedIndex=5;
+                SyncWebUi(true);
+                if(!String.IsNullOrEmpty(item.ProxyLine)){
+                    AddPurchasedProxy(item.Country,item.ProxyLine,item.BindService??"",false);
+                }
+            }else{
+                storeStatusMessage=rep!=null && rep.ContainsKey("detail") && !String.IsNullOrEmpty(Convert.ToString(rep["detail"]))
+                    ?Convert.ToString(rep["detail"]):"Не удалось проверить код покупки.";
+                SyncWebUi(true);
+            }
+        }catch{
+            storeStatusMessage="Ошибка активации кода покупки.";
+            SyncWebUi(true);
+        }
     }
     void OpenStoreDetail(string kind){
         currentStoreDetail=kind;

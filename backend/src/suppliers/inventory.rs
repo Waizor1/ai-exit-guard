@@ -44,7 +44,7 @@ impl InventoryPool {
     }
 
     pub async fn add_card(&self, card: &CardInventoryPayload) -> Result<String> {
-        if !matches!(card.amount_usd, 20 | 100 | 200) {
+        if !matches!(card.amount_usd, 5 | 10 | 20 | 50 | 100 | 200) {
             bail!("unsupported card amount_usd: {}", card.amount_usd);
         }
         if card.card_number.trim().len() < 12 || card.card_cvc.trim().len() < 3 {
@@ -74,7 +74,7 @@ impl InventoryPool {
 
     pub async fn available_card_amounts(&self) -> Result<Vec<i32>> {
         let mut out = Vec::new();
-        for amt in [20, 100, 200] {
+        for amt in [5, 10, 20, 50, 100, 200] {
             if self
                 .db
                 .count_available_inventory("vectra_card", &card_sku(amt))

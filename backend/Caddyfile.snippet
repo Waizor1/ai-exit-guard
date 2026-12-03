@@ -17,6 +17,34 @@
     }
   }
 
+  handle /v1/guard/digiseller/redirect/* {
+    header >Content-Security-Policy "default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; form-action 'self' https://oplata.info https://*.digiseller.com https://*.digiseller.ru; frame-ancestors 'none'; base-uri 'none'"
+    header >Referrer-Policy "unsafe-url"
+    reverse_proxy guard_store:33090 {
+      header_up X-Real-IP {client_ip}
+      lb_try_duration 10s
+      lb_try_interval 250ms
+      transport http {
+        dial_timeout 2s
+        response_header_timeout 20s
+      }
+    }
+  }
+
+  handle /v1/guard/digiseller/deliver {
+    header >Content-Security-Policy "default-src 'self'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'"
+    header >Referrer-Policy "no-referrer"
+    reverse_proxy guard_store:33090 {
+      header_up X-Real-IP {client_ip}
+      lb_try_duration 10s
+      lb_try_interval 250ms
+      transport http {
+        dial_timeout 2s
+        response_header_timeout 25s
+      }
+    }
+  }
+
   handle /v1/guard/* {
     reverse_proxy guard_store:33090 {
       header_up X-Real-IP {client_ip}

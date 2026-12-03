@@ -78,6 +78,8 @@ fn test_config(
         proxy_min_margin_pct: 15.0,
         card_markup_pct: 12.0,
         card_issue_fee_usd: 3.0,
+        card_topup_fee_usd: 2.0,
+        card_topup_markup_pct: 16.0,
         claude_account_rub: 1490,
         claude_account_cost_usd: 6.0,
         claude_ip_bundle_rub: 400,
@@ -90,6 +92,16 @@ fn test_config(
             plan_id: "standard".into(),
         }),
         cyberyozh: None,
+        digiseller: None,
+        darkstore: None,
+        buvei: None,
+        treasury: guard_store::config::TreasuryConfig {
+            enabled: false,
+            low_watermark_usd: 100.0,
+            topup_chunk_usd: 120.0,
+            daily_cap_usd: 600.0,
+            cooldown_secs: 7200,
+        },
         supplier_low_balance_usd: 20.0,
         antilopay: Some(AntilopayConfig {
             base_url: ap_url,
@@ -664,6 +676,9 @@ async fn socks5_protocol_switch_proxy_renewal_and_gateway_failover() {
         payment_method: Some(2),
         min_charge_rub: 100,
         gateway_cost_pct: 8.0,
+        payout_kid: None,
+        payout_secret: None,
+        payout_wallet_id: None,
     });
 
     let state = build_state(cfg).await.unwrap();
@@ -1740,6 +1755,9 @@ async fn neon4_security_payments_and_concurrency_hardening() {
         payment_method: Some(2),
         min_charge_rub: 100,
         gateway_cost_pct: 8.0,
+        payout_kid: None,
+        payout_secret: None,
+        payout_wallet_id: None,
     });
     cfg.rollypay = Some(RollyPayConfig {
         base_url: format!("{}/rp", mock.uri()),
@@ -2402,4 +2420,796 @@ async fn neon4_security_payments_and_concurrency_hardening() {
     )
     .await;
     assert_eq!(st_m2, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn autonomous_digiseller_buvei_cards_acquiring_and_treasury() {
+    use guard_store::config::{BuveiConfig, DigisellerConfig, TreasuryConfig};
+    use guard_store::suppliers::buvei::BuveiClient;
+    use guard_store::treasury::reconcile_treasury;
+    use std::collections::HashMap;
+
+    let mock = MockServer::start().await;
+
+    // 1. Rapira FX
+    Mock::given(method("GET"))
+        .and(path("/rapira"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": [{"symbol": "USDT/RUB", "askPrice": 86.57}]
+        })))
+        .mount(&mock)
+        .await;
+
+    // 2. Proxy-Cheap (outbound Digiseller Plati auto-delivery idempotency: execute expect(1))
+    Mock::given(method("GET"))
+        .and(path("/account/balance"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"balance": 500.0})))
+        .mount(&mock)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/v2/order/static-residential-ipv4"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "serviceId": "static-residential-ipv4",
+            "countries": ["NL", "US"],
+            "isps": {
+                "NL": [{"id": "isp_lib", "label": "Liberty Global"}],
+                "US": [{"id": "isp_com", "label": "Comcast"}]
+            },
+            "periods": {"months": [1, 3, 6]},
+            "metadata": {"availability": {"countries": {"NL": 50, "US": 50}}}
+        })))
+        .mount(&mock)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/v2/order/static-residential-ipv4/price"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "finalPrice": 3.59,
+            "currency": "USD"
+        })))
+        .mount(&mock)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/v2/order/static-residential-ipv4/execute"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "pc-digi-1",
+            "periodInMonths": "1",
+            "totalPrice": "3.59"
+        })))
+        .expect(1)
+        .mount(&mock)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/orders/pc-digi-1/proxies"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([{
+            "id": 88001,
+            "status": "ACTIVE",
+            "countryCode": "NL",
+            "authentication": {"username": "digi_u", "password": "digi_p"},
+            "connection": {
+                "publicIp": "198.51.100.88",
+                "connectIp": "198.51.100.88",
+                "httpPort": 8080,
+                "socks5Port": 1080
+            },
+            "expiresAt": "2027-07-01T00:00:00Z",
+            "metadata": {"ispName": "Liberty Global"}
+        }])))
+        .mount(&mock)
+        .await;
+
+    // 3. Digiseller mocks (partner KYC pool + outbound unique-code delivery)
+    Mock::given(method("POST"))
+        .and(path("/digi/api/apilogin"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "retval": 0,
+            "token": "digi_tok_1"
+        })))
+        .mount(&mock)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/digi/api/products/5994753/data"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "product": {
+                "id": 5994753,
+                "is_available": 1,
+                "name": "Claude KYC Pool A",
+                "prices": {"default": {"RUB": 6200.0}, "initial": {"USD": 65.0}},
+                "payment_methods": [{"code": "sbp", "hide": 0, "currencies": [{"price": 6200.0}]}],
+                "agency_fee": 15.0,
+                "agency_sum": 9.75,
+                "options": []
+            }
+        })))
+        .mount(&mock)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/digi/api/products/6466694/data"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "product": {
+                "id": 6466694,
+                "is_available": 1,
+                "name": "Claude KYC Pool Best",
+                "prices": {"default": {"RUB": 6490.0}, "initial": {"USD": 70.0}},
+                "payment_methods": [{"code": "sbp", "hide": 0, "currencies": [{"price": 6490.0}]}],
+                "agency_fee": 20.0,
+                "agency_sum": 14.0,
+                "options": [{"id": 77, "required": 1, "variants": [{"value": 888, "default": 1}]}]
+            }
+        })))
+        .mount(&mock)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/digi/api/purchases/options"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "retval": 0,
+            "id_po": 99123
+        })))
+        .mount(&mock)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/digi/api/purchases/unique-code/ABCD1234EFGH5678"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "retval": 0,
+            "inv": 123456,
+            "id_goods": 777001,
+            "amount_usd": 9.0,
+            "email": "buyer@example.com",
+            "options": [
+                {"name": "Страна", "value": "Нидерланды"},
+                {"name": "Срок", "value": "1 мес"}
+            ]
+        })))
+        .expect(1)
+        .mount(&mock)
+        .await;
+
+    // 4. Buvei OpenAPI v1 mocks ($80 wallet -> enough for $20 open & $50 topup, < $100 AutoTreasury watermark)
+    Mock::given(method("GET"))
+        .and(path("/bv/open-api/v1/wallet/balance"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "code": 0,
+            "data": {"available": 8000}
+        })))
+        .mount(&mock)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/bv/open-api/v1/cards"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "code": 0,
+            "data": {
+                "cardId": "bv_card_01",
+                "pan": "4859123456784321",
+                "expiryMonth": 9,
+                "expiryYear": 2029,
+                "cvv": "842"
+            }
+        })))
+        .expect(1)
+        .mount(&mock)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/bv/open-api/v1/cards/bv_card_01/funding"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "code": 0,
+            "data": {"status": "SUCCEEDED"}
+        })))
+        .expect(1)
+        .mount(&mock)
+        .await;
+
+    // 5. Payment gateways & Platega Crypto Payout mocks
+    let mut rng = rand::thread_rng();
+    let priv_key = RsaPrivateKey::new(&mut rng, 2048).unwrap();
+    let pub_key = RsaPublicKey::from(&priv_key);
+    let priv_b64 = B64.encode(priv_key.to_pkcs8_der().unwrap().as_bytes());
+    let pub_b64 = B64.encode(pub_key.to_public_key_der().unwrap().as_bytes());
+
+    // First Antilopay create succeeds (0% fee priority), second returns 502 (triggers 1% RollyPay failover)
+    Mock::given(method("POST"))
+        .and(path("/ap/payment/create"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "code": 0,
+            "payment_id": "ap_bv_1",
+            "payment_url": "https://pay.antilopay.com/qr/bv1"
+        })))
+        .up_to_n_times(1)
+        .mount(&mock)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/ap/payment/create"))
+        .respond_with(ResponseTemplate::new(502).set_body_string("ap temporary down"))
+        .up_to_n_times(1)
+        .mount(&mock)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/rp/api/v1/payments"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "payment_id": "rp_topup_1",
+            "pay_url": "https://pay.rollypay.io/rp_topup_1"
+        })))
+        .expect(1)
+        .mount(&mock)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/pl/transaction/process"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "transactionId": "pl_liq_1",
+            "redirect": "https://pay.platega.io/tx/pl_liq_1"
+        })))
+        .expect(1)
+        .mount(&mock)
+        .await;
+
+    // First Platega balance check returns $50 USDT (< $125) to test prefer_platega_for_treasury = true;
+    // subsequent calls return $240 available USDT so AutoTreasury runs Platega crypto payout once.
+    Mock::given(method("GET"))
+        .and(path("/pl/balance/all"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            {"currency": "USDT", "amount": 50.0, "frozenBalance": 0.0}
+        ])))
+        .up_to_n_times(1)
+        .mount(&mock)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/pl/balance/all"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            {"currency": "USDT", "amount": 250.0, "frozenBalance": 10.0}
+        ])))
+        .mount(&mock)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/pl/api/v1/payouts/crypto"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "pg_payout_001"
+        })))
+        .expect(1)
+        .mount(&mock)
+        .await;
+
+    let tmp = TempDir::new().unwrap();
+    let db_path = tmp.path().join("autonomous.db");
+    let mut cfg = test_config(
+        db_path.to_str().unwrap(),
+        mock.uri(),
+        format!("{}/ap", mock.uri()),
+        format!("{}/rapira", mock.uri()),
+        priv_b64,
+        pub_b64,
+    );
+    cfg.proxy_price_1m_rub = 690;
+    cfg.proxy_price_3m_rub = 1790;
+    cfg.proxy_price_6m_rub = 3290;
+    cfg.proxy_min_margin_pct = 35.0;
+    cfg.card_markup_pct = 18.0;
+    cfg.card_issue_fee_usd = 9.0;
+    cfg.card_topup_fee_usd = 2.0;
+    cfg.card_topup_markup_pct = 16.0;
+    cfg.claude_account_rub = 6490;
+    cfg.claude_account_cost_usd = 38.0;
+    cfg.claude_ip_bundle_rub = 600;
+    cfg.digiseller = Some(DigisellerConfig {
+        base_url: format!("{}/digi", mock.uri()),
+        payment_form_url: format!("{}/asp2/pay.asp", mock.uri()),
+        seller_id: 998877,
+        api_key: Some("digi_api_sec".into()),
+        kyc_product_ids: vec![5994753, 6466694],
+        proxy_product_map: HashMap::from([(777001, 1)]),
+    });
+    cfg.buvei = Some(BuveiConfig {
+        base_url: format!("{}/bv/open-api/v1", mock.uri()),
+        api_key: "bv_k_1".into(),
+        api_secret: "bv_s_1".into(),
+        bin_id: Some("bin_us_1".into()),
+        billing_address: "30 N Gould St, Sheridan, WY 82801".into(),
+        deposit_usdt_trc20: Some("TTestTreasuryAddress1234567890".into()),
+        webhook_secret: Some("bv_wh_sec".into()),
+    });
+    cfg.platega = Some(PlategaConfig {
+        base_url: format!("{}/pl", mock.uri()),
+        merchant_id: "pl_m1".into(),
+        secret: "pl_s1".into(),
+        payment_method: Some(2),
+        min_charge_rub: 100,
+        gateway_cost_pct: 8.0,
+        payout_kid: Some("pk_kid_1".into()),
+        payout_secret: Some("pk_sec_1".into()),
+        payout_wallet_id: None,
+    });
+    cfg.rollypay = Some(RollyPayConfig {
+        base_url: format!("{}/rp", mock.uri()),
+        api_key: "rp_k_1".into(),
+        signing_secret: "rp_whsec_auto".into(),
+        terminal_id: None,
+        min_charge_rub: 100,
+        gateway_cost_pct: 1.0,
+    });
+    cfg.treasury = TreasuryConfig {
+        enabled: true,
+        low_watermark_usd: 100.0,
+        topup_chunk_usd: 120.0,
+        daily_cap_usd: 200.0,
+        cooldown_secs: 7200,
+    };
+
+    let state = build_state(cfg).await.unwrap();
+    state.fx.refresh().await.unwrap();
+    state.suppliers.refresh_catalog().await.unwrap();
+    state
+        .digiseller
+        .as_ref()
+        .unwrap()
+        .refresh_kyc_partner_pool()
+        .await
+        .unwrap();
+    state.buvei.as_ref().unwrap().refresh_balance_usd().await.unwrap();
+    let app = routes::build_router(state.clone());
+
+    // Helper: mint Vectra ID tokens for user1 & user2
+    let mint_user = |uid: i64, name: &'static str| {
+        let app = app.clone();
+        async move {
+            let (st, s) = send_json(&app, "POST", "/v1/guard/auth/start", None, None).await;
+            assert_eq!(st, StatusCode::CREATED);
+            let sid = s["sessionId"].as_str().unwrap().to_string();
+            let (st2, _) = send_json(
+                &app,
+                "POST",
+                "/internal/v1/auth/approve",
+                Some(json!({"session_id": sid, "vectra_user_id": uid, "display_name": name})),
+                Some("int_secret_token"),
+            )
+            .await;
+            assert_eq!(st2, StatusCode::OK);
+            let (st3, p) = send_json(
+                &app,
+                "GET",
+                &format!("/v1/guard/auth/poll/{sid}"),
+                None,
+                None,
+            )
+            .await;
+            assert_eq!(st3, StatusCode::OK);
+            p["token"].as_str().unwrap().to_string()
+        }
+    };
+    let u1_tok = mint_user(1001, "Alice").await;
+    let u2_tok = mint_user(1002, "Bob").await;
+
+    // A. Default acquiring fee ordering: Antilopay (0%) -> RollyPay (1%) -> Platega (8%)
+    assert_eq!(
+        state.payments.provider_chain_for_method("sbp", 3000),
+        vec!["antilopay", "rollypay", "platega"]
+    );
+
+    // B. Catalog reflects Buvei reloadable card + Digiseller partner KYC pool (`bundleLabel: null`)
+    let (st_cat, cat) = send_json(&app, "GET", "/v1/guard/catalog", None, None).await;
+    assert_eq!(st_cat, StatusCode::OK);
+    let products = cat["products"].as_array().unwrap();
+    let card_prod = products.iter().find(|p| p["id"] == "vectra_card").unwrap();
+    assert_eq!(card_prod["available"], true);
+    let claude_prod = products.iter().find(|p| p["id"] == "claude_account").unwrap();
+    assert_eq!(claude_prod["available"], true);
+    assert_eq!(claude_prod["pricesRub"]["base"], 6490);
+    assert!(claude_prod["bundleLabel"].is_null());
+
+    // C. Issue reloadable $20 Buvei card via 0% Antilopay gateway
+    let (st_c1, c1) = send_json(
+        &app,
+        "POST",
+        "/v1/guard/orders",
+        Some(json!({"productId": "vectra_card", "amountUsd": 20})),
+        Some(&u1_tok),
+    )
+    .await;
+    assert_eq!(st_c1, StatusCode::CREATED);
+    let card_oid = c1["orderId"].as_str().unwrap().to_string();
+
+    let (st_info1, info1) = send_json(
+        &app,
+        "GET",
+        &format!("/v1/guard/checkout/{card_oid}/info"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st_info1, StatusCode::OK);
+    let card_rub = info1["amountRub"].as_i64().unwrap();
+
+    let (st_pay1, pay1) = send_json(
+        &app,
+        "POST",
+        &format!("/v1/guard/checkout/{card_oid}/pay"),
+        Some(json!({"method": "sbp"})),
+        None,
+    )
+    .await;
+    assert_eq!(st_pay1, StatusCode::OK);
+    assert_eq!(pay1["payment_url"], "https://pay.antilopay.com/qr/bv1");
+
+    let ap_wh = serde_json::to_vec(&json!({
+        "order_id": card_oid,
+        "payment_id": "ap_bv_1",
+        "status": "SUCCESS",
+        "original_amount": card_rub,
+        "currency": "RUB"
+    }))
+    .unwrap();
+    let ap_sig = B64.encode(SigningKey::<Sha256>::new(priv_key.clone()).sign(&ap_wh).to_bytes());
+    let ap_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/guard/webhooks/antilopay")
+                .header("content-type", "application/json")
+                .header("x-apay-callback", ap_sig)
+                .body(Body::from(ap_wh))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ap_resp.status(), StatusCode::OK);
+
+    let mut card_done = json!({});
+    for _ in 0..20 {
+        let (st, o) = send_json(
+            &app,
+            "GET",
+            &format!("/v1/guard/orders/{card_oid}"),
+            None,
+            Some(&u1_tok),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        card_done = o;
+        if card_done["state"] == "paid" {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(card_done["state"], "paid");
+    assert_eq!(card_done["item"]["reloadable"], true);
+    assert_eq!(card_done["item"]["cardNumber"], "4859 1234 5678 4321");
+
+    // D. Signed Buvei webhook (3DS OTP 482910) + /cards/{order_id}/state decryption & IDOR 403 check
+    let bv_wh = br#"{"event":"TRANSACTION","eventId":"evt_3ds_482910","data":{"cardId":"bv_card_01","merchantName":"ANTHROPIC","amount":500,"currency":"USD","status":"OTP_REQUIRED","message":"Your 3DS verification code is 482910"}}"#;
+    // Bad signature -> 401
+    let bad_bv = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/guard/webhooks/buvei")
+                .header("x-signature", "bad_sig")
+                .body(Body::from(&bv_wh[..]))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_bv.status(), StatusCode::UNAUTHORIZED);
+
+    let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(b"bv_wh_sec").unwrap();
+    mac.update(bv_wh);
+    let bv_sig = B64.encode(mac.finalize().into_bytes());
+    let ok_bv = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/guard/webhooks/buvei")
+                .header("x-signature", bv_sig)
+                .body(Body::from(&bv_wh[..]))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok_bv.status(), StatusCode::OK);
+
+    // Check Buvei OpenAPI v1 signature helper format too
+    let api_sig = BuveiClient::compute_signature(
+        "POST",
+        "/open-api/v1/cards/bv_card_01/funding",
+        1700000000000,
+        "nonce1",
+        Some(r#"{"amount":5000}"#),
+        "bv_s_1",
+    )
+    .unwrap();
+    assert!(!api_sig.is_empty());
+
+    // IDOR: anonymous & wrong user get 403 on /cards/{card_oid}/state
+    let (st_anon, _) = send_json(
+        &app,
+        "GET",
+        &format!("/v1/guard/cards/{card_oid}/state"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st_anon, StatusCode::FORBIDDEN);
+    let (st_u2, _) = send_json(
+        &app,
+        "GET",
+        &format!("/v1/guard/cards/{card_oid}/state"),
+        None,
+        Some(&u2_tok),
+    )
+    .await;
+    assert_eq!(st_u2, StatusCode::FORBIDDEN);
+
+    let (st_cs1, cs1) = send_json(
+        &app,
+        "GET",
+        &format!("/v1/guard/cards/{card_oid}/state"),
+        None,
+        Some(&u1_tok),
+    )
+    .await;
+    assert_eq!(st_cs1, StatusCode::OK);
+    assert_eq!(cs1["reloadable"], true);
+    assert_eq!(cs1["balanceUsd"], 20.0);
+    assert_eq!(cs1["lastFour"], "4321");
+    assert_eq!(cs1["latestOtp"]["code"], "482910");
+    assert_eq!(cs1["latestOtp"]["merchant"], "ANTHROPIC");
+
+    // E. vectra_card_topup (+$50 -> $70) + failover Antilopay 502 -> RollyPay (1%, beats Platega 8%)
+    let (st_t_idor, _) = send_json(
+        &app,
+        "POST",
+        "/v1/guard/orders",
+        Some(json!({"productId": "vectra_card_topup", "amountUsd": 50, "renewOrderId": card_oid})),
+        Some(&u2_tok),
+    )
+    .await;
+    assert_eq!(st_t_idor, StatusCode::FORBIDDEN);
+
+    let (st_t, topup_created) = send_json(
+        &app,
+        "POST",
+        "/v1/guard/orders",
+        Some(json!({"productId": "vectra_card_topup", "amountUsd": 50, "renewOrderId": card_oid})),
+        Some(&u1_tok),
+    )
+    .await;
+    assert_eq!(st_t, StatusCode::CREATED);
+    let topup_oid = topup_created["orderId"].as_str().unwrap().to_string();
+
+    let (st_info2, info2) = send_json(
+        &app,
+        "GET",
+        &format!("/v1/guard/checkout/{topup_oid}/info"),
+        None,
+        Some(&u1_tok),
+    )
+    .await;
+    assert_eq!(st_info2, StatusCode::OK);
+    let topup_rub = info2["amountRub"].as_i64().unwrap();
+
+    let (st_pay2, pay2) = send_json(
+        &app,
+        "POST",
+        &format!("/v1/guard/checkout/{topup_oid}/pay"),
+        Some(json!({"method": "sbp"})),
+        None,
+    )
+    .await;
+    assert_eq!(st_pay2, StatusCode::OK);
+    assert_eq!(pay2["payment_url"], "https://pay.rollypay.io/rp_topup_1");
+
+    let rp_ts = chrono::Utc::now().timestamp().to_string();
+    let rp_body = serde_json::to_vec(&json!({
+        "order_id": topup_oid,
+        "payment_id": "rp_topup_1",
+        "status": "paid",
+        "amount": topup_rub,
+        "currency": "RUB"
+    }))
+    .unwrap();
+    let mut rp_mac = <Hmac<Sha256> as Mac>::new_from_slice(b"rp_whsec_auto").unwrap();
+    rp_mac.update(rp_ts.as_bytes());
+    rp_mac.update(b".");
+    rp_mac.update(&rp_body);
+    let rp_sig = hex::encode(rp_mac.finalize().into_bytes());
+    let rp_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/guard/webhooks/rollypay")
+                .header("content-type", "application/json")
+                .header("x-timestamp", rp_ts)
+                .header("x-signature", rp_sig)
+                .body(Body::from(rp_body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(rp_resp.status(), StatusCode::OK);
+
+    let mut topup_done = json!({});
+    for _ in 0..20 {
+        let (st, o) = send_json(
+            &app,
+            "GET",
+            &format!("/v1/guard/orders/{topup_oid}"),
+            None,
+            Some(&u1_tok),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        topup_done = o;
+        if topup_done["state"] == "paid" {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(topup_done["state"], "paid");
+
+    let (st_cs2, cs2) = send_json(
+        &app,
+        "GET",
+        &format!("/v1/guard/cards/{card_oid}/state"),
+        None,
+        Some(&u1_tok),
+    )
+    .await;
+    assert_eq!(st_cs2, StatusCode::OK);
+    assert_eq!(cs2["balanceUsd"], 70.0);
+
+    // F. Digiseller Partner KYC redirect (highest agency_sum 6466694 + id_po 99123 + Referrer-Policy: unsafe-url)
+    let (st_cl, cl_created) = send_json(
+        &app,
+        "POST",
+        "/v1/guard/orders",
+        Some(json!({"productId": "claude_account", "withProxy": false})),
+        None,
+    )
+    .await;
+    assert_eq!(st_cl, StatusCode::CREATED);
+    let claude_oid = cl_created["orderId"].as_str().unwrap().to_string();
+    let redir_url = cl_created["paymentUrl"].as_str().unwrap();
+    assert!(redir_url.ends_with(&format!("/v1/guard/digiseller/redirect/{claude_oid}")));
+
+    let redir_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!("/v1/guard/digiseller/redirect/{claude_oid}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(redir_resp.status(), StatusCode::OK);
+    assert_eq!(
+        redir_resp
+            .headers()
+            .get("referrer-policy")
+            .and_then(|v| v.to_str().ok()),
+        Some("unsafe-url")
+    );
+    let redir_html = String::from_utf8(
+        axum::body::to_bytes(redir_resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(redir_html.contains(r#"name="id_d" value="6466694""#));
+    assert!(redir_html.contains(r#"name="id_po" value="99123""#));
+    assert!(redir_html.contains(r#"name="agent" value="998877""#));
+    assert!(redir_html.contains(r#"name="typecurr" value="ATM""#));
+
+    // G. Digiseller /deliver + /redeem idempotency (Proxy-Cheap execute & unique-code each expect(1))
+    let deliv_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/v1/guard/digiseller/deliver?uniquecode=ABCD1234EFGH5678")
+                .header("accept", "application/json")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(deliv_resp.status(), StatusCode::OK);
+    let deliv_json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(deliv_resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(deliv_json["state"], "paid");
+    assert_eq!(
+        deliv_json["item"]["proxyLine"],
+        "socks5://digi%5Fu:digi%5Fp@198.51.100.88:1080"
+    );
+
+    let (st_red1, red1) = send_json(
+        &app,
+        "POST",
+        "/v1/guard/digiseller/redeem",
+        Some(json!({"uniqueCode": "ABCD-1234 EFGH_5678"})),
+        Some(&u1_tok),
+    )
+    .await;
+    assert_eq!(st_red1, StatusCode::OK);
+    assert_eq!(
+        red1["item"]["proxyLine"],
+        "socks5://digi%5Fu:digi%5Fp@198.51.100.88:1080"
+    );
+    let (st_red2, _) = send_json(
+        &app,
+        "POST",
+        "/v1/guard/digiseller/redeem",
+        Some(json!({"unique_code": "ABCD1234EFGH5678"})),
+        Some(&u2_tok),
+    )
+    .await;
+    assert_eq!(st_red2, StatusCode::FORBIDDEN);
+
+    // H. AutoTreasury: low USDT -> prefers Platega; funded USDT -> single Platega crypto payout + cooldown/cap
+    reconcile_treasury(&state).await;
+    assert!(state.payments.prefer_platega_for_treasury());
+    assert_eq!(
+        state.payments.provider_chain_for_method("sbp", 3000),
+        vec!["platega", "antilopay", "rollypay"]
+    );
+
+    let (st_po, po) = send_json(
+        &app,
+        "POST",
+        "/v1/guard/orders",
+        Some(json!({"productId": "proxy", "country": "NL", "months": 1})),
+        None,
+    )
+    .await;
+    assert_eq!(st_po, StatusCode::CREATED);
+    let po_oid = po["orderId"].as_str().unwrap();
+    let (st_pl_pay, pl_pay) = send_json(
+        &app,
+        "POST",
+        &format!("/v1/guard/checkout/{po_oid}/pay"),
+        Some(json!({"method": "sbp"})),
+        None,
+    )
+    .await;
+    assert_eq!(st_pl_pay, StatusCode::OK);
+    assert_eq!(pl_pay["payment_url"], "https://pay.platega.io/tx/pl_liq_1");
+
+    // Second reconcile sees $240 available USDT -> resets preference & executes 1 payout ($120)
+    reconcile_treasury(&state).await;
+    assert!(!state.payments.prefer_platega_for_treasury());
+    assert_eq!(
+        state.payments.provider_chain_for_method("sbp", 3000),
+        vec!["antilopay", "rollypay", "platega"]
+    );
+
+    // Third reconcile hits cooldown + daily cap ($120 + $120 > $200) -> 0 additional payouts (expect(1))
+    reconcile_treasury(&state).await;
+
+    let (st_tr, tr) = send_json(&app, "GET", "/v1/guard/admin/treasury", None, Some("adm_secret_token")).await;
+    assert_eq!(st_tr, StatusCode::OK);
+    assert_eq!(tr["enabled"], true);
+    let payouts = tr["recent_payouts"].as_array().unwrap();
+    assert_eq!(payouts.len(), 1);
+    assert_eq!(payouts[0]["platega_tx_id"], "pg_payout_001");
+    assert_eq!(payouts[0]["state"], "succeeded");
 }

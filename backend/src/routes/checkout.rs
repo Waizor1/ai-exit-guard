@@ -491,19 +491,26 @@ fn describe_order(order: &GuardOrderRow) -> (String, String) {
             let amt = opts.amount_usd.unwrap_or(20);
             (
                 format!("Карта Vectra Pay · ${amt}"),
-                "Предоплаченная Visa + готовый Billing Address (US)".to_string(),
+                "Пополняемая 3DS-карта + Billing Address (US)".to_string(),
+            )
+        }
+        "vectra_card_topup" => {
+            let amt = opts.amount_usd.unwrap_or(20);
+            (
+                format!("Пополнение карты Vectra Pay · +${amt}"),
+                "Мгновенное зачисление на вашу виртуальную карту".to_string(),
             )
         }
         "claude_account" => {
             if opts.with_proxy {
                 (
-                    "Аккаунт Claude + личный IP".to_string(),
-                    "Верифицированный аккаунт + выделенный IP на 1 месяц".to_string(),
+                    "Аккаунт Claude (KYC) + личный IP".to_string(),
+                    "Паспортный KYC + выделенный IP на 1 месяц".to_string(),
                 )
             } else {
                 (
-                    "Аккаунт Claude".to_string(),
-                    "Верифицированный аккаунт с доступом к почте".to_string(),
+                    "Аккаунт Claude (KYC)".to_string(),
+                    "Паспортный KYC · доступ к родной почте".to_string(),
                 )
             }
         }

@@ -4,7 +4,7 @@ use crate::db::is_expired_iso;
 use crate::fulfill::{format_expiry_short, AppState, NormalizedOrderOptions, StorePurchased};
 use crate::pricing::{self, format_rub};
 use crate::ratelimit::client_ip_bucket_with_trusted;
-use crate::routes::auth::resolve_optional_user;
+use crate::routes::auth::{is_order_access_allowed, resolve_optional_user};
 use axum::{
     extract::{Path, State},
     http::{header, HeaderMap, HeaderValue, StatusCode},
@@ -59,6 +59,10 @@ pub struct HealthResponse {
     pub fx_source: Option<String>,
     pub proxy_countries: usize,
     pub payment_gateways: Vec<&'static str>,
+    pub buvei_enabled: bool,
+    pub darkstore_enabled: bool,
+    pub digiseller_enabled: bool,
+    pub prefer_platega_for_treasury: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -146,6 +150,10 @@ pub async fn health(State(state): State<AppState>) -> impl IntoResponse {
             fx_source: fx.map(|f| f.source),
             proxy_countries: sup.countries.len(),
             payment_gateways: gateways,
+            buvei_enabled: state.buvei.is_some(),
+            darkstore_enabled: state.darkstore.is_some(),
+            digiseller_enabled: state.digiseller.is_some(),
+            prefer_platega_for_treasury: state.payments.prefer_platega_for_treasury(),
         }),
     )
 }
@@ -204,17 +212,37 @@ pub async fn catalog(State(state): State<AppState>) -> impl IntoResponse {
         })
         .filter(|m| !m.is_empty());
 
-    // 2. Vectra Pay prepaid Visa card
-    let avail_cards = state
+    // 2. Vectra Pay reloadable 3DS Visa card (inventory OR Buvei OpenAPI OR dry_run)
+    let avail_inv_cards = state
         .inventory
         .available_card_amounts()
         .await
         .unwrap_or_default();
-    let cards_available = fx_fresh.is_some() && has_gw && !avail_cards.is_empty();
-    let card_amounts = if avail_cards.is_empty() {
-        vec![20, 100, 200]
+    let buvei_bal = match &state.buvei {
+        Some(b) => b.cached_balance_usd().await,
+        None => None,
+    };
+    let buvei_active = state.cfg.dry_run
+        || buvei_bal.is_some_and(|bal| bal >= 5.0 + state.cfg.card_issue_fee_usd);
+    let mut card_amounts = if buvei_active {
+        vec![5, 20, 50, 100, 200]
+    } else if !avail_inv_cards.is_empty() {
+        avail_inv_cards.clone()
     } else {
-        avail_cards
+        vec![20, 100, 200]
+    };
+    for amt in &avail_inv_cards {
+        if !card_amounts.contains(amt) {
+            card_amounts.push(*amt);
+        }
+    }
+    card_amounts.sort_unstable();
+    let cards_available =
+        fx_fresh.is_some() && has_gw && (!avail_inv_cards.is_empty() || buvei_active);
+    let card_subtitle = if buvei_active {
+        "Пополняемая 3DS-карта · коды прямо в Guard"
+    } else {
+        "Для оплаты Claude, ChatGPT и Cursor"
     };
     let card_price_label = fx_fresh.as_ref().and_then(|fx| {
         let min_usd = card_amounts.first().copied().unwrap_or(20);
@@ -235,33 +263,105 @@ pub async fn catalog(State(state): State<AppState>) -> impl IntoResponse {
         })
         .filter(|m| !m.is_empty());
 
-    // 3. Verified Claude Account (+ optional personal IP)
-    let has_claude = state
+    // 3. Passport KYC Verified Claude Account (+ optional personal IP)
+    // Tier 1: local inventory -> Tier 2: DarkStore wholesale API -> Tier 3: Zero-balance Digiseller partner
+    let has_inv_claude = state
         .inventory
         .has_available_claude_account()
         .await
         .unwrap_or(false);
-    let claude_available = fx_fresh.is_some() && has_gw && has_claude;
-    let claude_price_label = fx_fresh.as_ref().and_then(|fx| {
-        pricing::quote_claude_account(&state.cfg, false, 0.0, fx.ask_rate)
-            .ok()
-            .map(|q| format!("от {}", format_rub(q.retail_rub)))
-    });
-    let claude_prices_rub = fx_fresh
-        .as_ref()
-        .map(|fx| {
+    let ds_snap = match &state.darkstore {
+        Some(ds) => ds.can_fulfill_now(0.0).await,
+        None => None,
+    };
+    let digi_offer = match &state.digiseller {
+        Some(ds) => ds.cached_kyc_offer().await,
+        None => None,
+    };
+
+    let (claude_available, claude_subtitle, claude_bundle_label, claude_price_label, claude_prices_rub) =
+        if has_inv_claude || ds_snap.is_some() {
+            let effective_cost_usd = ds_snap
+                .as_ref()
+                .map(|s| s.price_usd.max(state.cfg.claude_account_cost_usd))
+                .unwrap_or(state.cfg.claude_account_cost_usd);
+            let mut cfg_tier = state.cfg.clone();
+            cfg_tier.claude_account_cost_usd = effective_cost_usd;
+            let avail = fx_fresh.is_some() && has_gw;
+            let plabel = fx_fresh.as_ref().and_then(|fx| {
+                pricing::quote_claude_account(&cfg_tier, false, 0.0, fx.ask_rate)
+                    .ok()
+                    .map(|q| format!("от {}", format_rub(q.retail_rub)))
+            });
+            let map = fx_fresh
+                .as_ref()
+                .map(|fx| {
+                    let mut m = BTreeMap::new();
+                    if let Ok(q) = pricing::quote_claude_account(&cfg_tier, false, 0.0, fx.ask_rate)
+                    {
+                        m.insert("base".to_string(), q.retail_rub);
+                    }
+                    if let Ok(q) = pricing::quote_claude_account(
+                        &cfg_tier,
+                        true,
+                        base_1m_cost,
+                        fx.ask_rate,
+                    ) {
+                        m.insert("withProxy".to_string(), q.retail_rub);
+                    }
+                    m
+                })
+                .filter(|m| !m.is_empty());
+            (
+                avail,
+                "Пройден паспортный KYC · родная почта",
+                Some("Добавить личный IP".to_string()),
+                plabel,
+                map,
+            )
+        } else if let Some(ref offer) = digi_offer {
             let mut m = BTreeMap::new();
-            if let Ok(q) = pricing::quote_claude_account(&state.cfg, false, 0.0, fx.ask_rate) {
-                m.insert("base".to_string(), q.retail_rub);
-            }
-            if let Ok(q) =
-                pricing::quote_claude_account(&state.cfg, true, base_1m_cost, fx.ask_rate)
-            {
-                m.insert("withProxy".to_string(), q.retail_rub);
-            }
-            m
-        })
-        .filter(|m| !m.is_empty());
+            m.insert("base".to_string(), offer.price_rub);
+            (
+                true,
+                "Пройден паспортный KYC · родная почта",
+                None,
+                Some(format!("от {}", format_rub(offer.price_rub))),
+                Some(m),
+            )
+        } else {
+            let plabel = fx_fresh.as_ref().and_then(|fx| {
+                pricing::quote_claude_account(&state.cfg, false, 0.0, fx.ask_rate)
+                    .ok()
+                    .map(|q| format!("от {}", format_rub(q.retail_rub)))
+            });
+            let map = fx_fresh
+                .as_ref()
+                .map(|fx| {
+                    let mut m = BTreeMap::new();
+                    if let Ok(q) = pricing::quote_claude_account(&state.cfg, false, 0.0, fx.ask_rate)
+                    {
+                        m.insert("base".to_string(), q.retail_rub);
+                    }
+                    if let Ok(q) = pricing::quote_claude_account(
+                        &state.cfg,
+                        true,
+                        base_1m_cost,
+                        fx.ask_rate,
+                    ) {
+                        m.insert("withProxy".to_string(), q.retail_rub);
+                    }
+                    m
+                })
+                .filter(|m| !m.is_empty());
+            (
+                false,
+                "Пройден паспортный KYC · родная почта",
+                Some("Добавить личный IP".to_string()),
+                plabel,
+                map,
+            )
+        };
 
     Json(CatalogResponse {
         products: vec![
@@ -280,7 +380,7 @@ pub async fn catalog(State(state): State<AppState>) -> impl IntoResponse {
             CatalogProduct {
                 id: "vectra_card".to_string(),
                 title: "Карта Vectra Pay".to_string(),
-                subtitle: "Для оплаты Claude, ChatGPT и Cursor".to_string(),
+                subtitle: card_subtitle.to_string(),
                 available: cards_available,
                 price_label: card_price_label,
                 prices_rub: card_prices_rub,
@@ -292,14 +392,14 @@ pub async fn catalog(State(state): State<AppState>) -> impl IntoResponse {
             CatalogProduct {
                 id: "claude_account".to_string(),
                 title: "Аккаунт Claude".to_string(),
-                subtitle: "Верифицированный · можно сразу с IP".to_string(),
+                subtitle: claude_subtitle.to_string(),
                 available: claude_available,
                 price_label: claude_price_label,
                 prices_rub: claude_prices_rub,
                 countries: None,
                 amounts_usd: None,
                 months: None,
-                bundle_label: Some("Добавить личный IP".to_string()),
+                bundle_label: claude_bundle_label,
             },
         ],
     })
@@ -357,22 +457,50 @@ pub async fn create_order(
     let authed_uid = resolve_optional_user(&state, &headers)
         .await
         .map(|u| u.vectra_user_id);
-    let fx = match state.fx.current_fresh().await {
-        Ok(f) => f,
-        Err(e) => {
-            warn!(error = %e, "refusing order creation: FX unavailable");
-            return (
-                StatusCode::SERVICE_UNAVAILABLE,
-                Json(OrderResponse {
-                    state: "error".into(),
-                    order_id: None,
-                    payment_url: None,
-                    item: None,
-                    detail: Some("Курс валют временно обновляется. Попробуйте через минуту.".into()),
-                }),
-            );
+    let fx = if req.product_id == "claude_account" {
+        match state.fx.current_fresh().await {
+            Ok(f) => Some(f),
+            Err(e) => {
+                // Zero-balance Digiseller partner fallback doesn't need Rapira FX when offer is cached in RUB.
+                let has_digi = match &state.digiseller {
+                    Some(ds) => ds.cached_kyc_offer().await.is_some(),
+                    None => false,
+                };
+                if !has_digi {
+                    warn!(error = %e, "refusing order creation: FX unavailable");
+                    return (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        Json(OrderResponse {
+                            state: "error".into(),
+                            order_id: None,
+                            payment_url: None,
+                            item: None,
+                            detail: Some("Курс валют временно обновляется. Попробуйте через минуту.".into()),
+                        }),
+                    );
+                }
+                None
+            }
+        }
+    } else {
+        match state.fx.current_fresh().await {
+            Ok(f) => Some(f),
+            Err(e) => {
+                warn!(error = %e, "refusing order creation: FX unavailable");
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(OrderResponse {
+                        state: "error".into(),
+                        order_id: None,
+                        payment_url: None,
+                        item: None,
+                        detail: Some("Курс валют временно обновляется. Попробуйте через минуту.".into()),
+                    }),
+                );
+            }
         }
     };
+    let fx_ask = fx.as_ref().map(|f| f.ask_rate).unwrap_or(86.0);
 
     if !state.cfg.has_any_payment_gateway() && !state.cfg.dry_run {
         return (
@@ -394,7 +522,9 @@ pub async fn create_order(
         .await
         .unwrap_or(0.0);
 
-    let (amount_rub, supplier_cost_usd, options, inventory_item_id) = match req.product_id.as_str()
+    let (amount_rub, supplier_cost_usd, options, inventory_item_id, partner_payment) = match req
+        .product_id
+        .as_str()
     {
         "proxy" => {
             let raw_country = req.country.as_deref().unwrap_or("NL");
@@ -428,7 +558,7 @@ pub async fn create_order(
                     );
                 }
             };
-            let price = match pricing::quote_proxy(&state.cfg, months, sup_quote.cost_usd, fx.ask_rate) {
+            let price = match pricing::quote_proxy(&state.cfg, months, sup_quote.cost_usd, fx_ask) {
                 Ok(p) => p,
                 Err(_) => return bad_request("Не удалось рассчитать стоимость прокси."),
             };
@@ -456,7 +586,10 @@ pub async fn create_order(
                     protocol,
                     bind_service,
                     proxy_cost_usd: None,
+                    digiseller_product_id: None,
+                    digiseller_id_po: None,
                 },
+                None,
                 None,
             )
         }
@@ -537,7 +670,7 @@ pub async fn create_order(
                     );
                 }
             };
-            let price = match pricing::quote_proxy(&state.cfg, months, sup_quote.cost_usd, fx.ask_rate) {
+            let price = match pricing::quote_proxy(&state.cfg, months, sup_quote.cost_usd, fx_ask) {
                 Ok(p) => p,
                 Err(_) => return bad_request("Не удалось рассчитать стоимость продления."),
             };
@@ -555,22 +688,49 @@ pub async fn create_order(
                     protocol: None,
                     bind_service,
                     proxy_cost_usd: None,
+                    digiseller_product_id: None,
+                    digiseller_id_po: None,
                 },
+                None,
                 None,
             )
         }
         "vectra_card" => {
             let amount_usd = req.amount_usd.unwrap_or(20);
-            if !matches!(amount_usd, 20 | 100 | 200) {
-                return bad_request("Доступные номиналы карты: $20, $100, $200.");
+            if !matches!(amount_usd, 5 | 10 | 20 | 50 | 100 | 200) {
+                return bad_request("Доступные номиналы карты: $5, $20, $50, $100, $200.");
             }
             let reserved_id = match state
                 .inventory
                 .reserve_card(amount_usd, &order_id, state.cfg.order_ttl_secs)
                 .await
             {
-                Ok(Some(id)) => id,
-                Ok(None) => {
+                Ok(id_opt) => id_opt,
+                Err(_) => return server_error("Ошибка резервирования карты."),
+            };
+
+            if reserved_id.is_none() {
+                if let Some(ref buvei) = state.buvei {
+                    let reserved_buvei = state
+                        .db
+                        .reserved_supplier_usd(&["vectra_card", "vectra_card_topup"])
+                        .await
+                        .unwrap_or(0.0);
+                    let needed = f64::from(amount_usd) + state.cfg.card_issue_fee_usd + reserved_buvei;
+                    let bal = buvei.get_balance_usd().await.unwrap_or(0.0);
+                    if !state.cfg.dry_run && bal < needed {
+                        return (
+                            StatusCode::CONFLICT,
+                            Json(OrderResponse {
+                                state: "error".into(),
+                                order_id: None,
+                                payment_url: None,
+                                item: None,
+                                detail: Some("Карты временно пополняются (AutoTreasury). Попробуйте через пару минут.".into()),
+                            }),
+                        );
+                    }
+                } else if !state.cfg.dry_run {
                     return (
                         StatusCode::CONFLICT,
                         Json(OrderResponse {
@@ -578,15 +738,13 @@ pub async fn create_order(
                             order_id: None,
                             payment_url: None,
                             item: None,
-                            detail: Some(format!(
-                                "Карты номиналом ${amount_usd} временно разобраны."
-                            )),
+                            detail: Some(format!("Карты номиналом ${amount_usd} временно разобраны.")),
                         }),
                     );
                 }
-                Err(_) => return server_error("Ошибка резервирования карты."),
-            };
-            let price = match pricing::quote_vectra_card(&state.cfg, amount_usd, fx.ask_rate) {
+            }
+
+            let price = match pricing::quote_vectra_card(&state.cfg, amount_usd, fx_ask) {
                 Ok(p) => p,
                 Err(_) => {
                     let _ = state.db.release_inventory_for_order(&order_id).await;
@@ -607,8 +765,98 @@ pub async fn create_order(
                     protocol: None,
                     bind_service: None,
                     proxy_cost_usd: None,
+                    digiseller_product_id: None,
+                    digiseller_id_po: None,
                 },
-                Some(reserved_id),
+                reserved_id,
+                None,
+            )
+        }
+        "vectra_card_topup" => {
+            let Some(orig_oid) = req
+                .renew_order_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return bad_request("Не указана карта для пополнения.");
+            };
+            let amount_usd = req.amount_usd.unwrap_or(20);
+            if !(5..=1000).contains(&amount_usd) {
+                return bad_request("Сумма пополнения карты: от $5 до $1000.");
+            }
+            let Some(orig_order) = state.db.get_guard_order(orig_oid).await.ok().flatten() else {
+                return bad_request("Карта не найдена.");
+            };
+            if let Some(owner_uid) = orig_order.vectra_user_id {
+                if authed_uid != Some(owner_uid) {
+                    return (
+                        StatusCode::FORBIDDEN,
+                        Json(OrderResponse {
+                            state: "error".into(),
+                            order_id: None,
+                            payment_url: None,
+                            item: None,
+                            detail: Some("Эта карта привязана к другому аккаунту Vectra ID.".into()),
+                        }),
+                    );
+                }
+            }
+            if orig_order.state != "fulfilled" {
+                return bad_request("Карта ещё не выпущена.");
+            }
+            let Some(card_row) = state.db.get_issued_card_by_order(orig_oid).await.ok().flatten() else {
+                return bad_request("Эта карта не поддерживает пополнение.");
+            };
+            if card_row.provider != "buvei" && !(card_row.provider == "dry_run" && state.cfg.dry_run) {
+                return bad_request("Эта карта не поддерживает пополнение.");
+            }
+            if let Some(ref buvei) = state.buvei {
+                let reserved_buvei = state
+                    .db
+                    .reserved_supplier_usd(&["vectra_card", "vectra_card_topup"])
+                    .await
+                    .unwrap_or(0.0);
+                let bal = buvei.get_balance_usd().await.unwrap_or(0.0);
+                if !state.cfg.dry_run && bal < f64::from(amount_usd) + reserved_buvei {
+                    return (
+                        StatusCode::CONFLICT,
+                        Json(OrderResponse {
+                            state: "error".into(),
+                            order_id: None,
+                            payment_url: None,
+                            item: None,
+                            detail: Some("Шлюз карт пополняется. Попробуйте через пару минут.".into()),
+                        }),
+                    );
+                }
+            } else if !state.cfg.dry_run {
+                return bad_request("Провайдер пополнения карт временно недоступен.");
+            }
+
+            let price = match pricing::quote_card_topup(&state.cfg, amount_usd, fx_ask) {
+                Ok(p) => p,
+                Err(_) => return bad_request("Не удалось рассчитать стоимость пополнения."),
+            };
+            (
+                price.retail_rub,
+                price.supplier_cost_usd,
+                NormalizedOrderOptions {
+                    country_iso2: Some("US".into()),
+                    months: None,
+                    amount_usd: Some(amount_usd),
+                    with_proxy: false,
+                    preferred_supplier: Some(card_row.provider),
+                    renew_order_id: Some(orig_oid.to_string()),
+                    renew_proxy_id: Some(card_row.provider_card_id),
+                    protocol: None,
+                    bind_service: None,
+                    proxy_cost_usd: None,
+                    digiseller_product_id: None,
+                    digiseller_id_po: None,
+                },
+                None,
+                None,
             )
         }
         "claude_account" => {
@@ -619,85 +867,143 @@ pub async fn create_order(
                 .and_then(countries::resolve_to_iso2)
                 .unwrap_or_else(|| state.cfg.claude_default_country.clone());
 
-            let (proxy_cost, pref_sup) = if with_proxy {
-                match state
-                    .suppliers
-                    .live_quote_and_check_balance(&country_iso2, 1, reserved_usd)
-                    .await
-                {
-                    Ok(q) => (q.cost_usd, Some(q.supplier)),
-                    Err(e) => {
-                        warn!(error = %e, "bundled proxy unavailable for claude_account");
-                        return (
-                            StatusCode::CONFLICT,
-                            Json(OrderResponse {
-                                state: "error".into(),
-                                order_id: None,
-                                payment_url: None,
-                                item: None,
-                                detail: Some(
-                                    "Личный IP временно недоступен. Попробуйте позже или оформите аккаунт без IP."
-                                        .into(),
-                                ),
-                            }),
-                        );
-                    }
-                }
-            } else {
-                (0.0, None)
-            };
-
             let reserved_id = match state
                 .inventory
                 .reserve_claude_account(&order_id, state.cfg.order_ttl_secs)
                 .await
             {
-                Ok(Some(id)) => id,
-                Ok(None) => {
-                    return (
-                        StatusCode::CONFLICT,
-                        Json(OrderResponse {
-                            state: "error".into(),
-                            order_id: None,
-                            payment_url: None,
-                            item: None,
-                            detail: Some("Аккаунты Claude временно разобраны.".into()),
-                        }),
-                    );
-                }
+                Ok(id_opt) => id_opt,
                 Err(_) => return server_error("Ошибка резервирования аккаунта."),
             };
 
-            let price = match pricing::quote_claude_account(
-                &state.cfg,
-                with_proxy,
-                proxy_cost,
-                fx.ask_rate,
-            ) {
-                Ok(p) => p,
-                Err(_) => {
-                    let _ = state.db.release_inventory_for_order(&order_id).await;
-                    return bad_request("Не удалось рассчитать стоимость заказа.");
+            let ds_reserved = state
+                .db
+                .reserved_supplier_usd(&["claude_account"])
+                .await
+                .unwrap_or(0.0);
+            let ds_snap = if reserved_id.is_none() {
+                match &state.darkstore {
+                    Some(ds) => ds.can_fulfill_now(ds_reserved).await,
+                    None => None,
                 }
+            } else {
+                None
             };
 
-            (
-                price.retail_rub,
-                price.supplier_cost_usd,
-                NormalizedOrderOptions {
-                    country_iso2: Some(country_iso2),
-                    months: if with_proxy { Some(1) } else { None },
-                    amount_usd: None,
+            if reserved_id.is_some() || ds_snap.is_some() {
+                let (proxy_cost, pref_sup) = if with_proxy {
+                    match state
+                        .suppliers
+                        .live_quote_and_check_balance(&country_iso2, 1, reserved_usd)
+                        .await
+                    {
+                        Ok(q) => (q.cost_usd, Some(q.supplier)),
+                        Err(e) => {
+                            let _ = state.db.release_inventory_for_order(&order_id).await;
+                            warn!(error = %e, "bundled proxy unavailable for claude_account");
+                            return (
+                                StatusCode::CONFLICT,
+                                Json(OrderResponse {
+                                    state: "error".into(),
+                                    order_id: None,
+                                    payment_url: None,
+                                    item: None,
+                                    detail: Some(
+                                        "Личный IP временно недоступен. Попробуйте позже или оформите аккаунт без IP."
+                                            .into(),
+                                    ),
+                                }),
+                            );
+                        }
+                    }
+                } else {
+                    (0.0, None)
+                };
+
+                let mut cfg_tier = state.cfg.clone();
+                if let Some(ref snap) = ds_snap {
+                    cfg_tier.claude_account_cost_usd =
+                        snap.price_usd.max(state.cfg.claude_account_cost_usd);
+                }
+
+                let price = match pricing::quote_claude_account(
+                    &cfg_tier,
                     with_proxy,
-                    preferred_supplier: pref_sup,
-                    renew_order_id: None,
-                    renew_proxy_id: None,
-                    protocol: None,
-                    bind_service: None,
-                    proxy_cost_usd: if with_proxy { Some(proxy_cost) } else { None },
-                },
-                Some(reserved_id),
-            )
+                    proxy_cost,
+                    fx_ask,
+                ) {
+                    Ok(p) => p,
+                    Err(_) => {
+                        let _ = state.db.release_inventory_for_order(&order_id).await;
+                        return bad_request("Не удалось рассчитать стоимость заказа.");
+                    }
+                };
+
+                (
+                    price.retail_rub,
+                    price.supplier_cost_usd,
+                    NormalizedOrderOptions {
+                        country_iso2: Some(country_iso2),
+                        months: if with_proxy { Some(1) } else { None },
+                        amount_usd: None,
+                        with_proxy,
+                        preferred_supplier: pref_sup,
+                        renew_order_id: None,
+                        renew_proxy_id: None,
+                        protocol: None,
+                        bind_service: None,
+                        proxy_cost_usd: if with_proxy { Some(proxy_cost) } else { None },
+                        digiseller_product_id: None,
+                        digiseller_id_po: None,
+                    },
+                    reserved_id,
+                    None,
+                )
+            } else if let Some(offer) = match &state.digiseller {
+                Some(ds) => ds.cached_kyc_offer().await,
+                None => None,
+            } {
+                if with_proxy {
+                    return bad_request(
+                        "Для партнёрского KYC-аккаунта личный IP приобретается отдельно в разделе «Чистый прокси».",
+                    );
+                }
+                let redir_url = crate::routes::digiseller::digiseller_redirect_url(
+                    &state.cfg,
+                    &order_id,
+                );
+                (
+                    offer.price_rub,
+                    0.0,
+                    NormalizedOrderOptions {
+                        country_iso2: Some("US".into()),
+                        months: None,
+                        amount_usd: None,
+                        with_proxy: false,
+                        preferred_supplier: Some("digiseller_partner".into()),
+                        renew_order_id: None,
+                        renew_proxy_id: None,
+                        protocol: None,
+                        bind_service: None,
+                        proxy_cost_usd: None,
+                        digiseller_product_id: Some(offer.product_id),
+                        digiseller_id_po: offer.id_po,
+                    },
+                    None,
+                    Some(("digiseller_partner".to_string(), offer.product_id.to_string(), redir_url)),
+                )
+            } else {
+                return (
+                    StatusCode::CONFLICT,
+                    Json(OrderResponse {
+                        state: "error".into(),
+                        order_id: None,
+                        payment_url: None,
+                        item: None,
+                        detail: Some("KYC-аккаунты Claude временно разобраны.".into()),
+                    }),
+                );
+            }
         }
         _ => return bad_request("Неизвестный товар."),
     };
@@ -715,7 +1021,7 @@ pub async fn create_order(
             &options_json,
             amount_rub,
             supplier_cost_usd,
-            fx.ask_rate,
+            fx_ask,
             inventory_item_id.as_deref(),
             authed_uid,
             ip_bucket.as_deref(),
@@ -728,7 +1034,19 @@ pub async fn create_order(
         return server_error("Не удалось создать заказ.");
     }
 
-    let payment_url = state.cfg.checkout_url(&order_id);
+    let payment_url = if let Some((prov, prov_pid, ref redir_url)) = partner_payment {
+        if !state
+            .db
+            .attach_payment_session(&order_id, &prov, &prov_pid, redir_url, None)
+            .await
+            .unwrap_or(false)
+        {
+            return server_error("Не удалось привязать партнёрский чекаут Digiseller.");
+        }
+        redir_url.clone()
+    } else {
+        state.cfg.checkout_url(&order_id)
+    };
     (
         StatusCode::CREATED,
         Json(OrderResponse {
@@ -766,36 +1084,23 @@ pub async fn get_order(
         );
     };
 
-    if let Some(owner_uid) = order.vectra_user_id {
-        let authed_uid = resolve_optional_user(&state, &headers)
-            .await
-            .map(|u| u.vectra_user_id);
-        let forbidden = if order.created_with_auth != 0 {
-            authed_uid != Some(owner_uid)
-        } else {
-            // Guest-created order later linked via browser `/bind-user`:
-            // allow the guest desktop app (no Bearer token) or the bound owner,
-            // while rejecting a different authenticated Vectra ID user.
-            authed_uid.is_some() && authed_uid != Some(owner_uid)
-        };
-        if forbidden {
-            return with_sensitive_headers(
-                (
-                    StatusCode::FORBIDDEN,
-                    Json(OrderResponse {
-                        state: "error".into(),
-                        order_id: Some(order.order_id),
-                        payment_url: None,
-                        item: None,
-                        detail: Some(
-                            "Этот заказ привязан к аккаунту Vectra ID. Войдите в AI Exit Guard."
-                                .into(),
-                        ),
-                    }),
-                )
-                    .into_response(),
-            );
-        }
+    if !is_order_access_allowed(&state, &headers, &order).await {
+        return with_sensitive_headers(
+            (
+                StatusCode::FORBIDDEN,
+                Json(OrderResponse {
+                    state: "error".into(),
+                    order_id: Some(order.order_id),
+                    payment_url: None,
+                    item: None,
+                    detail: Some(
+                        "Этот заказ привязан к аккаунту Vectra ID. Войдите в AI Exit Guard."
+                            .into(),
+                    ),
+                }),
+            )
+                .into_response(),
+        );
     }
 
     // Opportunistic authoritative check if payment session exists and still pending
@@ -833,13 +1138,23 @@ pub async fn get_order(
                 detail: Some("Оплата прошла, но выдача требует проверки поддержки.".into()),
             },
         },
-        "awaiting_payment" => OrderResponse {
-            state: "pending".into(),
-            order_id: Some(order.order_id.clone()),
-            payment_url: Some(state.cfg.checkout_url(&order.order_id)),
-            item: None,
-            detail: None,
-        },
+        "awaiting_payment" => {
+            let pay_url = if order.payment_provider.as_deref() == Some("digiseller_partner") {
+                order
+                    .provider_payment_url
+                    .clone()
+                    .unwrap_or_else(|| crate::routes::digiseller::digiseller_redirect_url(&state.cfg, &order.order_id))
+            } else {
+                state.cfg.checkout_url(&order.order_id)
+            };
+            OrderResponse {
+                state: "pending".into(),
+                order_id: Some(order.order_id.clone()),
+                payment_url: Some(pay_url),
+                item: None,
+                detail: None,
+            }
+        }
         "paid_pending_fulfillment" | "fulfilling" => OrderResponse {
             state: "pending".into(),
             order_id: Some(order.order_id),

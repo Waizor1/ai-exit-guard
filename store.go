@@ -64,6 +64,36 @@ type storePurchased struct {
 	BindService    string `json:"bindService,omitempty"`
 	OrderID        string `json:"orderId,omitempty"`
 	Renewable      bool   `json:"renewable,omitempty"`
+	Reloadable     bool   `json:"reloadable,omitempty"`
+}
+
+type storeCardOtp struct {
+	Code      string `json:"code"`
+	Merchant  string `json:"merchant"`
+	CreatedAt string `json:"createdAt"`
+}
+
+type storeCardEvent struct {
+	ID        string  `json:"id"`
+	Kind      string  `json:"kind"`
+	Merchant  string  `json:"merchant"`
+	AmountUSD float64 `json:"amountUsd,omitempty"`
+	Currency  string  `json:"currency"`
+	Status    string  `json:"status"`
+	CreatedAt string  `json:"createdAt"`
+}
+
+type storeCardStateReport struct {
+	OK         bool             `json:"ok"`
+	OrderID    string           `json:"orderId,omitempty"`
+	Reloadable bool             `json:"reloadable"`
+	BalanceUSD float64          `json:"balanceUsd"`
+	Status     string           `json:"status,omitempty"`
+	LastFour   string           `json:"lastFour,omitempty"`
+	LatestOtp  *storeCardOtp    `json:"latestOtp,omitempty"`
+	Events     []storeCardEvent `json:"events,omitempty"`
+	Detail     string           `json:"detail,omitempty"`
+	Rc         int              `json:"rc"`
 }
 
 type storeAuthStartReport struct {
@@ -222,14 +252,14 @@ func defaultStoreProducts() []storeProduct {
 		{
 			ID:         "vectra_card",
 			Title:      "Карта Vectra Pay",
-			Subtitle:   "Для оплаты Claude, ChatGPT и Cursor",
+			Subtitle:   "Пополняемая 3DS-карта · коды прямо в Guard",
 			Available:  false,
-			AmountsUSD: []int{20, 100, 200},
+			AmountsUSD: []int{5, 20, 50, 100, 200},
 		},
 		{
 			ID:          "claude_account",
 			Title:       "Аккаунт Claude",
-			Subtitle:    "Верифицированный · можно сразу с IP",
+			Subtitle:    "Пройден паспортный KYC · родная почта",
 			Available:   false,
 			BundleLabel: "Добавить личный IP",
 		},
@@ -468,6 +498,76 @@ func storeClaimOrders(ctx context.Context, payload []byte) storeClaimReport {
 	return rep
 }
 
+func storeGetCardState(ctx context.Context, orderID string) storeCardStateReport {
+	cleanID := strings.TrimSpace(orderID)
+	if !isValidStoreID(cleanID) {
+		return storeCardStateReport{Detail: "Некорректный идентификатор карты.", Rc: 1}
+	}
+	status, body, err := storeDoRequest(ctx, http.MethodGet, "/cards/"+url.PathEscape(cleanID)+"/state", nil, 10*time.Second)
+	if err != nil {
+		return storeCardStateReport{Detail: err.Error(), Rc: 1}
+	}
+	if status != http.StatusOK {
+		var errBody struct {
+			Detail string `json:"detail"`
+		}
+		if json.Unmarshal(body, &errBody) == nil && strings.TrimSpace(errBody.Detail) != "" {
+			return storeCardStateReport{Detail: strings.TrimSpace(errBody.Detail), Rc: 1}
+		}
+		return storeCardStateReport{Detail: fmt.Sprintf("Сервер ответил HTTP %d", status), Rc: 1}
+	}
+	var rep storeCardStateReport
+	if err := json.Unmarshal(body, &rep); err != nil {
+		return storeCardStateReport{Detail: "Некорректный ответ состояния карты.", Rc: 1}
+	}
+	rep.Rc = 0
+	return rep
+}
+
+func normalizeDigisellerCode(raw string) (string, bool) {
+	var b strings.Builder
+	b.Grow(len(raw))
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		if c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '-' || c == '_' {
+			continue
+		}
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) {
+			return "", false
+		}
+		b.WriteByte(c)
+	}
+	clean := b.String()
+	return clean, len(clean) == 16
+}
+
+func storeRedeemCode(ctx context.Context, rawCode string) storeOrderReport {
+	cleanCode, ok := normalizeDigisellerCode(rawCode)
+	if !ok {
+		return storeOrderReport{State: "error", Detail: "Код Digiseller должен состоять из 16 латинских букв и цифр.", Rc: 1}
+	}
+	payload, _ := json.Marshal(map[string]string{"uniqueCode": cleanCode})
+	status, body, err := storeDoRequest(ctx, http.MethodPost, "/digiseller/redeem", payload, 35*time.Second)
+	if err != nil {
+		return storeOrderReport{State: "error", Detail: err.Error(), Rc: 1}
+	}
+	if status != http.StatusOK && status != http.StatusCreated {
+		var errBody struct {
+			Detail string `json:"detail"`
+		}
+		if json.Unmarshal(body, &errBody) == nil && strings.TrimSpace(errBody.Detail) != "" {
+			return storeOrderReport{State: "error", Detail: strings.TrimSpace(errBody.Detail), Rc: 1}
+		}
+		return storeOrderReport{State: "error", Detail: fmt.Sprintf("Сервер ответил HTTP %d", status), Rc: 1}
+	}
+	var report storeOrderReport
+	if err := json.Unmarshal(body, &report); err != nil || report.Item == nil {
+		return storeOrderReport{State: "error", Detail: "Не удалось активировать код покупки.", Rc: 1}
+	}
+	report.Rc = 0
+	return report
+}
+
 func storeLogout(ctx context.Context) storeClaimReport {
 	if storeAuthToken() == "" {
 		return storeClaimReport{OK: true, Rc: 0}
@@ -496,6 +596,10 @@ func storeCommand(ctx context.Context, action, arg string) int {
 		out = storePollOrder(ctx, arg)
 	case "switch-protocol":
 		out = storeSwitchProtocol(ctx, readArgOrStdin(arg))
+	case "card-state":
+		out = storeGetCardState(ctx, arg)
+	case "redeem":
+		out = storeRedeemCode(ctx, arg)
 	case "auth-start":
 		out = storeAuthStart(ctx)
 	case "auth-poll":

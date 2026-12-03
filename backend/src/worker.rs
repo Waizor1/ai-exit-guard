@@ -1,5 +1,7 @@
+use crate::crypto::generate_token_id;
 use crate::db::is_expired_iso;
-use crate::fulfill::AppState;
+use crate::fulfill::{AppState, StorePurchased};
+use crate::treasury::reconcile_treasury;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Semaphore;
@@ -70,6 +72,109 @@ pub fn spawn_background_workers(state: AppState) {
             sleep(Duration::from_secs(5)).await;
         }
     });
+
+    // 4. Secondary supplier refresher (Digiseller KYC pool, DarkStore, Buvei) & AutoTreasury (every 3 minutes)
+    let sec_state = state.clone();
+    tokio::spawn(async move {
+        let interval = Duration::from_secs(180);
+        loop {
+            sec_state.refresh_secondary_suppliers().await;
+            reconcile_treasury(&sec_state).await;
+            sleep(interval).await;
+        }
+    });
+
+    // 5. Digiseller partner sales reconciler (every 60 seconds)
+    let digi_state = state.clone();
+    tokio::spawn(async move {
+        let interval = Duration::from_secs(60);
+        loop {
+            reconcile_digiseller_partner_sales(&digi_state).await;
+            sleep(interval).await;
+        }
+    });
+}
+
+async fn reconcile_digiseller_partner_sales(state: &AppState) {
+    let Some(ref digi) = state.digiseller else {
+        return;
+    };
+    let sales = match digi.poll_recent_agent_sales().await {
+        Ok(s) => s,
+        Err(e) => {
+            warn!(error = %e, "digiseller agent sales poll failed");
+            return;
+        }
+    };
+    for sale in sales {
+        let Ok(true) = state
+            .db
+            .record_digiseller_agent_sale(
+                &sale.sale_key,
+                sale.product_id,
+                sale.order_id.as_deref(),
+                sale.agent_amount,
+                &sale.agent_currency,
+                &sale.operation_date,
+            )
+            .await
+        else {
+            continue;
+        };
+        if let Some(ref oid) = sale.order_id {
+            if let Ok(Some(ord)) = state.db.get_guard_order(oid).await {
+                if ord.payment_provider.as_deref() == Some("digiseller_partner")
+                    && matches!(ord.state.as_str(), "awaiting_payment" | "expired")
+                {
+                    let _ = state.db.mark_order_paid(oid).await;
+                    if state.db.claim_order_for_fulfillment(oid).await.unwrap_or(false) {
+                        let item = StorePurchased {
+                            id: generate_token_id("item"),
+                            kind: "claude_account".to_string(),
+                            title: "Аккаунт Claude (KYC)".to_string(),
+                            country: None,
+                            expires_at: None,
+                            proxy_line: None,
+                            card_number: None,
+                            card_exp: None,
+                            card_cvc: None,
+                            billing_address: None,
+                            amount_usd: None,
+                            account_email: Some("Выдан на вашу почту Digiseller (oplata.info)".to_string()),
+                            account_pass: None,
+                            bind_service: None,
+                            order_id: Some(oid.clone()),
+                            renewable: None,
+                            reloadable: None,
+                        };
+                        if let Ok(js) = serde_json::to_string(&item) {
+                            if let Ok(enc) = state.cipher.encrypt_str(&js) {
+                                let _ = state
+                                    .db
+                                    .mark_order_fulfilled(
+                                        oid,
+                                        "digiseller_partner",
+                                        Some(&sale.sale_key),
+                                        None,
+                                        &enc,
+                                    )
+                                    .await;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        state
+            .notify_admin(&format!(
+                "💰 Digiseller партнёрская продажа #{}: +{:.2} {} (товар {})",
+                sale.order_id.as_deref().unwrap_or("direct"),
+                sale.agent_amount,
+                sale.agent_currency,
+                sale.product_id
+            ))
+            .await;
+    }
 }
 
 pub async fn reconcile_once(state: &AppState) {
@@ -112,7 +217,9 @@ pub async fn reconcile_once(state: &AppState) {
                 let Ok(_permit) = sem.acquire_owned().await else {
                     return;
                 };
-                if order.provider_payment_id.is_some() {
+                if order.provider_payment_id.is_some()
+                    && order.payment_provider.as_deref() != Some("digiseller_partner")
+                {
                     if let Err(e) = st.poll_payment_and_maybe_fulfill_unthrottled(&order).await {
                         warn!(order_id = %order.order_id, error = %e, "payment poll failed");
                     }
