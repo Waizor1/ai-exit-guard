@@ -1479,6 +1479,9 @@ function isConnectedState(s) {
     || s.proxyBadge === 'Подключён'
     || s.proxyBadge === 'Подключаем…'
     || s.proxyBadge === 'Переподключение'
+    || s.proxyBadge === 'Нет ответа'
+    || s.proxyBadge === 'Сбой связи'
+    || s.proxyBadge === 'Ошибка входа'
   );
 }
 
@@ -1889,6 +1892,43 @@ function renderHeader(isHome, pageTitle) {
   `;
 }
 
+function renderDiagnosticChainCard(steps, vpnActive, exclusionIps, staggerIdx) {
+  if (!Array.isArray(steps) || steps.length === 0) return '';
+  const hasBad = steps.some(st => st && st.state === 'bad');
+  const hasWarn = steps.some(st => st && st.state === 'warn');
+  const cardBorder = hasBad ? 'border-color:rgba(224,49,49,.45)' : (hasWarn ? 'border-color:rgba(240,140,0,.45)' : '');
+  const ips = Array.isArray(exclusionIps) ? exclusionIps.filter(Boolean) : [];
+  const rowsHtml = steps.map((st, idx) => {
+    const tone = st.state === 'ok' ? 'ok' : st.state === 'warn' ? 'warn' : st.state === 'bad' ? 'bad' : 'muted';
+    const icon = st.state === 'ok' ? ICONS.miniOk : st.state === 'warn' ? ICONS.miniWarn : st.state === 'bad' ? ICONS.miniBad : '';
+    const detailColor = st.state === 'bad' ? 'var(--danger-text)' : (st.state === 'warn' ? 'var(--warning-light)' : 'var(--text-muted)');
+    return `
+      ${idx > 0 ? '<div class="divider tight"></div>' : ''}
+      <div class="row" style="align-items:flex-start;gap:8px;padding:3px 0">
+        <span class="pill ${tone}" style="min-width:22px;justify-content:center;padding:2px 5px">${icon || '·'}</span>
+        <div class="row-main">
+          <div class="row-title" style="font-size:12px">${esc(st.title || '')}</div>
+          <div class="row-sub" style="color:${detailColor}">${esc(st.detail || '')}</div>
+        </div>
+      </div>
+    `;
+  }).join('');
+  const copyRow = (vpnActive && ips.length > 0) ? `
+    <div class="divider tight"></div>
+    <div class="row" style="gap:8px;padding-top:2px">
+      <div class="row-sub" style="font-family:var(--font-mono);color:var(--text);flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(ips.join(', '))}</div>
+      <button type="button" class="btn tonal btn-pill-26 ${ui.copiedTextKey === 'diag:vpn-ips' ? 'copied' : ''}" data-action="copy-text" data-copy-key="diag:vpn-ips" data-text="${esc(ips.join('\n'))}">${ui.copiedTextKey === 'diag:vpn-ips' ? 'Скопировано ✓' : 'Скопировать IP'}</button>
+    </div>
+  ` : '';
+  return `
+    <div class="card stagger-item" style="--i:${staggerIdx};${cardBorder}">
+      <div class="card-label">Диагностика цепочки</div>
+      ${rowsHtml}
+      ${copyRow}
+    </div>
+  `;
+}
+
 function renderHome(heroPop) {
   const tone = state.verdictTone || 'neutral';
   const scanning = isActivelyScanning(state);
@@ -1976,7 +2016,8 @@ function renderHome(heroPop) {
   ` : '';
 
   const proxyBadgeTone = state.proxyBadge === 'Подключён' ? 'ok'
-    : (state.proxyBadge === 'Переподключение' ? 'warn' : 'muted');
+    : (state.proxyBadge === 'Ошибка входа' ? 'bad'
+      : ((state.proxyBadge === 'Переподключение' || state.proxyBadge === 'Нет ответа' || state.proxyBadge === 'Сбой связи') ? 'warn' : 'muted'));
 
   const protectionSub = state.modeHint
     || (state.protection
@@ -2081,6 +2122,17 @@ function renderHome(heroPop) {
     const overrideNote = overrides.length > 0
       ? overrides.map(o => o.service + ': свой прокси' + (o.country ? ' (' + o.country + ')' : '')).join(' · ')
       : '';
+    const ips = Array.isArray(state.proxyExclusionIps) ? state.proxyExclusionIps.filter(Boolean) : [];
+    const showProxyWarnNote = state.proxyHealth === 'unreachable' || state.proxyHealth === 'degraded';
+    const showVpnHint = !showProxyWarnNote && connected && Boolean(state.vpnActive) && ips.length > 0;
+    const proxyInlineBanner = showProxyWarnNote
+      ? `<div class="row-sub" style="margin-top:6px;color:var(--warning-light)">Локальный релей запущен, но внешний прокси не ответил на проверку.</div>`
+      : (showVpnHint ? `
+        <div class="row" style="margin-top:8px;padding:6px 8px;border-radius:8px;background:rgba(240,140,0,.10);border:1px solid rgba(240,140,0,.28);gap:8px">
+          <div class="row-sub" style="color:var(--text);flex:1">Активен VPN (возможен двойной хоп). Добавьте IP прокси в исключения VPN.</div>
+          <button type="button" class="btn tonal btn-pill-26 ${ui.copiedTextKey === 'home:vpn-ips' ? 'copied' : ''}" data-action="copy-text" data-copy-key="home:vpn-ips" data-text="${esc(ips.join('\n'))}">${ui.copiedTextKey === 'home:vpn-ips' ? 'Скопировано' : 'IP'}</button>
+        </div>
+      ` : '');
     proxySectionHtml = `
       <div class="card stagger-item" style="--i:2">
         <div class="row clickable" role="button" tabindex="0" data-nav="proxy">
@@ -2098,10 +2150,21 @@ function renderHome(heroPop) {
             <span class="chev">${ICONS.chev}</span>
           </div>
         </div>
+        ${proxyInlineBanner}
         ${protectionRowHtml}
       </div>
     `;
   }
+
+  const showHomeChain = connected && (
+    state.proxyHealth === 'unreachable'
+    || state.proxyHealth === 'degraded'
+    || state.proxyHealth === 'authError'
+    || state.proxyHealth === 'reputationOnly'
+  );
+  const homeChainHtml = showHomeChain
+    ? renderDiagnosticChainCard(state.diagnosticChain, state.vpnActive, state.proxyExclusionIps, 1)
+    : '';
 
   return {
     header: renderHeader(true),
@@ -2118,6 +2181,8 @@ function renderHome(heroPop) {
           <div class="hero-sub">${esc(humanizeHomeText(state.status))}</div>
         </div>
       </div>
+
+      ${homeChainHtml}
 
       <div class="card stagger-item" style="--i:1">
         <div class="card-label">Сервисы</div>
@@ -2563,11 +2628,42 @@ function renderVectraAuthCard() {
   `;
 }
 
+function partnerProducts() {
+  return (state.storeCatalog || []).filter(p => p && (p.kind === 'partner_slot' || String(p.id || '').startsWith('partner:')));
+}
+
+function partnerIconSvg(icon) {
+  const k = String(icon || '').toLowerCase();
+  if (k === 'shield' || k === 'verify' || k === 'kyc') return ICONS.shield;
+  if (k === 'sparkles' || k === 'claude') return ICONS.sparkle;
+  if (k === 'globe' || k === 'proxy') return ICONS.globe;
+  if (k === 'card') return ICONS.card;
+  return ICONS.bagCheck;
+}
+
 function renderStore() {
   const count = (state.purchases || []).length;
   const pProxy = storeProd('proxy');
   const pCard = storeProd('vectra_card');
   const pClaude = storeProd('claude_account');
+  const partners = partnerProducts();
+  const partnerCardHtml = partners.length > 0 ? `
+      <div class="card stagger-item" style="--i:2">
+        <div class="card-label">Партнёрские сервисы</div>
+        ${partners.map((p, idx) => `
+          ${idx > 0 ? '<div class="divider tight"></div>' : ''}
+          <div class="row clickable" role="button" tabindex="0" data-open-store="${esc(p.id)}">
+            <span class="sq green">${partnerIconSvg(p.icon)}</span>
+            <div class="row-main">
+              <div class="row-title">${esc(p.title)}</div>
+              <div class="row-sub">${esc(p.subtitle || '')}</div>
+            </div>
+            ${p.priceLabel ? `<span class="badge-count">${esc(p.priceLabel)}</span>` : (!p.available ? '<span class="badge-count">Скоро</span>' : '')}
+            <span class="chev">${ICONS.chev}</span>
+          </div>
+        `).join('')}
+      </div>
+  ` : '';
   return {
     header: renderHeader(false, 'Магазин'),
     body: `
@@ -2605,7 +2701,9 @@ function renderStore() {
         </div>
       </div>
 
-      <div class="card compact stagger-item" style="--i:1">
+      ${partnerCardHtml}
+
+      <div class="card compact stagger-item" style="--i:${partners.length > 0 ? 3 : 2}">
         <div class="row clickable" role="button" tabindex="0" data-open-store="purchases">
           <span class="sq green">${ICONS.bagCheck}</span>
           <div class="row-main">
@@ -2759,6 +2857,30 @@ function renderStoreDetail() {
           : `<button type="button" class="btn soon" disabled>Оплатить · Скоро</button>`}
         ${statusHtml}
         <div class="row-sub" style="margin:0">Логин, пароль и почта сохранятся в «Мои покупки» (или на почте заказа при оплате через Plati).</div>
+      </div>
+    `;
+  } else if (kind && String(kind).startsWith('partner:')) {
+    const prod = storeProd(kind);
+    const avail = Boolean(prod && prod.available);
+    const priceHint = variantPriceHint(prod, ['base']);
+    title = (prod && prod.title) ? prod.title : 'Партнёрский сервис';
+    const desc = (prod && (prod.description || prod.subtitle)) || '';
+    body = `
+      <div class="card stagger-item" style="--i:0">
+        <div class="row">
+          <span class="sq green">${partnerIconSvg(prod && prod.icon)}</span>
+          <div class="row-main">
+            <div class="row-title">${esc(title)}</div>
+            <div class="row-sub">${esc(desc)}</div>
+          </div>
+        </div>
+      </div>
+      <div class="card stack-gap stagger-item" style="--i:1">
+        ${avail
+          ? `<button type="button" class="btn primary full" data-store-pay="${esc(kind)}" ${checkoutDisabled ? 'disabled' : ''}>${hasPendingOrder ? 'Ожидает оплаты…' : (state.storeBusy ? 'Создаём заказ…' : ('Перейти к оплате' + esc(priceHint)))}</button>`
+          : `<button type="button" class="btn soon" disabled>Временно недоступно</button>`}
+        ${statusHtml}
+        <div class="row-sub" style="margin:0">Оплата проходит через партнёра Digiseller (СБП). Данные и инструкция придут на почту заказа.</div>
       </div>
     `;
   } else {
@@ -3102,6 +3224,8 @@ function renderServiceDetail() {
         ${manualDrawerHtml}
         ${state.storeStatus ? `<div class="row-sub" style="margin:0;color:var(--cyan-light)">${esc(state.storeStatus)}</div>` : ''}
       </div>
+
+      ${(tone === 'warn' || tone === 'bad' || state.vpnActive) ? renderDiagnosticChainCard(state.diagnosticChain, state.vpnActive, state.proxyExclusionIps, 2) : ''}
 
       <div class="card stagger-item" style="--i:2">
         <div class="row" style="min-height:20px;margin-bottom:4px">
@@ -3544,6 +3668,8 @@ document.addEventListener('click', (e) => {
     } else if (pid === 'claude_account') {
       const canBundleIp = Boolean(prod && prod.bundleLabel);
       post({ type: 'store-order', productId: 'claude_account', withProxy: Boolean(canBundleIp && ui.storeIncludeIp) });
+    } else if (pid && String(pid).startsWith('partner:')) {
+      post({ type: 'store-order', productId: pid });
     }
     return;
   }

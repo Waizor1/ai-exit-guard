@@ -1348,6 +1348,8 @@ struct GuardPanel: View {
             case "card": return "Карта Vectra Pay"
             case "claude": return "Аккаунт Claude"
             case "purchases": return "Мои покупки"
+            case let s where s.hasPrefix("partner:"):
+                return model.store.product(s)?.title ?? "Партнёрский сервис"
             default: return "Покупка"
             }
         }
@@ -1447,6 +1449,11 @@ struct GuardPanel: View {
                     if let service=model.selectedService {
                         serviceDetailSection(service)
                     } else {
+                        let homeHealth = model.proxyHealth()
+                        if proxyMode && model.online && (homeHealth == .unreachable || homeHealth == .degraded || homeHealth == .authError || homeHealth == .reputationOnly) {
+                            diagnosticChainCard(for: model.monitoredHosts)
+                                .vectraAppear(index: 1, trigger: model.panelOpenEpoch)
+                        }
                         VectraCard(padding: 10) {
                             VectraSectionLabel("Сервисы")
                                 .padding(.horizontal, 4)
@@ -1485,10 +1492,25 @@ struct GuardPanel: View {
                         HStack(spacing: 10) {
                             if model.running { ProgressView().controlSize(.small).accessibilityLabel("Идёт проверка") }
                             VStack(alignment:.leading,spacing:2){
-                                Text(model.running ? "Проверяем адрес…" : model.fresh.compactMap{model.rows[$0]?.Checked}.max().flatMap{Self.isoFormatter.date(from:$0)}.map{"Проверено в "+$0.formatted(date:.omitted,time:.shortened)} ?? "Адрес ещё не проверен")
+                                let freshDate = model.fresh.compactMap{model.rows[$0]?.Checked}.max().flatMap{Self.isoFormatter.date(from:$0)}
+                                let stale = model.isCheckStale()
+                                let footerText: String = {
+                                    if model.running { return "Проверяем адрес…" }
+                                    if let d = freshDate { return "Проверено в " + d.formatted(date: .omitted, time: .shortened) }
+                                    if stale, let d = model.lastCheckedAt { return "Устарело · в " + d.formatted(date: .omitted, time: .shortened) }
+                                    return "Адрес ещё не проверен"
+                                }()
+                                let footerColor: Color = model.running
+                                    ? VectraTheme.cyanLight
+                                    : (stale && model.lastCheckHadIssue ? VectraTheme.warningLight : VectraTheme.textMuted)
+                                Text(footerText)
                                     .font(VectraTheme.ui(11, weight: .medium))
-                                    .foregroundStyle(model.running ? VectraTheme.cyanLight : VectraTheme.textMuted)
-                                if model.proxy.expected.isEmpty && !proxy.paused {
+                                    .foregroundStyle(footerColor)
+                                if !model.running && model.nextRetryAt != nil {
+                                    Text("Повторим проверку автоматически")
+                                        .font(VectraTheme.ui(10.5, weight: .regular))
+                                        .foregroundStyle(VectraTheme.cyanLight.opacity(0.9))
+                                } else if model.proxy.expected.isEmpty && !proxy.paused {
                                     Text("Только наблюдение")
                                         .font(VectraTheme.ui(10.5, weight: .regular))
                                         .foregroundStyle(VectraTheme.textMuted.opacity(0.85))
@@ -1561,21 +1583,46 @@ struct GuardPanel: View {
                 }
             }
         } else if proxyMode && model.selectedService == nil {
-            let tone: Color = model.online ? VectraTheme.cyan : VectraTheme.warning
-            VectraCard(tone: tone, scanning: model.running, padding: 12) {
+            let health = model.proxyHealth()
+            let vpn = model.activeVPNName()
+            let vpnLabel = vpn.isEmpty ? "VPN" : vpn
+            let heroMeta: (title: String, subtitle: String, symbol: String, tint: Color, tone: Color, key: String) = {
+                if !model.online {
+                    return ("Нет сети", "Соединение восстановится, когда появится интернет.", "wifi.slash", VectraTheme.warningLight, VectraTheme.warning, "proxy-offline")
+                }
+                switch health {
+                case .authError:
+                    return ("Ошибка входа в прокси", "Не подошёл логин или пароль. Проверьте настройки прокси.", "xmark.octagon.fill", VectraTheme.dangerText, VectraTheme.danger, "proxy-auth")
+                case .unreachable:
+                    let sub = model.proxyRoutedViaVPN
+                        ? "Трафик к прокси идёт через \(vpnLabel) (двойной хоп). Выключите VPN на минуту для проверки или добавьте IP прокси в исключения."
+                        : "Релей запущен, но внешний прокси не ответил. Повторите проверку или выберите другой прокси."
+                    return ("Прокси не отвечает", sub, "exclamationmark.triangle.fill", VectraTheme.warningLight, VectraTheme.warning, "proxy-unreachable")
+                case .degraded:
+                    let sub = model.proxyRoutedViaVPN
+                        ? "Часть доменов не ответила — прокси идёт через \(vpnLabel) (двойной хоп)."
+                        : "Часть доменов ИИ не ответила. Повторите проверку через минуту."
+                    return ("Сбой связи с прокси", sub, "exclamationmark.triangle.fill", VectraTheme.warningLight, VectraTheme.warning, "proxy-degraded")
+                case .reputationOnly:
+                    return ("Прокси работает", "Сервисы ИИ доступны. Сервис оценки репутации временно не ответил — повторим проверку автоматически.", "checkmark.circle.fill", VectraTheme.tealLight, VectraTheme.teal, "proxy-reponly")
+                case .ok:
+                    return ("Только прокси", "Адрес можно проверить вручную.", "network", VectraTheme.cyanLight, VectraTheme.cyan, "proxy-online")
+                }
+            }()
+            VectraCard(tone: heroMeta.tone, scanning: model.running, padding: 12) {
                 HStack(spacing: 12) {
                     VectraHeroMedallion(
-                        symbol: model.online ? "network" : "wifi.slash",
-                        tint: model.online ? VectraTheme.cyanLight : VectraTheme.warningLight,
-                        accent: tone,
+                        symbol: heroMeta.symbol,
+                        tint: heroMeta.tint,
+                        accent: heroMeta.tone,
                         scanning: model.running,
-                        pulseKey: model.online ? "proxy-online" : "proxy-offline"
+                        pulseKey: heroMeta.key
                     )
                     VStack(alignment:.leading,spacing:3) {
-                        Text(model.online ? "Только прокси" : "Нет сети")
+                        Text(heroMeta.title)
                             .font(VectraTheme.ui(15.5, weight: .bold))
                             .foregroundStyle(VectraTheme.textStrong)
-                        Text(model.online ? "Адрес можно проверить вручную." : "Соединение восстановится, когда появится интернет.")
+                        Text(heroMeta.subtitle)
                             .font(VectraTheme.ui(11.5, weight: .regular))
                             .foregroundStyle(VectraTheme.textMuted)
                             .fixedSize(horizontal:false,vertical:true)
@@ -1756,6 +1803,9 @@ struct GuardPanel: View {
             .id(service)
         }
         let routes=hosts(service)
+        if model.displayed(routes) != .clear || model.proxyRoutedViaVPN {
+            diagnosticChainCard(for: routes)
+        }
         if service=="Antigravity" {
             if !needsProxy(service), let code=model.rows[Monitor.googleHost]?.TraceCountry,!code.isEmpty {
                 VectraCard(padding: 12) {
@@ -1857,8 +1907,67 @@ struct GuardPanel: View {
     }
 
     @ViewBuilder
+    private func diagnosticChainCard(for targetHosts: [String]) -> some View {
+        let steps = model.diagnosticChain(for: targetHosts)
+        let hasBad = steps.contains { $0.state == .bad }
+        let hasWarn = steps.contains { $0.state == .warn }
+        let tone: Color? = hasBad ? VectraTheme.danger : (hasWarn ? VectraTheme.warning : nil)
+        VectraCard(tone: tone, padding: 12) {
+            VStack(alignment: .leading, spacing: 7) {
+                VectraSectionLabel("Диагностика цепочки")
+                ForEach(Array(steps.enumerated()), id: \.element.id) { idx, step in
+                    if idx > 0 { VectraDivider(verticalPadding: 1) }
+                    HStack(alignment: .top, spacing: 8) {
+                        let iconInfo: (String, Color) = {
+                            switch step.state {
+                            case .ok: return ("checkmark.circle.fill", VectraTheme.tealLight)
+                            case .warn: return ("exclamationmark.triangle.fill", VectraTheme.warningLight)
+                            case .bad: return ("xmark.octagon.fill", VectraTheme.dangerText)
+                            case .pending: return ("clock.fill", VectraTheme.cyanLight)
+                            case .neutral: return ("minus.circle", VectraTheme.textMuted)
+                            }
+                        }()
+                        Image(systemName: iconInfo.0)
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(iconInfo.1)
+                            .frame(width: 15, alignment: .center)
+                            .padding(.top, 1.5)
+                        VStack(alignment: .leading, spacing: 1.5) {
+                            Text(step.title)
+                                .font(VectraTheme.ui(11.5, weight: .semibold))
+                                .foregroundStyle(VectraTheme.textStrong)
+                            Text(step.detail)
+                                .font(VectraTheme.ui(11, weight: .regular))
+                                .foregroundStyle(step.state == .ok || step.state == .neutral ? VectraTheme.textMuted : iconInfo.1)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        Spacer(minLength: 0)
+                    }
+                }
+                if model.proxyRoutedViaVPN && !model.proxyExclusionTargets.isEmpty {
+                    VectraDivider(verticalPadding: 2)
+                    HStack(spacing: 8) {
+                        Text(model.proxyExclusionTargets.joined(separator: ", "))
+                            .font(VectraTheme.mono(10.5, weight: .medium))
+                            .foregroundStyle(VectraTheme.text)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .textSelection(.enabled)
+                        Spacer(minLength: 4)
+                        Button(model.proxyIPsCopied ? "Скопировано ✓" : "Скопировать IP") {
+                            model.copyProxyExclusionIPs()
+                        }
+                        .buttonStyle(VectraTonalButtonStyle(compact: true, positive: model.proxyIPsCopied))
+                    }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
     private func technicalPage(_ service: String) -> some View {
         let serviceHosts = hosts(service)
+        diagnosticChainCard(for: serviceHosts)
         let hasData = serviceHosts.contains { model.rows[$0] != nil }
         if !hasData {
             VectraCard(padding: 14) {
@@ -2330,7 +2439,12 @@ private struct MainProxyCard:View {
         if !proxy.vaultWarning.isEmpty || (!proxy.ready && !proxy.expected.isEmpty) {return ("Ошибка",VectraTheme.warning,"exclamationmark.circle.fill")}
         if proxy.expected.isEmpty {return ("Выключен",VectraTheme.textMuted,"circle")}
         if !proxy.ready || !monitor.online {return ("Нет соединения",VectraTheme.warning,"exclamationmark.circle.fill")}
-        return ("Подключён",VectraTheme.teal,"network")
+        switch monitor.proxyHealth() {
+        case .authError: return ("Ошибка входа",VectraTheme.danger,"xmark.octagon.fill")
+        case .unreachable: return ("Нет ответа",VectraTheme.warning,"exclamationmark.triangle.fill")
+        case .degraded: return ("Сбой связи",VectraTheme.warning,"exclamationmark.triangle.fill")
+        case .reputationOnly, .ok: return ("Подключён",VectraTheme.teal,"network")
+        }
     }
 
     private func connectItem(_ item: AvailableProxyItem) {
@@ -2410,14 +2524,16 @@ private struct MainProxyCard:View {
                             }
                         }
                         Spacer(minLength: 4)
-                        let isConnected = proxy.ready && monitor.online && proxy.plan?.CommonPaused != true
+                        let health = monitor.proxyHealth()
+                        let isConnected = proxy.ready && monitor.online && proxy.plan?.CommonPaused != true && (health == .ok || health == .reputationOnly)
                         let isIndivOnly = proxy.ready && proxy.plan?.CommonPaused == true
-                        let isWarn = isBroken || (!proxy.expected.isEmpty && (!proxy.ready || !monitor.online))
+                        let isDanger = proxy.ready && monitor.online && health == .authError
+                        let isWarn = isBroken || (!proxy.expected.isEmpty && (!proxy.ready || !monitor.online)) || (proxy.ready && monitor.online && (health == .unreachable || health == .degraded))
                         VectraBadge(
                             text: status.0,
-                            accent: isConnected ? VectraTheme.teal : (isIndivOnly ? VectraTheme.cyan : (isWarn ? VectraTheme.warning : VectraTheme.textMuted)),
-                            textColor: isConnected ? VectraTheme.tealLight : (isIndivOnly ? VectraTheme.cyanLight : (isWarn ? VectraTheme.warningLight : VectraTheme.textMuted)),
-                            muted: !isConnected && !isIndivOnly && !isWarn
+                            accent: isDanger ? VectraTheme.danger : (isConnected ? VectraTheme.teal : (isIndivOnly ? VectraTheme.cyan : (isWarn ? VectraTheme.warning : VectraTheme.textMuted))),
+                            textColor: isDanger ? VectraTheme.dangerText : (isConnected ? VectraTheme.tealLight : (isIndivOnly ? VectraTheme.cyanLight : (isWarn ? VectraTheme.warningLight : VectraTheme.textMuted))),
+                            muted: !isConnected && !isIndivOnly && !isWarn && !isDanger
                         )
                         Image(systemName:"chevron.right")
                             .font(.system(size: 10.5, weight: .semibold))
@@ -2504,6 +2620,34 @@ private struct MainProxyCard:View {
 
                 // Case 2: Connected
                 if proxy.ready {
+                    let health = monitor.proxyHealth()
+                    if health == .unreachable || health == .degraded {
+                        Text("Локальный релей запущен, но внешний прокси не ответил на проверку.")
+                            .font(VectraTheme.ui(10.5, weight: .regular))
+                            .foregroundStyle(VectraTheme.warningLight)
+                            .fixedSize(horizontal: false, vertical: true)
+                    } else if monitor.proxyRoutedViaVPN && !monitor.proxyExclusionTargets.isEmpty {
+                        let vpn = monitor.activeVPNName()
+                        let vpnLabel = vpn.isEmpty ? "VPN" : vpn
+                        HStack(spacing: 8) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(VectraTheme.warningLight)
+                            Text("Прокси идёт через \(vpnLabel) (двойной хоп). Добавьте IP в исключения VPN.")
+                                .font(VectraTheme.ui(10.5, weight: .regular))
+                                .foregroundStyle(VectraTheme.text)
+                                .fixedSize(horizontal: false, vertical: true)
+                            Spacer(minLength: 4)
+                            Button(monitor.proxyIPsCopied ? "Скопировано" : "IP") {
+                                monitor.copyProxyExclusionIPs()
+                            }
+                            .buttonStyle(VectraInlineButtonStyle(accent: true))
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 6)
+                        .background(VectraTheme.warning.opacity(0.10), in: RoundedRectangle(cornerRadius: VectraTheme.radiusSm, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: VectraTheme.radiusSm, style: .continuous).strokeBorder(VectraTheme.warning.opacity(0.28), lineWidth: 1))
+                    }
                     if !individuals.isEmpty {
                         VectraFlowLayout(spacing: 5, rowSpacing: 5) {
                             ForEach(individuals, id: \.service) { item in

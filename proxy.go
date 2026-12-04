@@ -401,6 +401,9 @@ func isDiagnosticProbeHost(host string) bool {
 func (s proxySpec) probeClient() *http.Client {
 	c := newClient()
 	tr := c.Transport.(*http.Transport)
+	tr.TLSHandshakeTimeout = 10 * time.Second
+	tr.ResponseHeaderTimeout = 10 * time.Second
+	c.Timeout = 15 * time.Second
 	tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
 		h, p, e := net.SplitHostPort(addr)
 		if e != nil || p != "443" || !isDiagnosticProbeHost(h) {

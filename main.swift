@@ -105,6 +105,18 @@ struct Reading: Decodable, Equatable {
     }
 }
 
+enum ProxyHealth: Equatable {
+    case ok, reputationOnly, degraded, unreachable, authError
+}
+
+struct DiagnosticChainStep: Identifiable, Equatable {
+    enum State: Equatable { case ok, warn, bad, pending, neutral }
+    let id: String
+    let title: String
+    let detail: String
+    let state: State
+}
+
 final class Monitor: NSObject, ObservableObject {
     @Published var repairedMCPHosts: [String] = []
     var suspendMCPDNS: () -> Void = {}
@@ -121,6 +133,12 @@ final class Monitor: NSObject, ObservableObject {
     @Published var selectedService: String?
     @Published var technical = false
     @Published var showHistory = false
+    @Published private(set) var lastCheckedAt: Date?
+    @Published private(set) var lastCheckHadIssue = false
+    @Published private(set) var nextRetryAt: Date?
+    @Published var proxyIPsCopied = false
+    var checkHostViaVPN: (String) -> Bool = RuntimePAC.isHostViaVPN
+    var activeVPNName: () -> String = RuntimePAC.activeVPNLabel
     let proxy=ProxyClient()
     let antigravity=AntigravityPatch()
     let updater=AppUpdater()
@@ -277,11 +295,234 @@ final class Monitor: NSObject, ObservableObject {
         if verdict == .clear && !proxy.expected.isEmpty && hosts.contains(where:{!proxy.isOpen(Self.service($0),at:now)}) {return .caution}
         return verdict
     }
+    func activeProxyHosts() -> [String] {
+        var seen = Set<String>()
+        var hosts = [String]()
+        func appendHost(_ raw: String) {
+            let h = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !h.isEmpty else { return }
+            let key = h.lowercased()
+            if seen.insert(key).inserted { hosts.append(h) }
+        }
+        if let plan = proxy.plan {
+            if plan.CommonPaused != true {
+                appendHost(plan.Common.Host)
+            }
+            for svc in ProxyClient.services {
+                if let indiv = plan.Profiles[svc] {
+                    appendHost(indiv.Endpoint.Host)
+                }
+            }
+        }
+        if hosts.isEmpty && !proxy.expected.isEmpty {
+            appendHost(proxy.expected)
+        }
+        return hosts
+    }
+    var proxyExclusionTargets: [String] {
+        var seen = Set<String>()
+        var targets = [String]()
+        func appendTarget(_ raw: String) {
+            let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !clean.isEmpty else { return }
+            let lower = clean.lowercased()
+            if lower == "localhost" || lower.hasPrefix("127.") || lower == "::1" { return }
+            if seen.insert(lower).inserted { targets.append(clean) }
+        }
+        for host in activeProxyHosts() { appendTarget(host) }
+        if !proxy.expected.isEmpty { appendTarget(proxy.expected) }
+        if let plan = proxy.plan {
+            for svc in ProxyClient.services {
+                if let indiv = plan.Profiles[svc], !indiv.Expected.isEmpty {
+                    appendTarget(indiv.Expected)
+                }
+            }
+        }
+        return targets
+    }
+    var proxyRoutedViaVPN: Bool {
+        guard proxy.ready, online else { return false }
+        return activeProxyHosts().contains(where: { checkHostViaVPN($0) })
+    }
+    func copyProxyExclusionIPs() {
+        let targets = proxyExclusionTargets
+        guard !targets.isEmpty else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(targets.joined(separator: "\n"), forType: .string)
+        proxyIPsCopied = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
+            self?.proxyIPsCopied = false
+        }
+    }
+    func isCheckStale(now: Date = Date()) -> Bool {
+        !running && lastCheckedAt != nil && fresh.isEmpty
+    }
+    func proxyHealth(for selectedHosts: [String]? = nil) -> ProxyHealth {
+        guard proxy.ready else { return .ok }
+        let hosts = selectedHosts ?? monitoredHosts
+        var sawAuth = false
+        var reached = 0
+        var failed = 0
+        var sawReputation = false
+        for host in hosts {
+            guard let row = rows[host] else { continue }
+            guard fresh.contains(host) || (lastCheckedAt != nil && !running) else { continue }
+            let d = row.Detail
+            if d.contains("логин или пароль") || d.contains("авторизации SOCKS") {
+                sawAuth = true
+            } else if !row.IP.isEmpty {
+                reached += 1
+                let f = row.finding(now: policyDate())
+                if d.hasPrefix("IP123:") || f == .trustUnavailable || f == .riskUnavailable || f == .infoUnavailable {
+                    sawReputation = true
+                }
+            } else if row.Status != "measuring" {
+                failed += 1
+            }
+        }
+        if sawAuth { return .authError }
+        if failed > 0 && reached == 0 { return .unreachable }
+        if failed > 0 && reached > 0 { return .degraded }
+        if sawReputation && reached > 0 { return .reputationOnly }
+        return .ok
+    }
+    func diagnosticChain(for selectedHosts: [String]) -> [DiagnosticChainStep] {
+        var steps = [DiagnosticChainStep]()
+        steps.append(DiagnosticChainStep(
+            id: "internet",
+            title: "Интернет",
+            detail: online ? "Подключён" : "Нет подключения к сети",
+            state: online ? .ok : .bad
+        ))
+        if !proxy.expected.isEmpty || proxy.ready {
+            let vpn = activeVPNName()
+            let viaVPN = proxyRoutedViaVPN
+            if viaVPN {
+                let label = vpn.isEmpty ? "VPN" : vpn
+                steps.append(DiagnosticChainStep(
+                    id: "route",
+                    title: "Маршрут к прокси",
+                    detail: "Через \(label) (двойной хоп) — добавьте IP прокси в исключения",
+                    state: .warn
+                ))
+            } else if !vpn.isEmpty {
+                steps.append(DiagnosticChainStep(
+                    id: "route",
+                    title: "Маршрут к прокси",
+                    detail: "В обход \(vpn)",
+                    state: .ok
+                ))
+            } else {
+                steps.append(DiagnosticChainStep(
+                    id: "route",
+                    title: "Маршрут к прокси",
+                    detail: "Напрямую",
+                    state: .ok
+                ))
+            }
+
+            let health = proxyHealth(for: selectedHosts)
+            let reachedIPs = selectedHosts.compactMap { rows[$0]?.IP }.filter { !$0.isEmpty }
+            let proxyStep: DiagnosticChainStep
+            if !proxy.ready {
+                proxyStep = DiagnosticChainStep(id: "proxy", title: "Связь с прокси", detail: "Релей не запущен", state: .bad)
+            } else if health == .authError {
+                proxyStep = DiagnosticChainStep(id: "proxy", title: "Связь с прокси", detail: "Не подошёл логин или пароль", state: .bad)
+            } else if health == .unreachable {
+                proxyStep = DiagnosticChainStep(id: "proxy", title: "Связь с прокси", detail: "Не ответил (тайм-аут)", state: .bad)
+            } else if health == .degraded {
+                let ipNote = reachedIPs.first.map { " (\($0))" } ?? ""
+                proxyStep = DiagnosticChainStep(id: "proxy", title: "Связь с прокси", detail: "Отвечает с обрывами\(ipNote)", state: .warn)
+            } else if running && reachedIPs.isEmpty {
+                proxyStep = DiagnosticChainStep(id: "proxy", title: "Связь с прокси", detail: "Проверяем…", state: .pending)
+            } else if let firstIP = reachedIPs.first {
+                proxyStep = DiagnosticChainStep(id: "proxy", title: "Связь с прокси", detail: "Отвечает (\(firstIP))", state: .ok)
+            } else {
+                proxyStep = DiagnosticChainStep(id: "proxy", title: "Связь с прокси", detail: "Ещё не проверялся", state: .neutral)
+            }
+            steps.append(proxyStep)
+        }
+
+        var okHostLabels = [String]()
+        var failHostLabels = [String]()
+        for host in selectedHosts {
+            guard let row = rows[host] else { continue }
+            if !row.IP.isEmpty {
+                okHostLabels.append(Self.label(host))
+            } else if row.Status != "measuring" {
+                let reason = row.Detail.contains("тайм-аут") ? "тайм-аут" : "не ответил"
+                failHostLabels.append("\(Self.label(host)): \(reason)")
+            }
+        }
+        if failHostLabels.isEmpty && !okHostLabels.isEmpty {
+            steps.append(DiagnosticChainStep(
+                id: "services",
+                title: "Сервисы ИИ",
+                detail: selectedHosts.count == 1 ? "\(Self.label(selectedHosts[0])) отвечает" : "Все домены отвечают",
+                state: .ok
+            ))
+        } else if !failHostLabels.isEmpty && !okHostLabels.isEmpty {
+            steps.append(DiagnosticChainStep(
+                id: "services",
+                title: "Сервисы ИИ",
+                detail: "Ответили: \(okHostLabels.joined(separator: ", ")) · Сбой: \(failHostLabels.joined(separator: ", "))",
+                state: .warn
+            ))
+        } else if !failHostLabels.isEmpty {
+            steps.append(DiagnosticChainStep(
+                id: "services",
+                title: "Сервисы ИИ",
+                detail: "Не ответили через прокси",
+                state: .bad
+            ))
+        } else {
+            steps.append(DiagnosticChainStep(
+                id: "services",
+                title: "Сервисы ИИ",
+                detail: running ? "Проверяем…" : "Нет свежей проверки",
+                state: running ? .pending : .neutral
+            ))
+        }
+
+        if okHostLabels.isEmpty {
+            steps.append(DiagnosticChainStep(
+                id: "reputation",
+                title: "Оценка репутации",
+                detail: running ? "Ожидает ответа прокси…" : "Не проверена (нет ответа прокси)",
+                state: .neutral
+            ))
+        } else {
+            let now = policyDate()
+            let repFindings = selectedHosts.compactMap { h -> Finding? in
+                guard let r = rows[h], !r.IP.isEmpty else { return nil }
+                return r.finding(now: now)
+            }
+            if repFindings.contains(where: { $0.verdict == .avoid }) {
+                let worst = repFindings.max { $0.rawValue < $1.rawValue }!
+                steps.append(DiagnosticChainStep(id: "reputation", title: "Оценка репутации", detail: worst.shortReason, state: .bad))
+            } else if repFindings.contains(where: { $0 == .trustUnavailable || $0 == .riskUnavailable || $0 == .infoUnavailable }) {
+                steps.append(DiagnosticChainStep(
+                    id: "reputation",
+                    title: "Оценка репутации",
+                    detail: "Сервис оценки временно не ответил — ИИ работают",
+                    state: .warn
+                ))
+            } else if repFindings.allSatisfy({ $0 == .clear }) {
+                steps.append(DiagnosticChainStep(id: "reputation", title: "Оценка репутации", detail: "Подтверждена (низкий риск)", state: .ok))
+            } else if let worst = repFindings.max(by: { $0.rawValue < $1.rawValue }) {
+                steps.append(DiagnosticChainStep(id: "reputation", title: "Оценка репутации", detail: worst.shortReason, state: worst == .waiting ? .pending : .warn))
+            }
+        }
+        return steps
+    }
     func friendlyIssue(for selectedHosts:[String]) -> String? {
         var sawAuth = false
         var sawTimeout = false
         var sawIP123 = false
+        var reachedAny = false
+        var failedLabels = [String]()
         for host in selectedHosts {
+            if let row = rows[host], !row.IP.isEmpty { reachedAny = true }
             let f = finding(host)
             guard f.missingEvidence, let row = rows[host] else { continue }
             let d = row.Detail
@@ -289,7 +530,8 @@ final class Monitor: NSObject, ObservableObject {
                 sawAuth = true
             } else if d.contains("тайм-аут") || d.contains("Истекло время") {
                 sawTimeout = true
-            } else if d.hasPrefix("IP123:") || (!row.IP.isEmpty && (f == .trustUnavailable || f == .riskUnavailable)) {
+                if row.IP.isEmpty { failedLabels.append(Self.label(host)) }
+            } else if d.hasPrefix("IP123:") || (!row.IP.isEmpty && (f == .trustUnavailable || f == .riskUnavailable || f == .infoUnavailable)) {
                 sawIP123 = true
             }
         }
@@ -297,8 +539,16 @@ final class Monitor: NSObject, ObservableObject {
             return "Не подошёл логин или пароль прокси. Проверьте настройки прокси."
         }
         if sawTimeout {
-            if RuntimePAC.hasActiveVPN() {
-                return "Прокси не ответил. Возможно, мешает VPN — выключите его на минуту или добавьте прокси в исключения."
+            let vpn = activeVPNName()
+            if proxyRoutedViaVPN {
+                let label = vpn.isEmpty ? "VPN" : vpn
+                if reachedAny && !failedLabels.isEmpty {
+                    return "Не ответил \(failedLabels.joined(separator: ", ")). Прокси идёт через \(label) (двойной хоп) — добавьте IP прокси в исключения."
+                }
+                return "Прокси не ответил. Трафик идёт через \(label) (двойной хоп) — выключите VPN на минуту для проверки или добавьте IP прокси в исключения."
+            }
+            if reachedAny && !failedLabels.isEmpty {
+                return "Прокси отвечает, но не ответил \(failedLabels.joined(separator: ", ")). Повторите проверку через минуту."
             }
             return "Прокси не ответил. Проверьте интернет или повторите проверку позже."
         }
@@ -311,7 +561,9 @@ final class Monitor: NSObject, ObservableObject {
         var sawAuth = false
         var sawTimeout = false
         var sawIP123 = false
+        var reachedAny = false
         for host in selectedHosts {
+            if let row = rows[host], !row.IP.isEmpty { reachedAny = true }
             let f = finding(host)
             guard f.missingEvidence, let row = rows[host] else { continue }
             let d = row.Detail
@@ -319,13 +571,20 @@ final class Monitor: NSObject, ObservableObject {
                 sawAuth = true
             } else if d.contains("тайм-аут") || d.contains("Истекло время") {
                 sawTimeout = true
-            } else if d.hasPrefix("IP123:") || (!row.IP.isEmpty && (f == .trustUnavailable || f == .riskUnavailable)) {
+            } else if d.hasPrefix("IP123:") || (!row.IP.isEmpty && (f == .trustUnavailable || f == .riskUnavailable || f == .infoUnavailable)) {
                 sawIP123 = true
             }
         }
         if sawAuth { return "Не подошёл логин или пароль прокси" }
-        if sawTimeout { return RuntimePAC.hasActiveVPN() ? "Прокси не ответил · возможно, мешает VPN" : "Прокси не ответил" }
-        if sawIP123 { return "Сервис проверки репутации временно не ответил" }
+        if sawTimeout {
+            if proxyRoutedViaVPN {
+                let vpn = activeVPNName()
+                let label = vpn.isEmpty ? "VPN" : vpn
+                return reachedAny ? "Частичный тайм-аут · через \(label)" : "Прокси не ответил · через \(label)"
+            }
+            return reachedAny ? "Частичный тайм-аут домена" : "Прокси не ответил"
+        }
+        if sawIP123 { return "Прокси работает · не ответила оценка репутации" }
         return nil
     }
     func copyDiagnosticReport() {
@@ -333,7 +592,7 @@ final class Monitor: NSObject, ObservableObject {
         let mode = proxy.expected.isEmpty ? "Только наблюдение" : (proxy.proxyOnly ? "Только прокси" : "Защита по IP")
         let proxyState = proxy.paused ? "на паузе" : (proxy.expected.isEmpty ? "выключен" : (proxy.ready ? "подключён" : "нет соединения"))
         let iface = RuntimePAC.primaryInterface()
-        let vpn = RuntimePAC.hasActiveVPN() ? "активен" : "нет"
+        let vpn = RuntimePAC.hasActiveVPN() ? (proxyRoutedViaVPN ? "активен (прокси через VPN — двойной хоп)" : "активен (прокси в обход VPN)") : "нет"
         var lines = [
             "AI Exit Guard \(ver) (macOS)",
             "Время: \(iso.string(from: Date()))",
@@ -412,6 +671,7 @@ final class Monitor: NSObject, ObservableObject {
             "directProbeAllowed": directProbeAllowed,
             "primaryInterface": RuntimePAC.primaryInterface(),
             "vpnActive": RuntimePAC.hasActiveVPN(),
+            "proxyRoutedViaVPN": proxyRoutedViaVPN,
             "systemDNSEnabled": systemDNSEnabled,
             "systemDNSState": systemDNSState.label,
             "antigravityPatch": antigravity.state,
@@ -597,7 +857,14 @@ final class Monitor: NSObject, ObservableObject {
         let elapsed=now.timeIntervalSince(lastAttempt)
         // A stalled monitor provides no new evidence. Existing relay leases
         // retain their original expiry and the next check runs automatically.
-        if running && elapsed>110 {invalidate("Проверяем соединение повторно.",closeAll:false)}
+        if running && elapsed>110 {
+            invalidate("Проверяем соединение повторно.",closeAll:false)
+            if online {
+                setRetry(now.addingTimeInterval(recoveryDelay))
+                recoveryDelay=nextRecoveryDelay(recoveryDelay)
+                changed?()
+            }
+        }
         if running && elapsed<0 {invalidate("Время системы изменилось.")}
         // Start earlier for pinned routes to leave room for a timeout and retry.
         let interval = proxy.expected.isEmpty ? Self.refreshInterval : 90
@@ -608,12 +875,16 @@ final class Monitor: NSObject, ObservableObject {
             startCheck()
         } else if !proxy.proxyOnly && (elapsed>=interval || elapsed<0) {check()}
     }
+    private func setRetry(_ date: Date?) {
+        retryAt = date
+        nextRetryAt = date
+    }
     private var process: Process?
     private var generation = 0
     private var notified = Set<String>()
     private let legacy = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/LaunchAgents/local.aiexitguard.menu.plist")
     func invalidate(_ message:String, closeAll:Bool=true) {
-        retryAt=nil
+        setRetry(nil)
         if closeAll {verifiedExit.removeAll();proxy.setLease(0)}
         generation += 1
         if let p=process,p.isRunning {p.terminate()}
@@ -639,7 +910,7 @@ final class Monitor: NSObject, ObservableObject {
     private func startCheck(forceReputation: Bool = false) {
         updateProxy()
         guard online, directProbeAllowed, !running else{return}
-        retryAt=nil
+        setRetry(nil)
         previous.removeAll()
         for host in fresh {
             if let row=rows[host], let stamp=iso.date(from:row.Checked) {previous[host]=(finding(host),stamp)}
@@ -731,12 +1002,17 @@ final class Monitor: NSObject, ObservableObject {
                 }
                 if self.received.count != self.monitoredHosts.count || p.terminationStatus != 0 {self.note="Часть результатов недоступна"}
                 let missing = self.monitoredHosts.contains { self.finding($0).missingEvidence }
+                if !self.received.isEmpty || p.terminationStatus == 0 {
+                    let newest = self.received.compactMap { self.rows[$0]?.Checked }.compactMap { self.iso.date(from: $0) }.max()
+                    self.lastCheckedAt = newest ?? Date()
+                }
+                self.lastCheckHadIssue = missing || p.terminationStatus != 0 || self.monitoredHosts.contains { self.finding($0).verdict != .clear }
                 if missing || p.terminationStatus != 0 {
                     if !self.proxy.proxyOnly || self.advisoryRetriesLeft > 0 {
-                        self.retryAt=Date().addingTimeInterval(self.recoveryDelay)
+                        self.setRetry(Date().addingTimeInterval(self.recoveryDelay))
                         self.recoveryDelay=self.nextRecoveryDelay(self.recoveryDelay)
                     } else {
-                        self.retryAt=Date().addingTimeInterval(300)
+                        self.setRetry(Date().addingTimeInterval(300))
                     }
                 } else {self.recoveryDelay=5}
                 self.changed?()

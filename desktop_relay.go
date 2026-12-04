@@ -19,6 +19,8 @@ import (
 //go:embed windows/regions.json
 var regionData []byte
 
+var advisoryRetryCooldown = 5 * time.Minute
+
 type desktopConfig struct {
 	proxyPlan
 	Expected                   string
@@ -511,16 +513,16 @@ func desktopRelay(parent context.Context, input io.Reader, output io.Writer) int
 			manual = false
 		}
 		if incomplete {
+			var delay time.Duration
 			if c.ProxyOnly && retryIdx >= maxAdvisoryRetries {
-				retryIdx = 0
-				waitingForCheck = true
-				continue
-			}
-			delay := retryDelays[min(retryIdx, len(retryDelays)-1)]
-			retryIdx++
-			if !c.ProxyOnly {
-				if until := time.Until(nextCheck); until < delay {
-					delay = max(5*time.Second, until)
+				delay = advisoryRetryCooldown
+			} else {
+				delay = retryDelays[min(retryIdx, len(retryDelays)-1)]
+				retryIdx++
+				if !c.ProxyOnly {
+					if until := time.Until(nextCheck); until < delay {
+						delay = max(5*time.Second, until)
+					}
 				}
 			}
 			timer := time.NewTimer(delay)

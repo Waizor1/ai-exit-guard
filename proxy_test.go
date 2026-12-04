@@ -309,3 +309,21 @@ func TestProxySpecRejectsSelfLoopsAndNormalizesTunnelHost(t *testing.T) {
 		t.Fatalf("upstream CONNECT host = %q, want api.openai.com:443", got)
 	}
 }
+
+func TestProbeClientTimeoutBudget(t *testing.T) {
+	spec := proxySpec{Scheme: "socks5", Host: "95.134.19.87", Port: 10000}
+	c := spec.probeClient()
+	tr, ok := c.Transport.(*http.Transport)
+	if !ok {
+		t.Fatal("probeClient transport is not *http.Transport")
+	}
+	if tr.TLSHandshakeTimeout < 10*time.Second {
+		t.Fatalf("TLSHandshakeTimeout = %v, want >= 10s", tr.TLSHandshakeTimeout)
+	}
+	if tr.ResponseHeaderTimeout < 10*time.Second {
+		t.Fatalf("ResponseHeaderTimeout = %v, want >= 10s", tr.ResponseHeaderTimeout)
+	}
+	if c.Timeout < 15*time.Second {
+		t.Fatalf("Timeout = %v, want >= 15s", c.Timeout)
+	}
+}

@@ -73,8 +73,16 @@ pub struct CatalogResponse {
 #[derive(Debug, Serialize)]
 pub struct CatalogProduct {
     pub id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
     pub title: String,
     pub subtitle: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub badge: Option<String>,
     pub available: bool,
     #[serde(rename = "priceLabel", skip_serializing_if = "Option::is_none")]
     pub price_label: Option<String>,
@@ -363,46 +371,88 @@ pub async fn catalog(State(state): State<AppState>) -> impl IntoResponse {
             )
         };
 
-    Json(CatalogResponse {
-        products: vec![
-            CatalogProduct {
-                id: "proxy".to_string(),
-                title: "Чистый прокси".to_string(),
-                subtitle: "Статический IP без скачков и банов".to_string(),
-                available: proxy_available,
-                price_label: proxy_price_label,
-                prices_rub: proxy_prices_rub,
-                countries: Some(proxy_countries_ru),
-                amounts_usd: None,
-                months: Some(proxy_months),
-                bundle_label: None,
-            },
-            CatalogProduct {
-                id: "vectra_card".to_string(),
-                title: "Карта Vectra Pay".to_string(),
-                subtitle: card_subtitle.to_string(),
-                available: cards_available,
-                price_label: card_price_label,
-                prices_rub: card_prices_rub,
+    let mut products = vec![
+        CatalogProduct {
+            id: "proxy".to_string(),
+            kind: None,
+            title: "Чистый прокси".to_string(),
+            subtitle: "Статический IP без скачков и банов".to_string(),
+            description: None,
+            icon: None,
+            badge: None,
+            available: proxy_available,
+            price_label: proxy_price_label,
+            prices_rub: proxy_prices_rub,
+            countries: Some(proxy_countries_ru),
+            amounts_usd: None,
+            months: Some(proxy_months),
+            bundle_label: None,
+        },
+        CatalogProduct {
+            id: "vectra_card".to_string(),
+            kind: None,
+            title: "Карта Vectra Pay".to_string(),
+            subtitle: card_subtitle.to_string(),
+            description: None,
+            icon: None,
+            badge: None,
+            available: cards_available,
+            price_label: card_price_label,
+            prices_rub: card_prices_rub,
+            countries: None,
+            amounts_usd: Some(card_amounts),
+            months: None,
+            bundle_label: None,
+        },
+        CatalogProduct {
+            id: "claude_account".to_string(),
+            kind: None,
+            title: "Аккаунт Claude".to_string(),
+            subtitle: claude_subtitle.to_string(),
+            description: None,
+            icon: None,
+            badge: None,
+            available: claude_available,
+            price_label: claude_price_label,
+            prices_rub: claude_prices_rub,
+            countries: None,
+            amounts_usd: None,
+            months: None,
+            bundle_label: claude_bundle_label,
+        },
+    ];
+
+    if let Some(ref ds) = state.digiseller {
+        for slot in ds.partner_slots() {
+            let offer = ds.cached_partner_slot_offer(&slot.id).await;
+            let (available, price_label, prices_rub) = match offer {
+                Some(ref o) => {
+                    let mut m = BTreeMap::new();
+                    m.insert("base".to_string(), o.price_rub);
+                    (true, Some(format!("от {}", format_rub(o.price_rub))), Some(m))
+                }
+                None => (false, None, None),
+            };
+            products.push(CatalogProduct {
+                id: slot.id.clone(),
+                kind: Some("partner_slot".to_string()),
+                title: slot.title.clone(),
+                subtitle: slot.subtitle.clone(),
+                description: slot.description.clone(),
+                icon: slot.icon.clone(),
+                badge: slot.badge.clone(),
+                available,
+                price_label,
+                prices_rub,
                 countries: None,
-                amounts_usd: Some(card_amounts),
+                amounts_usd: None,
                 months: None,
                 bundle_label: None,
-            },
-            CatalogProduct {
-                id: "claude_account".to_string(),
-                title: "Аккаунт Claude".to_string(),
-                subtitle: claude_subtitle.to_string(),
-                available: claude_available,
-                price_label: claude_price_label,
-                prices_rub: claude_prices_rub,
-                countries: None,
-                amounts_usd: None,
-                months: None,
-                bundle_label: claude_bundle_label,
-            },
-        ],
-    })
+            });
+        }
+    }
+
+    Json(CatalogResponse { products })
 }
 
 pub async fn create_order(
@@ -457,12 +507,16 @@ pub async fn create_order(
     let authed_uid = resolve_optional_user(&state, &headers)
         .await
         .map(|u| u.vectra_user_id);
-    let fx = if req.product_id == "claude_account" {
+    let is_partner_slot = req.product_id.starts_with("partner:");
+    let fx = if req.product_id == "claude_account" || is_partner_slot {
         match state.fx.current_fresh().await {
             Ok(f) => Some(f),
             Err(e) => {
                 // Zero-balance Digiseller partner fallback doesn't need Rapira FX when offer is cached in RUB.
                 let has_digi = match &state.digiseller {
+                    Some(ds) if is_partner_slot => {
+                        ds.cached_partner_slot_offer(&req.product_id).await.is_some()
+                    }
                     Some(ds) => ds.cached_kyc_offer().await.is_some(),
                     None => false,
                 };
@@ -502,7 +556,7 @@ pub async fn create_order(
     };
     let fx_ask = fx.as_ref().map(|f| f.ask_rate).unwrap_or(86.0);
 
-    if !state.cfg.has_any_payment_gateway() && !state.cfg.dry_run {
+    if !is_partner_slot && !state.cfg.has_any_payment_gateway() && !state.cfg.dry_run {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(OrderResponse {
@@ -1004,6 +1058,61 @@ pub async fn create_order(
                     }),
                 );
             }
+        }
+        slot_id if slot_id.starts_with("partner:") => {
+            let Some(ref ds) = state.digiseller else {
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(OrderResponse {
+                        state: "soon".into(),
+                        order_id: None,
+                        payment_url: None,
+                        item: None,
+                        detail: Some("Партнёрские сервисы временно отключены.".into()),
+                    }),
+                );
+            };
+            if ds.partner_slot(slot_id).is_none() {
+                return bad_request("Неизвестный партнёрский слот.");
+            }
+            let Some(offer) = ds.cached_partner_slot_offer(slot_id).await else {
+                return (
+                    StatusCode::CONFLICT,
+                    Json(OrderResponse {
+                        state: "error".into(),
+                        order_id: None,
+                        payment_url: None,
+                        item: None,
+                        detail: Some("Партнёрское предложение временно недоступно.".into()),
+                    }),
+                );
+            };
+            let redir_url =
+                crate::routes::digiseller::digiseller_redirect_url(&state.cfg, &order_id);
+            (
+                offer.price_rub,
+                0.0,
+                NormalizedOrderOptions {
+                    country_iso2: None,
+                    months: None,
+                    amount_usd: None,
+                    with_proxy: false,
+                    preferred_supplier: Some("digiseller_partner".into()),
+                    renew_order_id: None,
+                    renew_proxy_id: None,
+                    protocol: None,
+                    bind_service: None,
+                    proxy_cost_usd: None,
+                    digiseller_product_id: Some(offer.product_id),
+                    digiseller_id_po: offer.id_po,
+                },
+                None,
+                Some((
+                    "digiseller_partner".to_string(),
+                    offer.product_id.to_string(),
+                    redir_url,
+                )),
+            )
         }
         _ => return bad_request("Неизвестный товар."),
     };

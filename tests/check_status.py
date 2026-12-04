@@ -175,6 +175,10 @@ func fixture(_ statuses:[String],age:Double=0){
             rec["Risk"]=2;rec["Trust"]=90;rec["Status"]="green";rec["InfoChecked"]=false
             rec["InfoUnavailable"]=true;rec["InfoDetail"]="тайм-аут"
         }
+        if status=="rep-timeout" {
+            rec["IP"]="1.1.1.1";rec["AssessmentIP"]=""
+            rec["Status"]="unknown";rec["Detail"]="IP123: тайм-аут"
+        }
         if status=="confirmed-high-risk" {rec["Status"]="green";rec["Trust"]=95;rec["Risk"]=90;rec["IP"]="1.1.1.1";rec["AssessmentIP"]="1.1.1.1"}
         if status.hasPrefix("split-") {rec["Status"]="split";rec["Risk"]=Int(status.dropFirst(6))!;rec["IP"]="1.1.1.1";rec["AssessmentIP"]="8.8.8.8"}
         if status=="other-exit" {rec["Status"]="green";rec["Risk"]=5;rec["Trust"]=90;rec["IP"]="9.9.9.9";rec["AssessmentIP"]="9.9.9.9"}
@@ -326,6 +330,40 @@ fixture(repeated("green"));advisory.tick(now:Date().addingTimeInterval(7))
 precondition(advisory.running);waitUntil{!advisory.running}
 precondition(advisory.overall == .clear)
 advisory.tick(now:Date().addingTimeInterval(91));precondition(!advisory.running)
+// A stalled check (>110s) in proxy-only mode must schedule an auto-retry instead of stopping forever.
+fixture(repeated("green"))
+advisory.check()
+precondition(advisory.running)
+let stallTime = Date().addingTimeInterval(115)
+advisory.tick(now: stallTime)
+precondition(!advisory.running && advisory.nextRetryAt != nil)
+advisory.tick(now: stallTime.addingTimeInterval(12))
+precondition(advisory.running)
+waitUntil{!advisory.running}
+precondition(advisory.overall == .clear && advisory.proxyHealth() == .ok)
+// Stale indicator triggers once maxAge (180s) expires without a new check.
+advisory.tick(now: Date().addingTimeInterval(185))
+precondition(advisory.fresh.isEmpty && advisory.isCheckStale())
+// Proxy health distinguishes unreachable vs partial vs reputation-only vs auth error, and VPN double-hop.
+advisory.checkHostViaVPN = { _ in true }
+advisory.activeVPNName = { "Happ VPN" }
+fixture(repeated("unknown")); advisory.check(); waitUntil{!advisory.running}
+precondition(advisory.proxyHealth() == .unreachable)
+let vpnChain = advisory.diagnosticChain(for: Monitor.hosts)
+precondition(vpnChain.contains(where: { $0.id == "route" && $0.state == .warn && $0.detail.contains("Happ VPN") }))
+precondition(vpnChain.contains(where: { $0.id == "proxy" && $0.state == .bad }))
+advisory.checkHostViaVPN = { _ in false }
+let directChain = advisory.diagnosticChain(for: Monitor.hosts)
+precondition(directChain.contains(where: { $0.id == "route" && $0.state == .ok }))
+fixture(["green","unknown","green","green"]); advisory.check(); waitUntil{!advisory.running}
+precondition(advisory.proxyHealth() == .degraded)
+fixture(repeated("rep-timeout")); advisory.check(); waitUntil{!advisory.running}
+precondition(advisory.proxyHealth() == .reputationOnly)
+let repChain = advisory.diagnosticChain(for: Monitor.hosts)
+precondition(repChain.contains(where: { $0.id == "proxy" && $0.state == .ok }))
+precondition(repChain.contains(where: { $0.id == "reputation" && $0.state == .warn }))
+advisory.checkHostViaVPN = RuntimePAC.isHostViaVPN
+advisory.activeVPNName = RuntimePAC.activeVPNLabel
 let googleEvidence = Reading(Host:Monitor.googleHost,IP:"1.1.1.1",AssessmentIP:"",Status:"google",Detail:"",RiskDetail:"",Checked:"",Trust:nil,Risk:2,Country:"DE",Network:"",InfoDetail:"",Signals:nil,TraceCountry:"DE",InfoChecked:true,InfoUnavailable:false)
 precondition(googleEvidence.finding(now:day) == .trustUnavailable)
 // A short diagnostic outage is visible without downgrading a still-verified route.

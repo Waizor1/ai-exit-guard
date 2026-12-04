@@ -2424,7 +2424,9 @@ async fn neon4_security_payments_and_concurrency_hardening() {
 
 #[tokio::test]
 async fn autonomous_digiseller_buvei_cards_acquiring_and_treasury() {
-    use guard_store::config::{BuveiConfig, DigisellerConfig, TreasuryConfig};
+    use guard_store::config::{
+        BuveiConfig, DigisellerConfig, DigisellerPartnerSlotConfig, TreasuryConfig,
+    };
     use guard_store::suppliers::buvei::BuveiClient;
     use guard_store::treasury::reconcile_treasury;
     use std::collections::HashMap;
@@ -2709,6 +2711,15 @@ async fn autonomous_digiseller_buvei_cards_acquiring_and_treasury() {
         api_key: Some("digi_api_sec".into()),
         kyc_product_ids: vec![5994753, 6466694],
         proxy_product_map: HashMap::from([(777001, 1)]),
+        partner_slots: vec![DigisellerPartnerSlotConfig {
+            id: "partner:claude_verify".into(),
+            title: "Верификация Claude".into(),
+            subtitle: "Проверенные партнёры · оплата по СБП".into(),
+            description: Some("Быстрая выдача через партнёра Digiseller.".into()),
+            icon: Some("shield".into()),
+            badge: Some("Партнёр · СБП".into()),
+            product_ids: vec![6466694],
+        }],
     });
     cfg.buvei = Some(BuveiConfig {
         base_url: format!("{}/bv/open-api/v1", mock.uri()),
@@ -2806,6 +2817,49 @@ async fn autonomous_digiseller_buvei_cards_acquiring_and_treasury() {
     assert_eq!(claude_prod["available"], true);
     assert_eq!(claude_prod["pricesRub"]["base"], 6490);
     assert!(claude_prod["bundleLabel"].is_null());
+    let partner_prod = products
+        .iter()
+        .find(|p| p["id"] == "partner:claude_verify")
+        .unwrap();
+    assert_eq!(partner_prod["kind"], "partner_slot");
+    assert_eq!(partner_prod["available"], true);
+    assert_eq!(partner_prod["pricesRub"]["base"], 6490);
+    assert_eq!(partner_prod["icon"], "shield");
+
+    // B2. Partner slot order redirects via Digiseller agent bridge
+    let (st_ps, ps_ord) = send_json(
+        &app,
+        "POST",
+        "/v1/guard/orders",
+        Some(json!({"productId": "partner:claude_verify"})),
+        Some(&u1_tok),
+    )
+    .await;
+    assert_eq!(st_ps, StatusCode::CREATED);
+    let ps_oid = ps_ord["orderId"].as_str().unwrap();
+    assert!(ps_ord["paymentUrl"]
+        .as_str()
+        .unwrap()
+        .contains(&format!("/v1/guard/digiseller/redirect/{ps_oid}")));
+    let ps_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!("/v1/guard/digiseller/redirect/{ps_oid}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ps_resp.status(), StatusCode::OK);
+    let ps_bytes = axum::body::to_bytes(ps_resp.into_body(), 1024 * 1024)
+        .await
+        .unwrap();
+    let ps_html = String::from_utf8_lossy(&ps_bytes);
+    assert!(ps_html.contains("Верификация Claude"));
+    assert!(ps_html.contains(r#"name="agent" value="998877""#));
+    assert!(ps_html.contains(r#"name="id_d" value="6466694""#));
 
     // C. Issue reloadable $20 Buvei card via 0% Antilopay gateway
     let (st_c1, c1) = send_json(

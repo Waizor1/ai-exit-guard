@@ -1,10 +1,11 @@
-use crate::config::DigisellerConfig;
+use crate::config::{DigisellerConfig, DigisellerPartnerSlotConfig};
 use crate::countries;
 use crate::crypto::sha256_hex;
 use anyhow::{anyhow, bail, Context, Result};
 use chrono::{Duration as ChronoDuration, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::RwLock;
@@ -52,6 +53,7 @@ pub struct DigisellerClient {
     cfg: DigisellerConfig,
     token_cache: Arc<RwLock<Option<(String, Instant)>>>,
     kyc_offer: Arc<RwLock<Option<DigisellerKycOffer>>>,
+    partner_slot_offers: Arc<RwLock<HashMap<String, DigisellerKycOffer>>>,
 }
 
 impl DigisellerClient {
@@ -61,6 +63,7 @@ impl DigisellerClient {
             cfg,
             token_cache: Arc::new(RwLock::new(None)),
             kyc_offer: Arc::new(RwLock::new(None)),
+            partner_slot_offers: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 
@@ -79,8 +82,20 @@ impl DigisellerClient {
         &self.cfg.payment_form_url
     }
 
+    pub fn partner_slots(&self) -> &[DigisellerPartnerSlotConfig] {
+        &self.cfg.partner_slots
+    }
+
+    pub fn partner_slot(&self, slot_id: &str) -> Option<&DigisellerPartnerSlotConfig> {
+        self.cfg.partner_slots.iter().find(|s| s.id == slot_id)
+    }
+
     pub async fn cached_kyc_offer(&self) -> Option<DigisellerKycOffer> {
         self.kyc_offer.read().await.clone()
+    }
+
+    pub async fn cached_partner_slot_offer(&self, slot_id: &str) -> Option<DigisellerKycOffer> {
+        self.partner_slot_offers.read().await.get(slot_id).cloned()
     }
 
     /// Compute Digiseller API login signature: `SHA256(api_key + timestamp)`.
@@ -150,14 +165,40 @@ impl DigisellerClient {
         Ok(token)
     }
 
-    /// Query Digiseller's public product endpoint for all configured KYC product IDs,
-    /// select the available offer with SBP support & highest partner payout, and cache it.
+    /// Query Digiseller's public product endpoint for all configured KYC and partner-slot
+    /// product IDs (deduplicated), select the best available offer with SBP support & highest
+    /// partner payout for each pool, and cache the results.
     pub async fn refresh_kyc_partner_pool(&self) -> Result<Option<DigisellerKycOffer>> {
-        let mut best: Option<DigisellerKycOffer> = None;
-
+        let mut unique_pids: Vec<i64> = Vec::new();
+        let mut seen = HashSet::new();
         for &pid in &self.cfg.kyc_product_ids {
+            if seen.insert(pid) {
+                unique_pids.push(pid);
+            }
+        }
+        for slot in &self.cfg.partner_slots {
+            for &pid in &slot.product_ids {
+                if seen.insert(pid) {
+                    unique_pids.push(pid);
+                }
+            }
+        }
+
+        let mut fetched: HashMap<i64, DigisellerKycOffer> = HashMap::new();
+        for pid in unique_pids {
             match self.fetch_product_offer(pid).await {
                 Ok(Some(offer)) => {
+                    fetched.insert(pid, offer);
+                }
+                Ok(None) => {}
+                Err(e) => warn!(product_id = pid, error = %e, "digiseller partner product check failed"),
+            }
+        }
+
+        let pick_best = |pids: &[i64]| -> Option<DigisellerKycOffer> {
+            let mut best: Option<DigisellerKycOffer> = None;
+            for &pid in pids {
+                if let Some(offer) = fetched.get(&pid) {
                     let replace = match &best {
                         None => true,
                         Some(cur) => {
@@ -166,14 +207,14 @@ impl DigisellerClient {
                         }
                     };
                     if replace {
-                        best = Some(offer);
+                        best = Some(offer.clone());
                     }
                 }
-                Ok(None) => {}
-                Err(e) => warn!(product_id = pid, error = %e, "digiseller KYC product check failed"),
             }
-        }
+            best
+        };
 
+        let best = pick_best(&self.cfg.kyc_product_ids);
         if let Some(ref b) = best {
             info!(
                 product_id = b.product_id,
@@ -184,6 +225,23 @@ impl DigisellerClient {
             );
         }
         *self.kyc_offer.write().await = best.clone();
+
+        let mut slot_offers: HashMap<String, DigisellerKycOffer> = HashMap::new();
+        for slot in &self.cfg.partner_slots {
+            if let Some(b) = pick_best(&slot.product_ids) {
+                info!(
+                    slot_id = %slot.id,
+                    product_id = b.product_id,
+                    price_rub = b.price_rub,
+                    agency_sum_usd = b.agency_sum_usd,
+                    has_sbp = b.has_sbp,
+                    "selected best Digiseller partner slot offer"
+                );
+                slot_offers.insert(slot.id.clone(), b);
+            }
+        }
+        *self.partner_slot_offers.write().await = slot_offers;
+
         Ok(best)
     }
 

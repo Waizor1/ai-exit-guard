@@ -26,9 +26,13 @@ type storeCatalogReport struct {
 }
 
 type storeProduct struct {
-	ID          string           `json:"id"` // "proxy" | "vectra_card" | "claude_account"
+	ID          string           `json:"id"` // "proxy" | "vectra_card" | "claude_account" | "partner:*"
+	Kind        string           `json:"kind,omitempty"`
 	Title       string           `json:"title"`
 	Subtitle    string           `json:"subtitle"`
+	Description string           `json:"description,omitempty"`
+	Icon        string           `json:"icon,omitempty"`
+	Badge       string           `json:"badge,omitempty"`
 	Available   bool             `json:"available"`
 	PriceLabel  string           `json:"priceLabel,omitempty"`
 	PricesRub   map[string]int64 `json:"pricesRub,omitempty"`

@@ -3,8 +3,12 @@ import SwiftUI
 
 struct StoreProduct: Codable, Identifiable {
     let id: String
+    let kind: String?
     let title: String
     let subtitle: String
+    let description: String?
+    let icon: String?
+    let badge: String?
     let available: Bool
     let priceLabel: String?
     let pricesRub: [String: Int]?
@@ -12,6 +16,10 @@ struct StoreProduct: Codable, Identifiable {
     let amountsUsd: [Int]?
     let months: [Int]?
     let bundleLabel: String?
+
+    var isPartnerSlot: Bool {
+        kind == "partner_slot" || id.hasPrefix("partner:")
+    }
 }
 
 struct StorePurchased: Codable, Identifiable {
@@ -284,15 +292,22 @@ enum StoreVault {
 final class StoreModel: ObservableObject {
     @Published var screen: String? = nil
     @Published var products: [StoreProduct] = [
-        StoreProduct(id: "proxy", title: "Чистый прокси", subtitle: "Статический IP без скачков и банов",
+        StoreProduct(id: "proxy", kind: nil, title: "Чистый прокси", subtitle: "Статический IP без скачков и банов",
+                     description: nil, icon: nil, badge: nil,
                      available: false, priceLabel: nil, pricesRub: nil,
                      countries: ["Нидерланды", "Германия", "США", "Финляндия", "Великобритания", "Сингапур", "Япония"],
                      amountsUsd: nil, months: [1, 3], bundleLabel: nil),
-        StoreProduct(id: "vectra_card", title: "Карта Vectra Pay", subtitle: "Для оплаты Claude, ChatGPT и Cursor",
+        StoreProduct(id: "vectra_card", kind: nil, title: "Карта Vectra Pay", subtitle: "Для оплаты Claude, ChatGPT и Cursor",
+                     description: nil, icon: nil, badge: nil,
                      available: false, priceLabel: nil, pricesRub: nil, countries: nil, amountsUsd: [20, 100, 200], months: nil, bundleLabel: nil),
-        StoreProduct(id: "claude_account", title: "Аккаунт Claude", subtitle: "Верифицированный · можно сразу с IP",
+        StoreProduct(id: "claude_account", kind: nil, title: "Аккаунт Claude", subtitle: "Верифицированный · можно сразу с IP",
+                     description: nil, icon: nil, badge: nil,
                      available: false, priceLabel: nil, pricesRub: nil, countries: nil, amountsUsd: nil, months: nil, bundleLabel: "Добавить личный IP")
     ]
+
+    var partnerProducts: [StoreProduct] {
+        products.filter { $0.isPartnerSlot }
+    }
     @Published var purchases: [StorePurchased] = []
     @Published var auth: StoreVectraAuth? = nil
     @Published var authBusy = false
@@ -984,6 +999,31 @@ struct StoreView: View {
                 }
                 .vectraAppear(index: 1, trigger: screenKey)
 
+                if !store.partnerProducts.isEmpty {
+                    VectraCard(padding: 8) {
+                        VectraSectionLabel("Партнёрские сервисы")
+                            .padding(.horizontal, 6)
+                            .padding(.top, 4)
+                            .padding(.bottom, 6)
+                        VStack(spacing: 4) {
+                            ForEach(Array(store.partnerProducts.enumerated()), id: \.element.id) { idx, prod in
+                                if idx > 0 { VectraDivider(verticalPadding: 1) }
+                                storeRow(
+                                    icon: partnerSymbol(prod.icon),
+                                    tint: VectraTheme.tealLight,
+                                    bgTint: VectraTheme.teal,
+                                    title: prod.title,
+                                    subtitle: prod.subtitle,
+                                    trailing: prod.priceLabel ?? (prod.available ? "" : "Скоро")
+                                ) {
+                                    store.screen = prod.id
+                                }
+                            }
+                        }
+                    }
+                    .vectraAppear(index: 2, trigger: screenKey)
+                }
+
                 VectraCard(padding: 8) {
                     storeRow(icon: "checkmark.seal.fill", tint: VectraTheme.tealLight, bgTint: VectraTheme.teal, title: "Мои покупки",
                              subtitle: store.auth != nil ? "Синхронизированы с Vectra ID" : "Карты, аккаунты и прокси",
@@ -991,7 +1031,7 @@ struct StoreView: View {
                         store.screen = "purchases"
                     }
                 }
-                .vectraAppear(index: 2, trigger: screenKey)
+                .vectraAppear(index: store.partnerProducts.isEmpty ? 2 : 3, trigger: screenKey)
             } else if store.screen == "proxy" {
                 let prod = store.product("proxy")
                 let allCountries = prod?.countries ?? ["Нидерланды", "Германия", "США", "Финляндия", "Великобритания", "Сингапур", "Япония"]
@@ -1210,6 +1250,33 @@ struct StoreView: View {
                 }
                 .vectraAppear(index: 2, trigger: screenKey)
                 Text("Логин, пароль и почта сохранятся в «Мои покупки» (или на почте заказа при оплате через Plati).")
+                    .font(VectraTheme.ui(11, weight: .regular))
+                    .foregroundStyle(VectraTheme.textMuted)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else if let current = store.screen, current.hasPrefix("partner:"),
+                      let prod = store.product(current) {
+                let priceHint = store.priceLabel(for: prod.id, variantKey: "base").map { " · \($0)" } ?? ""
+                VectraCard(tone: VectraTheme.teal, padding: 12) {
+                    HStack(spacing: 10) {
+                        VectraIconWell(symbol: partnerSymbol(prod.icon), tint: VectraTheme.tealLight, backgroundTint: VectraTheme.teal, size: 34)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(prod.title)
+                                .font(VectraTheme.ui(15, weight: .bold))
+                                .foregroundStyle(VectraTheme.textStrong)
+                            Text((prod.description?.isEmpty == false ? prod.description! : prod.subtitle))
+                                .font(VectraTheme.ui(11.5, weight: .regular))
+                                .foregroundStyle(VectraTheme.textMuted)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                }
+                .vectraAppear(index: 0, trigger: screenKey)
+                orderButton(available: prod.available,
+                            title: prod.available ? "Перейти к оплате\(priceHint)" : "Временно недоступно") {
+                    store.createOrder(["productId": prod.id])
+                }
+                .vectraAppear(index: 1, trigger: screenKey)
+                Text("Оплата проходит через партнёра Digiseller (СБП). Данные и инструкция придут на почту заказа.")
                     .font(VectraTheme.ui(11, weight: .regular))
                     .foregroundStyle(VectraTheme.textMuted)
                     .fixedSize(horizontal: false, vertical: true)
@@ -1627,6 +1694,18 @@ struct StoreView: View {
                     .foregroundStyle(VectraTheme.textMuted)
                     .fixedSize(horizontal: false, vertical: true)
             }
+        }
+    }
+
+    private func partnerSymbol(_ icon: String?) -> String {
+        switch (icon ?? "").lowercased() {
+        case "shield", "verify", "kyc": return "checkmark.shield.fill"
+        case "sparkles", "claude": return "sparkles"
+        case "globe", "proxy": return "globe"
+        case "card": return "creditcard.fill"
+        case "key": return "key.fill"
+        case "bolt": return "bolt.fill"
+        default: return "checkmark.seal.fill"
         }
     }
 

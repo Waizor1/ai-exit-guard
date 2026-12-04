@@ -223,12 +223,113 @@ sealed class GuardWindow : Form {
         }catch{}
         return false;
     }
+    DateTime lastReadingAt=DateTime.MinValue;
+    string ComputeProxyHealth(long now){
+        if(!relayReady || leases==null || leases.Count==0)return "ok";
+        bool sawAuth=false, sawRep=false;
+        int reached=0, failed=0;
+        for(int i=0;i<3;i++){
+            Reading r=null;
+            if(!leases.TryGetValue(names[i+1],out r) || r==null)continue;
+            string reason=r.Reason??"";
+            string detail=r.Detail??"";
+            if(reason=="Общий прокси на паузе.")continue;
+            if(reason.Contains("логин или пароль") || detail.Contains("логин или пароль") || detail.Contains("авторизации SOCKS")){
+                sawAuth=true;
+            }else if(!String.IsNullOrEmpty(r.IP) || r.Until>now){
+                reached++;
+                if(r.Until<=now && !r.HighRisk && (reason.Contains("репутации") || reason.Contains("IP123") || reason.Contains("оценки риска") || detail.StartsWith("IP123:",StringComparison.Ordinal))){
+                    sawRep=true;
+                }
+            }else if(!String.IsNullOrEmpty(reason)){
+                failed++;
+            }
+        }
+        if(sawAuth)return "authError";
+        if(failed>0 && reached==0)return "unreachable";
+        if(failed>0 && reached>0)return "degraded";
+        if(sawRep && reached>0)return "reputationOnly";
+        return "ok";
+    }
+    List<string> CollectProxyExclusionIps(){
+        var result=new List<string>();
+        var seen=new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        Action<string> add=delegate(string raw){
+            string clean=(raw??"").Trim().Trim('[',']');
+            if(String.IsNullOrEmpty(clean))return;
+            string lower=clean.ToLowerInvariant();
+            if(lower=="localhost" || lower.StartsWith("127.",StringComparison.Ordinal) || lower=="::1")return;
+            if(seen.Add(lower))result.Add(clean);
+        };
+        for(int i=0;i<4;i++){
+            string hp=ExtractHostPort((urls[i].Text??"").Trim());
+            if(!String.IsNullOrEmpty(hp)){
+                int colon=hp.LastIndexOf(':');
+                add(colon>0?hp.Substring(0,colon):hp);
+            }
+            add(pins[i]);
+        }
+        return result;
+    }
+    List<Dictionary<string,string>> BuildDiagnosticChain(long now,string health,bool vpnActive){
+        var steps=new List<Dictionary<string,string>>();
+        steps.Add(new Dictionary<string,string>{
+            {"id","route"},{"title","Маршрут к прокси"},
+            {"detail",vpnActive?"Активен VPN (возможен двойной хоп) — добавьте IP прокси в исключения":"Напрямую"},
+            {"state",vpnActive?"warn":"ok"}
+        });
+        string proxyDetail="Отвечает";
+        string proxyState="ok";
+        if(!relayReady){proxyDetail="Релей не запущен";proxyState="bad";}
+        else if(health=="authError"){proxyDetail="Не подошёл логин или пароль";proxyState="bad";}
+        else if(health=="unreachable"){proxyDetail="Не ответил (тайм-аут)";proxyState="bad";}
+        else if(health=="degraded"){proxyDetail="Отвечает с обрывами";proxyState="warn";}
+        else if(leases==null || leases.Count==0){proxyDetail="Ещё не проверялся";proxyState="neutral";}
+        else{
+            string firstIp="";
+            foreach(var kv in leases){if(kv.Value!=null && !String.IsNullOrEmpty(kv.Value.IP)){firstIp=kv.Value.IP;break;}}
+            if(!String.IsNullOrEmpty(firstIp))proxyDetail="Отвечает ("+firstIp+")";
+        }
+        steps.Add(new Dictionary<string,string>{{"id","proxy"},{"title","Связь с прокси"},{"detail",proxyDetail},{"state",proxyState}});
+
+        var okList=new List<string>();
+        var failList=new List<string>();
+        bool anyRepIssue=false, anyHighRisk=false;
+        if(leases!=null){
+            for(int i=0;i<3;i++){
+                string svcName=names[i+1];
+                Reading r=null;
+                if(!leases.TryGetValue(svcName,out r) || r==null)continue;
+                if(!String.IsNullOrEmpty(r.IP) || r.Until>now){
+                    okList.Add(svcName);
+                    if(r.HighRisk && r.Until<=now)anyHighRisk=true;
+                    else if(r.Until<=now && ((r.Reason??"").Contains("репутации") || (r.Reason??"").Contains("IP123") || (r.Detail??"").StartsWith("IP123:",StringComparison.Ordinal)))anyRepIssue=true;
+                }else if(!String.IsNullOrEmpty(r.Reason) && r.Reason!="Общий прокси на паузе."){
+                    failList.Add(svcName);
+                }
+            }
+        }
+        string svcDetail="Нет свежей проверки", svcState="neutral";
+        if(failList.Count==0 && okList.Count>0){svcDetail="Все сервисы отвечают";svcState="ok";}
+        else if(failList.Count>0 && okList.Count>0){svcDetail="Ответили: "+String.Join(", ",okList.ToArray())+" · Сбой: "+String.Join(", ",failList.ToArray());svcState="warn";}
+        else if(failList.Count>0){svcDetail="Не ответили через прокси";svcState="bad";}
+        steps.Add(new Dictionary<string,string>{{"id","services"},{"title","Сервисы ИИ"},{"detail",svcDetail},{"state",svcState}});
+
+        string repDetail="Не проверена (нет ответа прокси)", repState="neutral";
+        if(okList.Count>0){
+            if(anyHighRisk){repDetail="Отмечен высокий риск IP";repState="bad";}
+            else if(anyRepIssue){repDetail="Сервис оценки временно не ответил — ИИ работают";repState="warn";}
+            else{repDetail="Подтверждена";repState="ok";}
+        }
+        steps.Add(new Dictionary<string,string>{{"id","reputation"},{"title","Оценка репутации"},{"detail",repDetail},{"state",repState}});
+        return steps;
+    }
     string FriendlyReason(Reading r){
         if(r==null)return "";
         string reason=r.Reason??"";
         string detail=r.Detail??"";
         if((reason.Contains("Прокси не ответил") || detail.Contains("тайм-аут")) && HasActiveVpn()){
-            return "Прокси не ответил. Возможно, мешает VPN — выключите его на минуту или добавьте прокси в исключения.";
+            return "Прокси не ответил. Возможно, мешает VPN (двойной хоп) — выключите его на минуту или добавьте IP прокси в исключения.";
         }
         return reason;
     }
@@ -1057,6 +1158,9 @@ sealed class GuardWindow : Form {
     void SyncWebUi(bool force){
         if(!webReady || webView==null || webView.IsDisposed || webView.CoreWebView2==null)return;
         try{
+            long nowUnix=(long)(DateTime.UtcNow-new DateTime(1970,1,1,0,0,0,DateTimeKind.Utc)).TotalSeconds;
+            bool vpnActive=HasActiveVpn();
+            string proxyHealth=ComputeProxyHealth(nowUnix);
             bool routing=ProxyOnly && relayReady;
             bool danger=leases!=null && leases.Values.Any(r=>r.HighRisk && r.Until==0);
             bool closed=relay!=null && leases!=null && status.Text.StartsWith("Доступно сервисов: 0 из 3",StringComparison.Ordinal);
@@ -1064,6 +1168,9 @@ sealed class GuardWindow : Form {
             string tone="neutral";
             string icon="shield";
             if(routing && danger){tone="bad";icon="warn";}
+            else if(routing && proxyHealth=="authError"){tone="bad";icon="warn";}
+            else if(routing && (proxyHealth=="unreachable" || proxyHealth=="degraded")){tone="warn";icon="warn";}
+            else if(routing && proxyHealth=="reputationOnly"){tone="ok";icon="check";}
             else if(routing){tone="neutral";icon="globe";}
             else if(relay==null && !retrying){tone="neutral";icon="shield";}
             else if(open){tone="ok";icon="check";}
@@ -1226,6 +1333,10 @@ sealed class GuardWindow : Form {
                 {"commonProxy",commonProxyObj},
                 {"serviceOverrides",overrideList},
                 {"proxyBadge",proxyBadge.Text},
+                {"proxyHealth",proxyHealth},
+                {"vpnActive",vpnActive},
+                {"proxyExclusionIps",CollectProxyExclusionIps()},
+                {"diagnosticChain",BuildDiagnosticChain(nowUnix,proxyHealth,vpnActive)},
                 {"protection",protection.Checked},
                 {"protectionEnabled",protection.Enabled},
                 {"modeHint",modeHint.Text},
@@ -3078,7 +3189,10 @@ sealed class GuardWindow : Form {
     void ShowWindow(){Show();WindowState=FormWindowState.Normal;Activate();}
     void State(string text,bool open){
         if(checkingProxy && (pages.SelectedIndex==1 || !String.IsNullOrEmpty(selectedService)) && relay==null){inputFeedback.Text=text;inputFeedback.Visible=true;}
-        status.Text=text;status.AccessibleDescription=text;proxyBadge.Text=relay==null?"Выключен":relayReady?"Подключён":"Подключаем…";
+        long nowUnix=(long)(DateTime.UtcNow-new DateTime(1970,1,1,0,0,0,DateTimeKind.Utc)).TotalSeconds;
+        string health=ComputeProxyHealth(nowUnix);
+        string liveBadge=health=="authError"?"Ошибка входа":health=="unreachable"?"Нет ответа":health=="degraded"?"Сбой связи":"Подключён";
+        status.Text=text;status.AccessibleDescription=text;proxyBadge.Text=relay==null?"Выключен":relayReady?liveBadge:"Подключаем…";
         verdict.Text=open?"Можно работать":relay==null?"Прокси отключён":leases==null?"Проверяем подключение":"Доступ ограничен";
         bool closed=relay!=null && leases!=null && text.StartsWith("Доступно сервисов: 0 из 3",StringComparison.Ordinal);
         if(closed)verdict.Text="Доступ закрыт";
@@ -3087,7 +3201,12 @@ sealed class GuardWindow : Form {
         summary.BorderColor=relay==null?cardBorder:open?Color.FromArgb(25,112,86):closed?Color.FromArgb(130,42,46):Color.FromArgb(136,88,24);
         if(relay==null)verdict.ForeColor=ink;
         bool routing=ProxyOnly && relayReady;
-        if(routing){verdict.Text="Только прокси";verdict.ForeColor=ink;summary.BackColor=leases==null?card:open?Color.FromArgb(17,39,34):Color.FromArgb(43,32,18);summary.BorderColor=leases==null?cardBorder:open?Color.FromArgb(25,112,86):Color.FromArgb(136,88,24);}
+        if(routing){
+            verdict.Text=health=="authError"?"Ошибка входа в прокси":health=="unreachable"?"Прокси не отвечает":health=="degraded"?"Сбой связи с прокси":health=="reputationOnly"?"Прокси работает":"Только прокси";
+            verdict.ForeColor=(health=="authError")?Color.FromArgb(255,107,107):(health=="unreachable" || health=="degraded")?Color.FromArgb(255,169,77):ink;
+            summary.BackColor=leases==null?card:open?Color.FromArgb(17,39,34):Color.FromArgb(43,32,18);
+            summary.BorderColor=leases==null?cardBorder:open?Color.FromArgb(25,112,86):Color.FromArgb(136,88,24);
+        }
         bool danger=leases!=null && leases.Values.Any(r=>r.HighRisk && r.Until==0);
         if(routing && danger){verdict.Text="Высокий риск";verdict.ForeColor=Color.FromArgb(255,107,107);summary.BackColor=Color.FromArgb(44,21,25);summary.BorderColor=Color.FromArgb(130,42,46);}
         if(retrying && relay==null){verdict.Text="Восстанавливаем соединение";proxyBadge.Text="Переподключение";verdict.ForeColor=Color.FromArgb(255,169,77);}
@@ -3492,7 +3611,7 @@ sealed class GuardWindow : Form {
             relay.Dispose();relay=null;
         }
         if(!smokeMode && !quitting && !IsDisposed)dns.Visible=DomainRulesPresent() && !retrying;
-        connections.Update(null,false);lastResult.Text="Адрес ещё не проверен";relayReady=false;checkAddress.Enabled=true;checkAddress.Text="Проверить адрес";next=null;leases=null;ShowIdle("Выключен");Inputs(true);start.Text="Подключить прокси";State("Откройте настройки, чтобы подключить прокси.",false);
+        connections.Update(null,false);lastReadingAt=DateTime.MinValue;lastResult.Text="Адрес ещё не проверен";relayReady=false;checkAddress.Enabled=true;checkAddress.Text="Проверить адрес";next=null;leases=null;ShowIdle("Выключен");Inputs(true);start.Text="Подключить прокси";State("Откройте настройки, чтобы подключить прокси.",false);
     }
     void RelayEnded(){
         bool recover=relayReady || retrying;
@@ -3553,10 +3672,17 @@ sealed class GuardWindow : Form {
                 }
                 if(line=="CHECKED"){checkAddress.Enabled=true;checkAddress.Text="Проверить адрес";continue;}
                 leases=json.Deserialize<Dictionary<string,Reading>>(line);
+                lastReadingAt=DateTime.UtcNow;
                 lastResult.Text="Результат в "+DateTime.Now.ToString("HH:mm");
                 if(!ProxyOnly){checkAddress.Enabled=relayReady;checkAddress.Text="Проверить адрес";}
             }
-            if(leases!=null) RenderReadings((long)(DateTime.UtcNow-new DateTime(1970,1,1,0,0,0,DateTimeKind.Utc)).TotalSeconds);
+            if(leases!=null){
+                if(ProxyOnly && lastReadingAt!=DateTime.MinValue && (DateTime.UtcNow-lastReadingAt).TotalSeconds>180){
+                    string staleText="Устарело · в "+lastReadingAt.ToLocalTime().ToString("HH:mm");
+                    if(lastResult.Text!=staleText)lastResult.Text=staleText;
+                }
+                RenderReadings((long)(DateTime.UtcNow-new DateTime(1970,1,1,0,0,0,DateTimeKind.Utc)).TotalSeconds);
+            }
         }catch{RelayEnded();}
     }
     void RenderReadings(long now){

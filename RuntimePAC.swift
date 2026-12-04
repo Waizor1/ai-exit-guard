@@ -14,6 +14,97 @@ enum RuntimePAC {
         let name=primaryInterface()
         return name.hasPrefix("utun") || name.hasPrefix("ppp") || name.hasPrefix("ipsec")
     }
+    static func activeVPNLabel()->String {
+        guard hasActiveVPN() else { return "" }
+        return isTunnelPrimary() ? "Happ VPN" : "VPN"
+    }
+    private static let routeLock = NSLock()
+    private static var routeCache = [String: (iface: String, checkedAt: Date)]()
+    private static var routeInFlight = Set<String>()
+    private static let routeCacheTTL: TimeInterval = 8
+
+    static func isHostViaVPN(_ host: String) -> Bool {
+        guard hasActiveVPN() else { return false }
+        let clean = host.trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+        guard !clean.isEmpty, clean.count <= 253 else { return false }
+        let lower = clean.lowercased()
+        if lower == "localhost" || lower.hasPrefix("127.") || lower == "::1" { return false }
+        guard clean.unicodeScalars.allSatisfy({
+            ($0.value >= 48 && $0.value <= 57) || ($0.value >= 65 && $0.value <= 90) ||
+            ($0.value >= 97 && $0.value <= 122) || $0 == "." || $0 == "-" || $0 == ":"
+        }) else { return false }
+
+        let now = Date()
+        routeLock.lock()
+        let entry = routeCache[lower]
+        let fresh = entry.map { now.timeIntervalSince($0.checkedAt) < routeCacheTTL } ?? false
+        let shouldRefresh = !fresh && !routeInFlight.contains(lower)
+        if shouldRefresh { routeInFlight.insert(lower) }
+        routeLock.unlock()
+
+        if shouldRefresh {
+            let queryHost = clean
+            let queryKey = lower
+            DispatchQueue.global(qos: .utility).async {
+                let iface = queryRouteInterface(for: queryHost)
+                routeLock.lock()
+                routeCache[queryKey] = (iface, Date())
+                routeInFlight.remove(queryKey)
+                routeLock.unlock()
+            }
+        }
+        guard let iface = entry?.iface, !iface.isEmpty else {
+            return true
+        }
+        return iface.hasPrefix("utun") || iface.hasPrefix("ppp") || iface.hasPrefix("ipsec")
+    }
+
+    private static func queryRouteInterface(for host: String) -> String {
+        let p = Process(), out = Pipe()
+        p.executableURL = URL(fileURLWithPath: "/sbin/route")
+        p.arguments = ["-n", "get", host]
+        p.standardOutput = out
+        p.standardError = FileHandle.nullDevice
+        let done = DispatchSemaphore(value: 0)
+        p.terminationHandler = { _ in done.signal() }
+        guard (try? p.run()) != nil else { return "" }
+        let readGroup = DispatchGroup()
+        let dataLock = NSLock()
+        var collected = Data()
+        readGroup.enter()
+        DispatchQueue.global(qos: .utility).async {
+            let chunk = out.fileHandleForReading.readDataToEndOfFile()
+            try? out.fileHandleForReading.close()
+            dataLock.lock()
+            collected = chunk
+            dataLock.unlock()
+            readGroup.leave()
+        }
+        var timedOut = false
+        if done.wait(timeout: .now() + 2) == .timedOut {
+            timedOut = true
+            if p.isRunning {
+                p.terminate()
+                if done.wait(timeout: .now() + 1) == .timedOut && p.isRunning {
+                    Darwin.kill(p.processIdentifier, SIGKILL)
+                    _ = done.wait(timeout: .now() + 1)
+                }
+            }
+        }
+        _ = readGroup.wait(timeout: .now() + 1)
+        guard !timedOut else { return "" }
+        dataLock.lock()
+        let text = String(data: collected, encoding: .utf8) ?? ""
+        dataLock.unlock()
+        for line in text.split(separator: "\n") {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.hasPrefix("interface:") {
+                return trimmed.dropFirst("interface:".count).trimmingCharacters(in: .whitespaces)
+            }
+        }
+        return ""
+    }
     private static let cacheLock = NSLock()
     private static var cachedTunnelPrimary = false
     private static var cachedTunnelInterface = ""

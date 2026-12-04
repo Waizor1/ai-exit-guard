@@ -74,6 +74,21 @@ pub struct CyberYozhConfig {
     pub api_key: String,
 }
 
+#[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
+pub struct DigisellerPartnerSlotConfig {
+    pub id: String,
+    pub title: String,
+    pub subtitle: String,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub icon: Option<String>,
+    #[serde(default)]
+    pub badge: Option<String>,
+    #[serde(default)]
+    pub product_ids: Vec<i64>,
+}
+
 #[derive(Debug, Clone)]
 pub struct DigisellerConfig {
     pub base_url: String,
@@ -82,6 +97,7 @@ pub struct DigisellerConfig {
     pub api_key: Option<String>,
     pub kyc_product_ids: Vec<i64>,
     pub proxy_product_map: std::collections::HashMap<i64, u32>,
+    pub partner_slots: Vec<DigisellerPartnerSlotConfig>,
 }
 
 #[derive(Debug, Clone)]
@@ -206,10 +222,11 @@ impl Config {
             api_key,
         });
 
-        let digiseller = env_opt("DIGISELLER_SELLER_ID")
+        let digiseller = match env_opt("DIGISELLER_SELLER_ID")
             .and_then(|s| s.parse::<i64>().ok())
             .filter(|&id| id > 0)
-            .map(|seller_id| {
+        {
+            Some(seller_id) => {
                 let raw_kyc = env_str(
                     "DIGISELLER_KYC_PRODUCT_IDS",
                     "6466694,6383208",
@@ -233,7 +250,11 @@ impl Config {
                         }
                     }
                 }
-                DigisellerConfig {
+                let partner_slots = match env_opt("DIGISELLER_PARTNER_SLOTS") {
+                    Some(raw) => parse_partner_slots(&raw)?,
+                    None => Vec::new(),
+                };
+                Some(DigisellerConfig {
                     base_url: env_str("DIGISELLER_BASE_URL", "https://api.digiseller.com")
                         .trim_end_matches('/')
                         .to_string(),
@@ -245,8 +266,11 @@ impl Config {
                     api_key: env_opt("DIGISELLER_API_KEY"),
                     kyc_product_ids,
                     proxy_product_map,
-                }
-            });
+                    partner_slots,
+                })
+            }
+            None => None,
+        };
 
         let darkstore = env_opt("DARKSTORE_API_KEY").map(|api_key| DarkStoreConfig {
             base_url: env_str("DARKSTORE_BASE_URL", "https://darkstore.bz")
@@ -476,5 +500,73 @@ fn env_f64(key: &str, default: f64) -> Result<f64> {
     match env_opt(key) {
         Some(v) => v.parse::<f64>().with_context(|| format!("invalid {key}")),
         None => Ok(default),
+    }
+}
+
+pub fn parse_partner_slots(raw: &str) -> Result<Vec<DigisellerPartnerSlotConfig>> {
+    let parsed: Vec<DigisellerPartnerSlotConfig> =
+        serde_json::from_str(raw).context("invalid DIGISELLER_PARTNER_SLOTS JSON array")?;
+    let mut out = Vec::with_capacity(parsed.len());
+    let mut seen = HashSet::new();
+    for mut slot in parsed {
+        let slug = slot.id.trim().strip_prefix("partner:").unwrap_or(slot.id.trim());
+        if slug.is_empty()
+            || slug.len() > 40
+            || !slug
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        {
+            bail!("invalid partner slot id: {:?}", slot.id);
+        }
+        let full_id = format!("partner:{slug}");
+        if !seen.insert(full_id.clone()) {
+            bail!("duplicate partner slot id: {full_id}");
+        }
+        let title = slot.title.trim().to_string();
+        if title.is_empty() {
+            bail!("partner slot {full_id} missing title");
+        }
+        let subtitle = slot.subtitle.trim().to_string();
+        slot.id = full_id;
+        slot.title = title;
+        slot.subtitle = subtitle;
+        slot.description = slot
+            .description
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        slot.icon = slot
+            .icon
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+        slot.badge = slot
+            .badge
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        slot.product_ids.retain(|&id| id > 0);
+        if slot.product_ids.is_empty() {
+            bail!("partner slot {} must list at least one positive product_id", slot.id);
+        }
+        out.push(slot);
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_partner_slots_normalizes_and_validates() {
+        let raw = r#"[
+            {"id":"claude_verify","title":"Верификация Claude","subtitle":"Через партнёра · СБП","icon":"shield","product_ids":[6466694, 0, -5, 6383208]},
+            {"id":"partner:claude_pro","title":"Claude Pro","subtitle":"KYC + 1 мес Pro","product_ids":[6264614]}
+        ]"#;
+        let slots = parse_partner_slots(raw).unwrap();
+        assert_eq!(slots.len(), 2);
+        assert_eq!(slots[0].id, "partner:claude_verify");
+        assert_eq!(slots[0].product_ids, vec![6466694, 6383208]);
+        assert_eq!(slots[1].id, "partner:claude_pro");
+        assert!(parse_partner_slots(r#"[{"id":"bad id!","title":"X","subtitle":"Y","product_ids":[1]}]"#).is_err());
+        assert!(parse_partner_slots(r#"[{"id":"dup","title":"X","subtitle":"Y","product_ids":[1]},{"id":"partner:dup","title":"Z","subtitle":"Y","product_ids":[2]}]"#).is_err());
     }
 }

@@ -109,6 +109,23 @@ pub async fn redirect_partner(
         .unwrap_or_default();
     let failpage = format!("{}?failed=1", state.cfg.checkout_url(&order.order_id));
 
+    let (page_title, page_desc) = match digi.partner_slot(&order.product_id) {
+        Some(slot) => (
+            format!("Переход к оплате · {}", slot.title),
+            format!(
+                "{}. Если переадресация не сработала, нажмите кнопку ниже.",
+                slot.description
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&slot.subtitle)
+            ),
+        ),
+        None => (
+            "Переход к оплате Claude KYC · Vectra".to_string(),
+            "Аккаунт Claude (паспортный KYC) с мгновенной выдачей. Если переадресация не сработала, нажмите кнопку ниже.".to_string(),
+        ),
+    };
+
     let html = format!(
         r#"<!doctype html>
 <html lang="ru">
@@ -116,7 +133,7 @@ pub async fn redirect_partner(
 <meta charset="utf-8">
 <meta name="referrer" content="unsafe-url">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Переход к оплате Claude KYC · Vectra</title>
+<title>{page_title_esc}</title>
 <style>
 body{{margin:0;min-height:100vh;background:#0b0e14;color:#e2e8f0;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;display:grid;place-items:center;padding:20px}}
 .card{{max-width:420px;width:100%;background:#131823;border:1px solid rgba(255,255,255,.08);border-radius:16px;padding:24px;text-align:center}}
@@ -126,7 +143,7 @@ body{{margin:0;min-height:100vh;background:#0b0e14;color:#e2e8f0;font-family:-ap
 <body>
 <div class="card">
   <h2 style="margin:0 0 8px">Переходим к оплате…</h2>
-  <p style="color:#94a3b8;font-size:13.5px;margin:0">Аккаунт Claude (паспортный KYC) с мгновенной выдачей. Если переадресация не сработала, нажмите кнопку ниже.</p>
+  <p style="color:#94a3b8;font-size:13.5px;margin:0">{page_desc_esc}</p>
   <form id="digi" action="{form_url}" method="post">
     <input type="hidden" name="id_d" value="{pid}" />
     {id_po_input}
@@ -140,6 +157,8 @@ body{{margin:0;min-height:100vh;background:#0b0e14;color:#e2e8f0;font-family:-ap
 <script>document.getElementById('digi').submit();</script>
 </body>
 </html>"#,
+        page_title_esc = esc_html(&page_title),
+        page_desc_esc = esc_html(&page_desc),
         form_url = esc_html(digi.payment_form_url()),
         agent = digi.seller_id(),
         failpage_esc = esc_html(&failpage),
