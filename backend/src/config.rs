@@ -126,6 +126,8 @@ pub struct TreasuryConfig {
     pub topup_chunk_usd: f64,
     pub daily_cap_usd: f64,
     pub cooldown_secs: i64,
+    pub steer_to_platega: bool,
+    pub payout_priority: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -140,6 +142,9 @@ pub struct AntilopayConfig {
     pub product_name: String,
     pub fallback_email: String,
     pub gateway_cost_pct: f64,
+    pub payout_private_key: Option<String>,
+    pub payout_fee_pct: f64,
+    pub payout_fee_fixed_rub: f64,
 }
 
 #[derive(Debug, Clone)]
@@ -153,6 +158,9 @@ pub struct PlategaConfig {
     pub payout_kid: Option<String>,
     pub payout_secret: Option<String>,
     pub payout_wallet_id: Option<String>,
+    pub payout_network: String,
+    pub payout_fee_usdt: f64,
+    pub payout_free_threshold_usdt: f64,
 }
 
 #[derive(Debug, Clone)]
@@ -163,6 +171,10 @@ pub struct RollyPayConfig {
     pub terminal_id: Option<String>,
     pub min_charge_rub: i64,
     pub gateway_cost_pct: f64,
+    pub payout_enabled: bool,
+    pub payout_base_url: String,
+    pub payout_network: String,
+    pub payout_fee_usdt: f64,
 }
 
 impl Config {
@@ -299,12 +311,35 @@ impl Config {
             _ => None,
         };
 
+        let raw_priority = env_str(
+            "GUARD_TREASURY_PAYOUT_PRIORITY",
+            "rollypay,antilopay,platega",
+        );
+        let mut payout_priority = Vec::new();
+        for tok in raw_priority.split(',') {
+            let p = tok.trim().to_ascii_lowercase();
+            if matches!(p.as_str(), "rollypay" | "antilopay" | "platega")
+                && !payout_priority.contains(&p)
+            {
+                payout_priority.push(p);
+            }
+        }
+        if payout_priority.is_empty() {
+            payout_priority = vec![
+                "rollypay".to_string(),
+                "antilopay".to_string(),
+                "platega".to_string(),
+            ];
+        }
+
         let treasury = TreasuryConfig {
             enabled: env_bool("GUARD_TREASURY_ENABLED", true),
             low_watermark_usd: env_f64("GUARD_TREASURY_LOW_WATERMARK_USD", 100.0)?,
-            topup_chunk_usd: env_f64("GUARD_TREASURY_TOPUP_CHUNK_USD", 120.0)?,
-            daily_cap_usd: env_f64("GUARD_TREASURY_DAILY_CAP_USD", 600.0)?,
+            topup_chunk_usd: env_f64("GUARD_TREASURY_TOPUP_CHUNK_USD", 300.0)?,
+            daily_cap_usd: env_f64("GUARD_TREASURY_DAILY_CAP_USD", 1000.0)?,
             cooldown_secs: env_i64("GUARD_TREASURY_COOLDOWN_SECS", 7200)?,
+            steer_to_platega: env_bool("GUARD_TREASURY_STEER_TO_PLATEGA", false),
+            payout_priority,
         };
 
         let antilopay = if env_bool("GUARD_ANTILOPAY_ENABLED", true) {
@@ -343,8 +378,11 @@ impl Config {
                             "ANTILOPAY_FALLBACK_EMAIL",
                             "noemail@vectra-pro.net",
                         ),
-                        // Buyer pays 2.7% on top; merchant receives 100% of retail in RUB.
-                        gateway_cost_pct: env_f64("ANTILOPAY_GATEWAY_COST_PCT", 0.0)?,
+                        // Buyer pays 2.7% acquiring on top, while TRON USDT payout costs 4% + 300 RUB.
+                        gateway_cost_pct: env_f64("ANTILOPAY_GATEWAY_COST_PCT", 4.5)?,
+                        payout_private_key: env_opt("ANTILOPAY_PAYOUT_PRIVATE_KEY"),
+                        payout_fee_pct: env_f64("ANTILOPAY_PAYOUT_FEE_PCT", 4.0)?,
+                        payout_fee_fixed_rub: env_f64("ANTILOPAY_PAYOUT_FEE_FIXED_RUB", 300.0)?,
                     })
                 }
                 _ => None,
@@ -364,11 +402,17 @@ impl Config {
                     payment_method: env_opt("PLATEGA_PAYMENT_METHOD")
                         .and_then(|v| v.parse::<i32>().ok()),
                     min_charge_rub: env_i64("PLATEGA_MIN_CHARGE_RUB", 100)?,
-                    // Measured all-in fee + FX spread vs Rapira (~6.5%), conservative default 8%.
-                    gateway_cost_pct: env_f64("PLATEGA_GATEWAY_COST_PCT", 8.0)?,
+                    // Measured 4.5% merchant fee + ~1.96% FX spread vs Rapira (~6.4% all-in), 7% safety default.
+                    gateway_cost_pct: env_f64("PLATEGA_GATEWAY_COST_PCT", 7.0)?,
                     payout_kid: env_opt("PLATEGA_PAYOUT_KID"),
                     payout_secret: env_opt("PLATEGA_PAYOUT_SECRET"),
                     payout_wallet_id: env_opt("PLATEGA_PAYOUT_WALLET_ID"),
+                    payout_network: env_str("PLATEGA_PAYOUT_NETWORK", "TRX-TRC20"),
+                    payout_fee_usdt: env_f64("PLATEGA_PAYOUT_FEE_USDT", 3.0)?,
+                    payout_free_threshold_usdt: env_f64(
+                        "PLATEGA_PAYOUT_FREE_THRESHOLD_USDT",
+                        1000.0,
+                    )?,
                 }),
                 _ => None,
             }
@@ -381,17 +425,27 @@ impl Config {
                 env_opt("ROLLYPAY_API_KEY"),
                 env_opt("ROLLYPAY_SIGNING_SECRET"),
             ) {
-                (Some(api_key), Some(signing_secret)) => Some(RollyPayConfig {
-                    base_url: env_str("ROLLYPAY_BASE_URL", "https://rollypay.io")
+                (Some(api_key), Some(signing_secret)) => {
+                    let base_url = env_str("ROLLYPAY_BASE_URL", "https://rollypay.io")
                         .trim_end_matches('/')
-                        .to_string(),
-                    api_key,
-                    signing_secret,
-                    terminal_id: env_opt("ROLLYPAY_TERMINAL_ID"),
-                    min_charge_rub: env_i64("ROLLYPAY_MIN_CHARGE_RUB", 100)?,
-                    // Client-paid commission rail; small buffer for settlement rounding.
-                    gateway_cost_pct: env_f64("ROLLYPAY_GATEWAY_COST_PCT", 1.0)?,
-                }),
+                        .to_string();
+                    let payout_base_url = env_opt("ROLLYPAY_PAYOUT_BASE_URL")
+                        .map(|s| s.trim_end_matches('/').to_string())
+                        .unwrap_or_else(|| base_url.clone());
+                    Some(RollyPayConfig {
+                        base_url,
+                        api_key,
+                        signing_secret,
+                        terminal_id: env_opt("ROLLYPAY_TERMINAL_ID"),
+                        min_charge_rub: env_i64("ROLLYPAY_MIN_CHARGE_RUB", 100)?,
+                        // Verified ~3.68% FX spread on T+1 USDT conversion vs Rapira ask.
+                        gateway_cost_pct: env_f64("ROLLYPAY_GATEWAY_COST_PCT", 4.0)?,
+                        payout_enabled: env_bool("ROLLYPAY_PAYOUT_ENABLED", false),
+                        payout_base_url,
+                        payout_network: env_str("ROLLYPAY_PAYOUT_NETWORK", "TRC-20"),
+                        payout_fee_usdt: env_f64("ROLLYPAY_PAYOUT_FEE_USDT", 3.0)?,
+                    })
+                }
                 _ => None,
             }
         } else {

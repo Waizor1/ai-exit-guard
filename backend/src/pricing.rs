@@ -282,9 +282,15 @@ mod tests {
             treasury: crate::config::TreasuryConfig {
                 enabled: false,
                 low_watermark_usd: 100.0,
-                topup_chunk_usd: 120.0,
-                daily_cap_usd: 600.0,
+                topup_chunk_usd: 300.0,
+                daily_cap_usd: 1000.0,
                 cooldown_secs: 7200,
+                steer_to_platega: false,
+                payout_priority: vec![
+                    "rollypay".into(),
+                    "antilopay".into(),
+                    "platega".into(),
+                ],
             },
             supplier_low_balance_usd: 25.0,
             antilopay: None,

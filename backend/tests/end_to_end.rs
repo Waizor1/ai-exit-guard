@@ -6,17 +6,17 @@ use guard_store::config::{
 };
 use guard_store::{build_state, routes};
 use hmac::{Hmac, Mac};
-use rsa::pkcs1v15::SigningKey;
+use rsa::pkcs1v15::{Signature, SigningKey, VerifyingKey};
 use rsa::pkcs8::{EncodePrivateKey, EncodePublicKey};
-use rsa::signature::{SignatureEncoding, Signer};
+use rsa::signature::{SignatureEncoding, Signer, Verifier};
 use rsa::{RsaPrivateKey, RsaPublicKey};
 use serde_json::{json, Value};
 use sha2::Sha256;
 use std::collections::HashSet;
 use tempfile::TempDir;
 use tower::ServiceExt;
-use wiremock::matchers::{header, method, path};
-use wiremock::{Mock, MockServer, ResponseTemplate};
+use wiremock::matchers::{header, method, path, query_param};
+use wiremock::{Match, Mock, MockServer, ResponseTemplate};
 
 async fn send_json(
     app: &axum::Router,
@@ -101,6 +101,12 @@ fn test_config(
             topup_chunk_usd: 120.0,
             daily_cap_usd: 600.0,
             cooldown_secs: 7200,
+            steer_to_platega: false,
+            payout_priority: vec![
+                "rollypay".into(),
+                "antilopay".into(),
+                "platega".into(),
+            ],
         },
         supplier_low_balance_usd: 20.0,
         antilopay: Some(AntilopayConfig {
@@ -114,6 +120,9 @@ fn test_config(
             product_name: "Цифровые услуги Vectra".into(),
             fallback_email: "noemail@vectra-pro.net".into(),
             gateway_cost_pct: 0.0,
+            payout_private_key: None,
+            payout_fee_pct: 4.0,
+            payout_fee_fixed_rub: 300.0,
         }),
         platega: None,
         rollypay: None,
@@ -679,6 +688,9 @@ async fn socks5_protocol_switch_proxy_renewal_and_gateway_failover() {
         payout_kid: None,
         payout_secret: None,
         payout_wallet_id: None,
+        payout_network: "TRX-TRC20".into(),
+        payout_fee_usdt: 3.0,
+        payout_free_threshold_usdt: 1000.0,
     });
 
     let state = build_state(cfg).await.unwrap();
@@ -1009,6 +1021,10 @@ async fn hardening_async_fulfill_recovery_bind_service_pricing_and_security() {
         terminal_id: None,
         min_charge_rub: 100,
         gateway_cost_pct: 1.0,
+        payout_enabled: false,
+        payout_base_url: format!("{}/rp", mock.uri()),
+        payout_network: "TRC-20".into(),
+        payout_fee_usdt: 3.0,
     });
 
     let state = build_state(cfg).await.unwrap();
@@ -1758,6 +1774,9 @@ async fn neon4_security_payments_and_concurrency_hardening() {
         payout_kid: None,
         payout_secret: None,
         payout_wallet_id: None,
+        payout_network: "TRX-TRC20".into(),
+        payout_fee_usdt: 3.0,
+        payout_free_threshold_usdt: 1000.0,
     });
     cfg.rollypay = Some(RollyPayConfig {
         base_url: format!("{}/rp", mock.uri()),
@@ -1766,6 +1785,10 @@ async fn neon4_security_payments_and_concurrency_hardening() {
         terminal_id: None,
         min_charge_rub: 100,
         gateway_cost_pct: 1.0,
+        payout_enabled: false,
+        payout_base_url: format!("{}/rp", mock.uri()),
+        payout_network: "TRC-20".into(),
+        payout_fee_usdt: 3.0,
     });
 
     let state = build_state(cfg).await.unwrap();
@@ -2674,10 +2697,68 @@ async fn autonomous_digiseller_buvei_cards_acquiring_and_treasury() {
         .mount(&mock)
         .await;
 
+    struct PgHmacMatcher {
+        secret: String,
+        expected_kid: String,
+    }
+    impl Match for PgHmacMatcher {
+        fn matches(&self, req: &wiremock::Request) -> bool {
+            let Some(auth) = req.headers.get("authorization").and_then(|v| v.to_str().ok())
+            else {
+                return false;
+            };
+            let Some(idem) = req
+                .headers
+                .get("idempotency-key")
+                .and_then(|v| v.to_str().ok())
+            else {
+                return false;
+            };
+            let Some(rest) = auth.strip_prefix("PG-HMAC ") else {
+                return false;
+            };
+            let (mut kid, mut ts_str, mut sig) = ("", "", "");
+            for part in rest.split(", ") {
+                if let Some(v) = part.strip_prefix("kid=") {
+                    kid = v;
+                } else if let Some(v) = part.strip_prefix("ts=") {
+                    ts_str = v;
+                } else if let Some(v) = part.strip_prefix("sig=") {
+                    sig = v;
+                }
+            }
+            if kid != self.expected_kid || sig.is_empty() {
+                return false;
+            }
+            let Ok(ts) = ts_str.parse::<i64>() else {
+                return false;
+            };
+            let raw_body = std::str::from_utf8(&req.body).unwrap_or("");
+            let expected = guard_store::payments::platega::PlategaClient::compute_payout_hmac(
+                &self.secret,
+                "POST",
+                "/api/v1/payouts/crypto",
+                ts,
+                idem,
+                raw_body,
+            )
+            .unwrap_or_default();
+            sig == expected
+        }
+    }
+
     Mock::given(method("POST"))
         .and(path("/pl/api/v1/payouts/crypto"))
+        .and(PgHmacMatcher {
+            secret: "pk_sec_1".into(),
+            expected_kid: "pk_kid_1".into(),
+        })
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "id": "pg_payout_001"
+            "withdrawalRecordId": "pg_payout_001",
+            "status": "CREATED",
+            "amountUsdtDebited": 123.0,
+            "nativeAmount": 120.0,
+            "providerFee": 3.0
         })))
         .expect(1)
         .mount(&mock)
@@ -2740,6 +2821,9 @@ async fn autonomous_digiseller_buvei_cards_acquiring_and_treasury() {
         payout_kid: Some("pk_kid_1".into()),
         payout_secret: Some("pk_sec_1".into()),
         payout_wallet_id: None,
+        payout_network: "TRX-TRC20".into(),
+        payout_fee_usdt: 3.0,
+        payout_free_threshold_usdt: 1000.0,
     });
     cfg.rollypay = Some(RollyPayConfig {
         base_url: format!("{}/rp", mock.uri()),
@@ -2748,6 +2832,10 @@ async fn autonomous_digiseller_buvei_cards_acquiring_and_treasury() {
         terminal_id: None,
         min_charge_rub: 100,
         gateway_cost_pct: 1.0,
+        payout_enabled: false,
+        payout_base_url: format!("{}/rp", mock.uri()),
+        payout_network: "TRC-20".into(),
+        payout_fee_usdt: 3.0,
     });
     cfg.treasury = TreasuryConfig {
         enabled: true,
@@ -2755,6 +2843,8 @@ async fn autonomous_digiseller_buvei_cards_acquiring_and_treasury() {
         topup_chunk_usd: 120.0,
         daily_cap_usd: 200.0,
         cooldown_secs: 7200,
+        steer_to_platega: true,
+        payout_priority: vec!["platega".into()],
     };
 
     let state = build_state(cfg).await.unwrap();
@@ -3265,5 +3355,308 @@ async fn autonomous_digiseller_buvei_cards_acquiring_and_treasury() {
     let payouts = tr["recent_payouts"].as_array().unwrap();
     assert_eq!(payouts.len(), 1);
     assert_eq!(payouts[0]["platega_tx_id"], "pg_payout_001");
+    assert_eq!(payouts[0]["provider"], "platega");
+    assert!((payouts[0]["fee_usdt"].as_f64().unwrap() - 3.0).abs() < 1e-6);
     assert_eq!(payouts[0]["state"], "succeeded");
+}
+
+#[tokio::test]
+async fn multi_provider_treasury_priority_and_no_unwanted_platega_steering() {
+    use guard_store::config::{BuveiConfig, TreasuryConfig};
+    use guard_store::treasury::reconcile_treasury;
+
+    struct AntilopayPayoutSigMatcher {
+        payout_pub: RsaPublicKey,
+    }
+    impl Match for AntilopayPayoutSigMatcher {
+        fn matches(&self, req: &wiremock::Request) -> bool {
+            let Some(sig_b64) = req.headers.get("x-apay-sign").and_then(|v| v.to_str().ok())
+            else {
+                return false;
+            };
+            let Ok(sig_bytes) = B64.decode(sig_b64.trim()) else {
+                return false;
+            };
+            let Ok(sig) = Signature::try_from(sig_bytes.as_slice()) else {
+                return false;
+            };
+            let vk = VerifyingKey::<Sha256>::new(self.payout_pub.clone());
+            if vk.verify(&req.body, &sig).is_err() {
+                return false;
+            }
+            let Ok(val) = serde_json::from_slice::<Value>(&req.body) else {
+                return false;
+            };
+            val.get("method").and_then(|v| v.as_str()) == Some("CRYPTO_TRON_USDT")
+                && val.get("fee_type").and_then(|v| v.as_str()) == Some("BALANCE")
+                && val.get("account").and_then(|v| v.as_str())
+                    == Some("TTestTreasuryAddress1234567890")
+                && val.get("amount").and_then(|v| v.as_f64()).unwrap_or(0.0) >= 1000.0
+        }
+    }
+
+    struct RollyPayoutBodyMatcher;
+    impl Match for RollyPayoutBodyMatcher {
+        fn matches(&self, req: &wiremock::Request) -> bool {
+            let Ok(val) = serde_json::from_slice::<Value>(&req.body) else {
+                return false;
+            };
+            val.get("amount_usdt").and_then(|v| v.as_str()) == Some("303.00")
+                && val.get("network").and_then(|v| v.as_str()) == Some("TRC-20")
+                && val.get("wallet_address").and_then(|v| v.as_str())
+                    == Some("TTestTreasuryAddress1234567890")
+                && val
+                    .get("idempotency_key")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|s| !s.is_empty())
+        }
+    }
+
+    let mock = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/rapira"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": [{"symbol": "USDT/RUB", "askPrice": 87.55}]
+        })))
+        .mount(&mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/account/balance"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"balance": 100.0})))
+        .mount(&mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/bv/open-api/v1/wallet/balance"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "code": 0,
+            "data": {"available": 5000}
+        })))
+        .mount(&mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/pl/balance/all"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+            {"currency": "USDT", "amount": 50.0, "frozenBalance": 0.0, "available": 50.0}
+        ])))
+        .mount(&mock)
+        .await;
+
+    let mut rng = rand::thread_rng();
+    let priv_key = RsaPrivateKey::new(&mut rng, 2048).unwrap();
+    let pub_key = RsaPublicKey::from(&priv_key);
+    let priv_b64 = B64.encode(priv_key.to_pkcs8_der().unwrap().as_bytes());
+    let pub_b64 = B64.encode(pub_key.to_public_key_der().unwrap().as_bytes());
+
+    let payout_priv = RsaPrivateKey::new(&mut rng, 2048).unwrap();
+    let payout_pub = RsaPublicKey::from(&payout_priv);
+    let payout_priv_b64 = B64.encode(payout_priv.to_pkcs8_der().unwrap().as_bytes());
+
+    // Scenario A: Default steer_to_platega=false NEVER steers SBP traffic onto Platega even when Platega balance is low.
+    let tmp_a = TempDir::new().unwrap();
+    let mut cfg_a = test_config(
+        tmp_a.path().join("no_steer.db").to_str().unwrap(),
+        mock.uri(),
+        format!("{}/ap", mock.uri()),
+        format!("{}/rapira", mock.uri()),
+        priv_b64.clone(),
+        pub_b64.clone(),
+    );
+    cfg_a.buvei = Some(BuveiConfig {
+        base_url: format!("{}/bv/open-api/v1", mock.uri()),
+        api_key: "bv_k".into(),
+        api_secret: "bv_s".into(),
+        bin_id: None,
+        billing_address: "30 N Gould St".into(),
+        deposit_usdt_trc20: Some("TTestTreasuryAddress1234567890".into()),
+        webhook_secret: None,
+    });
+    cfg_a.platega = Some(PlategaConfig {
+        base_url: format!("{}/pl", mock.uri()),
+        merchant_id: "pl_m".into(),
+        secret: "pl_s".into(),
+        payment_method: Some(2),
+        min_charge_rub: 100,
+        gateway_cost_pct: 7.0,
+        payout_kid: Some("pk_kid".into()),
+        payout_secret: Some("pk_sec".into()),
+        payout_wallet_id: None,
+        payout_network: "TRX-TRC20".into(),
+        payout_fee_usdt: 3.0,
+        payout_free_threshold_usdt: 1000.0,
+    });
+    cfg_a.treasury = TreasuryConfig {
+        enabled: true,
+        low_watermark_usd: 100.0,
+        topup_chunk_usd: 300.0,
+        daily_cap_usd: 1000.0,
+        cooldown_secs: 0,
+        steer_to_platega: false,
+        payout_priority: vec!["rollypay".into(), "antilopay".into(), "platega".into()],
+    };
+    let state_a = build_state(cfg_a).await.unwrap();
+    reconcile_treasury(&state_a).await;
+    assert!(!state_a.payments.prefer_platega_for_treasury());
+    assert_eq!(
+        state_a.payments.provider_chain_for_method("sbp", 3000),
+        vec!["antilopay", "platega"]
+    );
+
+    // Scenario B: Priority order rollypay -> antilopay -> platega across live ticks.
+    // Tick 1 uses RollyPay (350 USDT available >= 300 + 3 fee).
+    // Tick 2 sees RollyPay drained to 10 USDT and falls back to Antilopay using separate payout RSA key.
+    Mock::given(method("GET"))
+        .and(path("/rp/api/v1/balance"))
+        .and(query_param("terminal_id", "rp_term_1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "available_usdt": "350.00",
+            "hold_usdt": "0.00",
+            "pending_conversion_rub": "0"
+        })))
+        .up_to_n_times(1)
+        .mount(&mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/rp/api/v1/balance"))
+        .and(query_param("terminal_id", "rp_term_1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "available_usdt": "10.00",
+            "hold_usdt": "0.00",
+            "pending_conversion_rub": "455.00"
+        })))
+        .mount(&mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/rp/api/v1/rate"))
+        .and(query_param("terminal_id", "rp_term_1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "rate": "90.89"
+        })))
+        .mount(&mock)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/rp/api/v1/payouts"))
+        .and(query_param("terminal_id", "rp_term_1"))
+        .and(RollyPayoutBodyMatcher)
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "rp_po_1",
+            "amount_usdt": "303.00",
+            "net_amount_usdt": "300.00",
+            "status": "processing"
+        })))
+        .expect(1)
+        .mount(&mock)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/ap/project/balance"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "code": 0,
+            "rub": {"available": 35000.0, "blocked": 0.0, "withdraw": 0.0}
+        })))
+        .mount(&mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/ap/withdraw/ratio"))
+        .and(header("X-Apay-Secret-Id", "sec_guard"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "code": 0,
+            "USDTRUB": 87.21
+        })))
+        .mount(&mock)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/ap/withdraw/create"))
+        .and(AntilopayPayoutSigMatcher { payout_pub })
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "code": 0,
+            "withdraw_id": "WDAPAY_TEST_1"
+        })))
+        .expect(1)
+        .mount(&mock)
+        .await;
+
+    let tmp_b = TempDir::new().unwrap();
+    let mut cfg_b = test_config(
+        tmp_b.path().join("multi.db").to_str().unwrap(),
+        mock.uri(),
+        format!("{}/ap", mock.uri()),
+        format!("{}/rapira", mock.uri()),
+        priv_b64,
+        pub_b64,
+    );
+    cfg_b.buvei = Some(BuveiConfig {
+        base_url: format!("{}/bv/open-api/v1", mock.uri()),
+        api_key: "bv_k".into(),
+        api_secret: "bv_s".into(),
+        bin_id: None,
+        billing_address: "30 N Gould St".into(),
+        deposit_usdt_trc20: Some("TTestTreasuryAddress1234567890".into()),
+        webhook_secret: None,
+    });
+    cfg_b.antilopay.as_mut().unwrap().payout_private_key = Some(payout_priv_b64);
+    cfg_b.platega = Some(PlategaConfig {
+        base_url: format!("{}/pl", mock.uri()),
+        merchant_id: "pl_m".into(),
+        secret: "pl_s".into(),
+        payment_method: Some(2),
+        min_charge_rub: 100,
+        gateway_cost_pct: 7.0,
+        payout_kid: Some("pk_kid".into()),
+        payout_secret: Some("pk_sec".into()),
+        payout_wallet_id: None,
+        payout_network: "TRX-TRC20".into(),
+        payout_fee_usdt: 3.0,
+        payout_free_threshold_usdt: 1000.0,
+    });
+    cfg_b.rollypay = Some(RollyPayConfig {
+        base_url: format!("{}/rp", mock.uri()),
+        api_key: "rp_k".into(),
+        signing_secret: "rp_whsec".into(),
+        terminal_id: Some("rp_term_1".into()),
+        min_charge_rub: 100,
+        gateway_cost_pct: 4.0,
+        payout_enabled: true,
+        payout_base_url: format!("{}/rp", mock.uri()),
+        payout_network: "TRC-20".into(),
+        payout_fee_usdt: 3.0,
+    });
+    cfg_b.treasury = TreasuryConfig {
+        enabled: true,
+        low_watermark_usd: 100.0,
+        topup_chunk_usd: 300.0,
+        daily_cap_usd: 1000.0,
+        cooldown_secs: 0,
+        steer_to_platega: false,
+        payout_priority: vec!["rollypay".into(), "antilopay".into(), "platega".into()],
+    };
+
+    let state_b = build_state(cfg_b).await.unwrap();
+    let app_b = routes::build_router(state_b.clone());
+
+    reconcile_treasury(&state_b).await;
+    reconcile_treasury(&state_b).await;
+
+    let (st_tr, tr) =
+        send_json(&app_b, "GET", "/v1/guard/admin/treasury", None, Some("adm_secret_token")).await;
+    assert_eq!(st_tr, StatusCode::OK);
+    assert_eq!(tr["steer_to_platega"], false);
+    assert_eq!(tr["topup_chunk_usd"], 300.0);
+    assert_eq!(tr["gateways"]["rollypay"]["available_usdt"], 10.0);
+    assert_eq!(tr["gateways"]["rollypay"]["usdt_rub_rate"], 90.89);
+    assert_eq!(tr["gateways"]["rollypay"]["payout_ready"], true);
+    assert_eq!(tr["gateways"]["antilopay"]["rub_available"], 35000.0);
+    assert_eq!(tr["gateways"]["antilopay"]["usdt_rub_rate"], 87.21);
+    assert_eq!(tr["gateways"]["antilopay"]["payout_ready"], true);
+    assert_eq!(tr["gateways"]["platega"]["available_usdt"], 50.0);
+
+    let payouts = tr["recent_payouts"].as_array().unwrap();
+    assert_eq!(payouts.len(), 2);
+    assert!(payouts
+        .iter()
+        .any(|p| p["provider"] == "rollypay"
+            && p["platega_tx_id"] == "rp_po_1"
+            && (p["fee_usdt"].as_f64().unwrap() - 3.0).abs() < 1e-6));
+    assert!(payouts
+        .iter()
+        .any(|p| p["provider"] == "antilopay" && p["platega_tx_id"] == "WDAPAY_TEST_1"));
 }

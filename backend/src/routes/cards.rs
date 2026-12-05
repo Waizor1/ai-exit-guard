@@ -250,7 +250,7 @@ pub async fn buvei_webhook(
     (StatusCode::OK, Json(json!({"status": "ok"})))
 }
 
-/// Admin endpoint to inspect AutoTreasury state, Platega USDT wallet balance, and payouts.
+/// Admin endpoint to inspect AutoTreasury state, all gateway live balances/rates, and payouts.
 pub async fn admin_treasury_status(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -258,10 +258,113 @@ pub async fn admin_treasury_status(
     if let Err(resp) = check_admin_auth(&state, &headers) {
         return resp;
     }
-    let platega_usdt = match &state.payments.platega {
-        Some(pl) if pl.has_payout_credentials() => pl.get_usdt_balance().await.ok().flatten(),
-        _ => None,
+
+    let pl_fut = async {
+        match &state.payments.platega {
+            Some(pl) => match pl.get_usdt_balance().await {
+                Ok(bal) => (bal, None::<String>),
+                Err(e) => (None, Some(e.to_string())),
+            },
+            None => (None, None),
+        }
     };
+    let rp_bal_fut = async {
+        match &state.payments.rollypay {
+            Some(rp) => rp.get_balance().await,
+            None => Ok(None),
+        }
+    };
+    let rp_rate_fut = async {
+        match &state.payments.rollypay {
+            Some(rp) => rp.get_rate().await,
+            None => Ok(None),
+        }
+    };
+    let ap_bal_fut = async {
+        match &state.payments.antilopay {
+            Some(ap) => Some(ap.get_balance().await),
+            None => None,
+        }
+    };
+    let ap_rate_fut = async {
+        match &state.payments.antilopay {
+            Some(ap) => Some(ap.get_usdt_rub_ratio().await),
+            None => None,
+        }
+    };
+
+    let ((platega_usdt, pl_err), rp_bal_res, rp_rate_res, ap_bal_opt, ap_rate_opt) =
+        tokio::join!(pl_fut, rp_bal_fut, rp_rate_fut, ap_bal_fut, ap_rate_fut);
+
+    let platega_info = state.payments.platega.as_ref().map(|pl| {
+        json!({
+            "enabled": true,
+            "available_usdt": platega_usdt,
+            "error": pl_err,
+            "payout_ready": pl.has_payout_credentials(),
+            "gateway_cost_pct": pl.gateway_cost_pct(),
+            "payout_network": state.cfg.platega.as_ref().map(|c| c.payout_network.as_str()).unwrap_or("TRX-TRC20"),
+            "payout_fee_usdt": pl.payout_fee_usdt(),
+            "payout_free_threshold_usdt": pl.payout_free_threshold_usdt(),
+        })
+    });
+
+    let rollypay_info = state.payments.rollypay.as_ref().map(|rp| {
+        let (bal, err) = match &rp_bal_res {
+            Ok(b) => (b.as_ref(), None),
+            Err(e) => (None, Some(e.to_string())),
+        };
+        let rate = rp_rate_res.as_ref().ok().copied().flatten();
+        json!({
+            "enabled": true,
+            "available_usdt": bal.map(|b| b.available_usdt),
+            "hold_usdt": bal.map(|b| b.hold_usdt),
+            "pending_conversion_rub": bal.map(|b| b.pending_conversion_rub),
+            "usdt_rub_rate": rate,
+            "error": err,
+            "payout_ready": rp.has_payout_credentials(),
+            "payout_enabled": state.cfg.rollypay.as_ref().is_some_and(|c| c.payout_enabled),
+            "gateway_cost_pct": rp.gateway_cost_pct(),
+            "payout_network": state.cfg.rollypay.as_ref().map(|c| c.payout_network.as_str()).unwrap_or("TRC-20"),
+            "payout_fee_usdt": rp.payout_fee_usdt(),
+        })
+    });
+
+    let antilopay_info = state.payments.antilopay.as_ref().map(|ap| {
+        let (bal, bal_err) = match &ap_bal_opt {
+            Some(Ok(b)) => (Some(b), None),
+            Some(Err(e)) => (None, Some(e.to_string())),
+            None => (None, None),
+        };
+        let (rate, rate_err) = match &ap_rate_opt {
+            Some(Ok(r)) => (Some(*r), None),
+            Some(Err(e)) => (None, Some(e.to_string())),
+            None => (None, None),
+        };
+        let approx_usdt_available = match (bal, rate) {
+            (Some(b), Some(r)) if r > 0.0 => {
+                let net_rub = (b.rub_available - ap.payout_fee_fixed_rub()).max(0.0);
+                let usdt = net_rub / (1.0 + ap.payout_fee_pct() / 100.0) / r;
+                Some((usdt * 100.0).floor() / 100.0)
+            }
+            _ => None,
+        };
+        json!({
+            "enabled": true,
+            "rub_available": bal.map(|b| b.rub_available),
+            "rub_blocked": bal.map(|b| b.rub_blocked),
+            "rub_withdraw": bal.map(|b| b.rub_withdraw),
+            "usd_available": bal.and_then(|b| b.usd_available),
+            "usdt_rub_rate": rate,
+            "approx_usdt_available": approx_usdt_available,
+            "error": bal_err.or(rate_err),
+            "payout_ready": ap.has_payout_credentials(),
+            "gateway_cost_pct": ap.gateway_cost_pct(),
+            "payout_fee_pct": ap.payout_fee_pct(),
+            "payout_fee_fixed_rub": ap.payout_fee_fixed_rub(),
+        })
+    });
+
     let buvei_bal = match &state.buvei {
         Some(b) => b.cached_balance_usd().await,
         None => None,
@@ -281,10 +384,19 @@ pub async fn admin_treasury_status(
         Json(json!({
             "enabled": state.cfg.treasury.enabled,
             "prefer_platega_for_treasury": state.payments.prefer_platega_for_treasury(),
+            "steer_to_platega": state.cfg.treasury.steer_to_platega,
+            "topup_chunk_usd": state.cfg.treasury.topup_chunk_usd,
+            "daily_cap_usd": state.cfg.treasury.daily_cap_usd,
+            "payout_priority": state.cfg.treasury.payout_priority,
             "platega_usdt_balance": platega_usdt,
             "buvei_balance_usd": buvei_bal,
             "darkstore_balance_usd": darkstore_snap.as_ref().map(|s| s.balance_usd),
             "darkstore_stock": darkstore_snap.as_ref().map(|s| s.stock),
+            "gateways": {
+                "platega": platega_info,
+                "rollypay": rollypay_info,
+                "antilopay": antilopay_info,
+            },
             "recent_payouts": payouts,
         })),
     )

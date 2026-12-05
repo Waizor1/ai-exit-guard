@@ -192,9 +192,11 @@ pub struct CardEventRow {
 #[derive(Debug, Clone, FromRow, Serialize)]
 pub struct TreasuryPayoutRow {
     pub payout_id: String,
+    pub provider: String,
     pub target_supplier: String,
     pub wallet_masked: String,
     pub amount_usdt: f64,
+    pub fee_usdt: f64,
     pub platega_tx_id: Option<String>,
     pub state: String,
     pub error_text: Option<String>,
@@ -2003,23 +2005,27 @@ impl Db {
     pub async fn insert_treasury_payout(
         &self,
         payout_id: &str,
+        provider: &str,
         target_supplier: &str,
         wallet_masked: &str,
         amount_usdt: f64,
+        fee_usdt: f64,
     ) -> Result<()> {
         let now_str = Utc::now().to_rfc3339();
         sqlx::query(
             r#"
             INSERT INTO treasury_payouts (
-                payout_id, target_supplier, wallet_masked, amount_usdt, state, created_at, updated_at
+                payout_id, provider, target_supplier, wallet_masked, amount_usdt, fee_usdt, state, created_at, updated_at
             )
-            VALUES (?, ?, ?, ?, 'initiated', ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, 'initiated', ?, ?)
             "#,
         )
         .bind(payout_id)
+        .bind(provider)
         .bind(target_supplier)
         .bind(wallet_masked)
         .bind(amount_usdt)
+        .bind(fee_usdt)
         .bind(&now_str)
         .bind(&now_str)
         .execute(&self.pool)
@@ -2031,7 +2037,8 @@ impl Db {
         &self,
         payout_id: &str,
         state: &str,
-        platega_tx_id: Option<&str>,
+        external_tx_id: Option<&str>,
+        fee_usdt: Option<f64>,
         error_text: Option<&str>,
     ) -> Result<()> {
         let now_str = Utc::now().to_rfc3339();
@@ -2040,13 +2047,15 @@ impl Db {
             UPDATE treasury_payouts
             SET state = ?,
                 platega_tx_id = COALESCE(?, platega_tx_id),
+                fee_usdt = COALESCE(?, fee_usdt),
                 error_text = ?,
                 updated_at = ?
             WHERE payout_id = ?
             "#,
         )
         .bind(state)
-        .bind(platega_tx_id)
+        .bind(external_tx_id)
+        .bind(fee_usdt)
         .bind(error_text)
         .bind(&now_str)
         .bind(payout_id)

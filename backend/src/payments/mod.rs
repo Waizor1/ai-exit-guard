@@ -33,18 +33,23 @@ pub struct PaymentStatusResult {
     pub currency: Option<String>,
 }
 
-/// Parse a JSON numeric or string payment amount, rejecting NaN, Inf, zero, and negative values.
-pub fn parse_finite_amount(v: &serde_json::Value) -> Option<f64> {
+fn parse_raw_finite_f64(v: &serde_json::Value) -> Option<f64> {
     let n = match v {
         serde_json::Value::Number(n) => n.as_f64(),
         serde_json::Value::String(s) => s.trim().parse::<f64>().ok(),
         _ => None,
     }?;
-    if n.is_finite() && n > 0.0 {
-        Some(n)
-    } else {
-        None
-    }
+    n.is_finite().then_some(n)
+}
+
+/// Parse a JSON numeric or string payment amount, rejecting NaN, Inf, zero, and negative values.
+pub fn parse_finite_amount(v: &serde_json::Value) -> Option<f64> {
+    parse_raw_finite_f64(v).filter(|n| *n > 0.0)
+}
+
+/// Parse a JSON numeric or string non-negative balance, rate, or fee (`>= 0.0`, finite).
+pub fn parse_non_negative_amount(v: &serde_json::Value) -> Option<f64> {
+    parse_raw_finite_f64(v).filter(|n| *n >= 0.0)
 }
 
 /// Fail-closed validation of reported payment amount and currency (`RUB`).
