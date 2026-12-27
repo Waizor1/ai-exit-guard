@@ -3738,10 +3738,18 @@ sealed class GuardWindow : Form {
         protection.Checked=true;
         string original="127.0.0.1 localhost\r\n";string on=DomainLock.Edit(original,true);
         if(DomainLock.Edit(on,false)!=original || DomainLock.Edit(on,true)!=on || !on.Contains("127.0.0.2 daily-cloudcode-pa.googleapis.com")
-            || !on.Contains("127.0.0.2 flow.google.com\r\n") || !on.Contains("::ffff:127.0.0.2 flow.google.com\r\n"))return 18;
-        string preFlow=on.Replace("::ffff:127.0.0.2 flow.google.com\r\n","").Replace("127.0.0.2 flow.google.com\r\n","");
-        if(!DomainLock.NeedsFlowUpgrade(preFlow) || DomainLock.NeedsFlowUpgrade(on) || DomainLock.Edit(preFlow,true)!=on
-            || DomainLock.NeedsFlowUpgrade(preFlow.Replace("claude.ai","changed.test")))return 18;
+            || DomainLock.NeedsFlowUpgrade(on) || on.Contains(" labs.google\r\n"))return 18;
+        string flowComOnly=on;
+        foreach(string host in new[]{"flow.google.com","flow.google","aisandbox-pa.googleapis.com","enterprise-aisandbox-pa.googleapis.com"}){
+            string v4="127.0.0.2 "+host+"\r\n",v6="::ffff:127.0.0.2 "+host+"\r\n";
+            if(!on.Contains("\r\n"+v4) || !on.Contains("\r\n"+v6))return 18;
+            if(host!="flow.google.com")flowComOnly=flowComOnly.Replace(v6,"").Replace(v4,"");
+        }
+        string preFlow=flowComOnly.Replace("::ffff:127.0.0.2 flow.google.com\r\n","").Replace("127.0.0.2 flow.google.com\r\n","");
+        foreach(string previous in new[]{preFlow,flowComOnly}){
+            if(!DomainLock.NeedsFlowUpgrade(previous) || DomainLock.Edit(previous,true)!=on
+                || DomainLock.NeedsFlowUpgrade(previous.Replace("claude.ai","changed.test")))return 18;
+        }
         if(!Visible || !IsHandleCreated || !tray.Visible || urls.Length!=4 || schemes.Length!=4)return 11;
         foreach(TabPage page in pages.TabPages){
             var labels=page.Controls.Find("ProductVersion",true);

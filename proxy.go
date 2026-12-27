@@ -31,10 +31,14 @@ var claudeDomains = []string{"claude.ai", "claude.com", "anthropic.com", "claude
 var openAIDomains = []string{"openai.com", "chatgpt.com", "oaistatic.com", "oaiusercontent.com", "oaistatsig.com", "openaimerge.com"}
 
 const geminiAPI = "generativelanguage.googleapis.com"
-const googleFlow = "flow.google.com"
+
+var googleFlowHosts = []string{
+	"flow.google.com", "flow.google",
+	"aisandbox-pa.googleapis.com", "enterprise-aisandbox-pa.googleapis.com",
+}
 
 // These destinations are system-wide, but their subdomains are not.
-var exactAIHosts = []string{geminiAPI, googleFlow}
+var exactAIHosts = slices.Concat([]string{geminiAPI}, googleFlowHosts)
 
 var aiDomains = slices.Concat(claudeDomains, openAIDomains, []string{
 	"antigravity.google",

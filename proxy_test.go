@@ -127,16 +127,25 @@ func TestAntigravityRouting(t *testing.T) {
 	}
 }
 
+var expectedFlowHosts = []string{
+	"flow.google.com", "flow.google", "aisandbox-pa.googleapis.com", "enterprise-aisandbox-pa.googleapis.com",
+}
+
 func TestGoogleFlowExactRoute(t *testing.T) {
-	for _, host := range []string{"flow.google.com", "FLOW.Google.Com."} {
-		if !aiHost(host) || !ingressAllowed(host) || serviceForHost(host) != "Antigravity" {
-			t.Errorf("missing Google Flow route for %q", host)
+	for _, name := range expectedFlowHosts {
+		for _, host := range []string{name, strings.ToUpper(name) + "."} {
+			if !aiHost(host) || !ingressAllowed(host) || serviceForHost(host) != "Antigravity" {
+				t.Errorf("missing Google Flow route for %q", host)
+			}
+		}
+		for _, host := range []string{"sub." + name, "not" + name, name + ".example.org"} {
+			if aiHost(host) || ingressAllowed(host) || serviceForHost(host) != "" {
+				t.Errorf("unexpected Google Flow route for %q", host)
+			}
 		}
 	}
-	for _, host := range []string{"sub.flow.google.com", "notflow.google.com", "flow.google.com.example.org", "labs.google", "aisandbox-pa.googleapis.com"} {
-		if aiHost(host) || ingressAllowed(host) || serviceForHost(host) != "" {
-			t.Errorf("unexpected Google Flow route for %q", host)
-		}
+	if aiHost("labs.google") || ingressAllowed("labs.google") || serviceForHost("labs.google") != "" {
+		t.Error("labs.google must stay outside the proxy")
 	}
 }
 
@@ -149,13 +158,16 @@ func TestPACScopesSharedGoogleToItsClient(t *testing.T) {
 			t.Fatal(path, w.Code)
 		}
 		domains, exact, ok := strings.Cut(w.Body.String(), ", exact=")
-		if !ok || strings.Contains(domains, "flow.google.com") || !strings.Contains(exact, `"flow.google.com"`) {
-			t.Fatal("Flow must be an exact PAC destination", path)
+		for _, host := range expectedFlowHosts {
+			quoted := `"` + host + `"`
+			if !ok || strings.Contains(domains, quoted) || !strings.Contains(exact, quoted) {
+				t.Fatal("Flow must be an exact PAC destination", path, host)
+			}
 		}
 		if strings.Contains(w.Body.String(), googleHost) != (path == "/antigravity.pac") {
 			t.Fatal("Google sign-in leaked outside its app", path)
 		}
-		for _, h := range []string{"github.com", "opencode.ai", "models.opencode.ai", "registry.npmjs.org"} {
+		for _, h := range []string{"labs.google", "github.com", "opencode.ai", "models.opencode.ai", "registry.npmjs.org"} {
 			if strings.Contains(w.Body.String(), h) {
 				t.Fatal("non-AI tool captured", h)
 			}

@@ -101,8 +101,13 @@ func TestSystemNameParity(t *testing.T) {
 	for _, m := range names {
 		got = append(got, m[1])
 	}
-	if !slices.Equal(got, mappedHosts) || !slices.Contains(mappedHosts, "flow.google.com") {
+	if !slices.Equal(got, mappedHosts) {
 		t.Fatal("macOS and Windows system routes disagree")
+	}
+	for _, host := range expectedFlowHosts {
+		if !slices.Contains(mappedHosts, host) {
+			t.Fatal("missing system route", host)
+		}
 	}
 }
 
@@ -115,8 +120,11 @@ func TestRuntimePACDomainParity(t *testing.T) {
 	if len(domains) != 2 {
 		t.Fatal("missing supplemental proxy domains")
 	}
-	if !strings.Contains(string(b), "d.add ExceptionsList * *.flow.google.com") {
-		t.Fatal("supplemental proxy must exclude Flow subdomains")
+	exceptions := regexp.MustCompile(`d\.add ExceptionsList \* ([^\\]+)`).FindSubmatch(b)
+	for _, host := range expectedFlowHosts {
+		if len(exceptions) != 2 || !slices.Contains(strings.Fields(string(exceptions[1])), "*."+host) {
+			t.Fatal("supplemental proxy must exclude subdomains of", host)
+		}
 	}
 	got, want := strings.Fields(string(domains[1])), slices.Concat(aiDomains, exactAIHosts)
 	slices.Sort(got)

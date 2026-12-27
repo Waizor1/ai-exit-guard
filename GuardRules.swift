@@ -29,14 +29,19 @@ enum DirectRouteLock {
         "platform.openai.com", "auth.chatgpt.com", "cdn.oaistatic.com",
         "files.oaiusercontent.com", "generativelanguage.googleapis.com"
     ]
-    static let hosts = preFlowHosts + ["flow.google.com"]
+    static let flowComHosts = preFlowHosts + ["flow.google.com"]
+    static let hosts = flowComHosts + [
+        "flow.google", "aisandbox-pa.googleapis.com", "enterprise-aisandbox-pa.googleapis.com"
+    ]
     static let begin = "# BEGIN AI Exit Guard model hosts"
     static let end = "# END AI Exit Guard model hosts"
     static func managedBlock(_ names: [String], ipv6: String = "::ffff:127.0.0.2") -> String {
         ([begin] + names.map { "127.0.0.2 " + $0 } + names.map { ipv6 + " " + $0 } + [end]).joined(separator:"\n") + "\n"
     }
     static let block = managedBlock(hosts)
-    static let previousBlocks = [managedBlock(preFlowHosts), managedBlock(legacyHosts, ipv6: "::1")]
+    static let previousBlocks = [
+        managedBlock(flowComHosts), managedBlock(preFlowHosts), managedBlock(legacyHosts, ipv6: "::1")
+    ]
     enum State { case off, on, needsUpgrade, conflict, unknown }
     static func state(_ data:String) -> State {
         let lines=data.components(separatedBy:"\n")
