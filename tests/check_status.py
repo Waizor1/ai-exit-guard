@@ -490,12 +490,15 @@ precondition(individualOnly.ready && individualOnly.plan?.CommonPaused==true && 
 individualOnly.setCommonPaused(false);waitUntil{!individualOnly.busy}
 precondition(individualOnly.ready && individualOnly.isOpen("Claude"))
 individualOnly.disconnectAll()
-DirectRouteLock.fixtureState = .on
-client.connect("http://127.0.0.1:3128","http")
-waitUntil{!client.busy}
-precondition(client.ready && !client.managesDomains)
-client.disconnect()
-precondition(DirectRouteLock.read() == .on)
+// A pre-existing lock remains user-owned after upgrading it during connect.
+for initial in [DirectRouteLock.State.on, .needsUpgrade] {
+    DirectRouteLock.fixtureState = initial
+    client.connect("http://127.0.0.1:3128","http")
+    waitUntil{!client.busy}
+    precondition(client.ready && !client.managesDomains && DirectRouteLock.read() == .on)
+    client.disconnect()
+    precondition(DirectRouteLock.read() == .on)
+}
 DirectRouteLock.fixtureState = .conflict
 client.connect("http://127.0.0.1:3128","http")
 waitUntil{!client.busy}

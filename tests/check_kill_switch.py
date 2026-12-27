@@ -1,26 +1,43 @@
 """Exercise the exact hosts transaction used by the system helper in a private directory."""
 import concurrent.futures
+import hashlib
+import json
 import os
 import pathlib
-import re
 import subprocess
 import tempfile
 
 root = pathlib.Path(__file__).resolve().parents[1]
-source = (root / 'GuardRules.swift').read_text()
-program = source.split('static let editor = #"""\n', 1)[1].split('\n"""#', 1)[0]
-names = re.findall(r'"([\w.-]+)"', source.split('static let hosts = [', 1)[1].split(']', 1)[0])
-begin, end = (re.search('static let '+k+r' = "(.+)"', source)[1] for k in ('begin','end'))
-block = '\n'.join([begin, *('127.0.0.2 '+h for h in names), *('::ffff:127.0.0.2 '+h for h in names), end, ''])
-assert {'api.anthropic.com','chatgpt.com','api.openai.com','claude.ai'} <= set(names)
 with tempfile.TemporaryDirectory() as directory:
+    folder = pathlib.Path(directory)
+    driver = folder/'main.swift'
+    driver.write_text(r"""
+import Foundation
+let args = DirectRouteLock.editorArguments("upgrade", directory: CommandLine.arguments[1])
+precondition(DirectRouteLock.state(DirectRouteLock.block) == .on)
+for previous in DirectRouteLock.previousBlocks {
+    precondition(DirectRouteLock.state("# custom\n" + previous) == .needsUpgrade)
+    precondition(DirectRouteLock.state(previous + previous) == .conflict)
+    precondition(DirectRouteLock.state(previous.replacingOccurrences(of: "claude.ai", with: "changed.test")) == .conflict)
+}
+FileHandle.standardOutput.write(try! JSONEncoder().encode(args))
+""")
+    subprocess.run(['xcrun','swiftc',root/'GuardRules.swift',driver,'-o',folder/'rules'],check=True)
+    args = json.loads(subprocess.check_output([folder/'rules',directory]))
+    assert args[2:5] == ['--', directory, 'upgrade']
+    block, pre_flow, legacy = args[5:]
+    # Exact output of DirectRouteLock.block from 582f833, before Flow was introduced.
+    assert hashlib.sha256(pre_flow.encode()).hexdigest() == 'c092af287772be3da1ac0175f46a7f57c6d7bd8799b508ca0defcdc6a36bc9d7'
+    begin = block.splitlines()[0]
+    for ip in ('127.0.0.2', '::ffff:127.0.0.2'):
+        assert block.splitlines().count(ip+' flow.google.com') == 1
+    assert '::1 claude.ai' in legacy
     hosts = pathlib.Path(directory)/'hosts'
     original = b'127.0.0.1 localhost\n# custom\n192.0.2.17 example.test\n'
     hosts.write_bytes(original)
     hosts.chmod(0o640)
-    legacy = begin + '\n127.0.0.2 legacy.test\n' + end + '\n'
     def change(mode):
-        return subprocess.run(['/usr/bin/perl','-e',program,'--',directory,mode,block,legacy],capture_output=True)
+        return subprocess.run(['/usr/bin/perl',*args[:4],mode,*args[5:]],capture_output=True)
     def applied(mode):
         result = change(mode)
         assert result.returncode == 0, result.stderr
@@ -33,15 +50,23 @@ with tempfile.TemporaryDirectory() as directory:
     assert applied('upgrade') == b''
     assert applied('off') == b'changed\n' and applied('off') == b''
     assert hosts.read_bytes() == original
-    hosts.write_bytes(original + legacy.encode())
-    assert applied('upgrade') == b'changed\n' and hosts.read_bytes() == original + block.encode()
-    assert applied('upgrade') == b''
-    for damaged in (original+begin.encode()+b'\n',original+b'10.0.0.3 Api.Anthropic.Com\n'):
+    for previous in (pre_flow, legacy):
+        hosts.write_bytes(original + previous.encode())
+        assert applied('upgrade') == b'changed\n' and hosts.read_bytes() == original + block.encode()
+        assert applied('upgrade') == b''
+        hosts.write_bytes(original + previous.encode())
+        assert applied('on') == b'changed\n' and hosts.read_bytes() == original + block.encode()
+        hosts.write_bytes(original + previous.encode())
+        assert applied('off') == b'changed\n' and hosts.read_bytes() == original
+    for damaged in (original+begin.encode()+b'\n', original+b'10.0.0.3 Api.Anthropic.Com\n',
+                    original + pre_flow.replace('claude.ai','changed.test').encode(),
+                    original + pre_flow.encode()*2, original+b'10.0.0.3 Flow.Google.Com\n'+pre_flow.encode()):
         hosts.write_bytes(damaged)
+        change('upgrade')
+        assert hosts.read_bytes() == damaged
         result = change('on')
         assert result.returncode != 0 and result.stdout == b'' and hosts.read_bytes() == damaged
     # Exercise the installer's actual branching with private stand-ins for system tools.
-    folder = pathlib.Path(directory)
     installer = (root/'packaging/installer/postinstall').read_text()
     log = folder/'refresh.log'
     pending = folder/'dns-refresh-pending'

@@ -24,8 +24,7 @@ var mappedHosts = slices.Concat(aiDomains, []string{
 	"www.claude.ai", "api.claude.ai", "api.anthropic.com", "platform.claude.com", "console.anthropic.com", "platform.claude.ai",
 	"www.chatgpt.com", "ab.chatgpt.com", "ws.chatgpt.com", "chat.openai.com", "api.openai.com", "auth.openai.com",
 	"auth0.openai.com", "platform.openai.com", "auth.chatgpt.com", "cdn.oaistatic.com", "files.oaiusercontent.com",
-	geminiAPI,
-})
+}, exactAIHosts)
 
 type helloReader struct {
 	net.Conn
@@ -147,9 +146,6 @@ func ingressAllowed(name string) bool {
 	}
 	name = strings.ToLower(strings.TrimSuffix(name, "."))
 	if slices.Contains(mappedHosts, name) {
-		return true
-	}
-	if name == geminiAPI {
 		return true
 	}
 	for _, domain := range aiDomains {

@@ -96,12 +96,12 @@ func TestProfileOnlyMatchesServiceDomains(t *testing.T) {
 			return false
 		}
 		for _, app := range []string{"T3 Code (Beta)", "codex", "claude", "antigravity", "unknown-tool"} {
-			for _, host := range []string{"api.openai.com", "claude.ai", "daily-cloudcode-pa.googleapis.com", geminiAPI} {
+			for _, host := range []string{"api.openai.com", "claude.ai", "daily-cloudcode-pa.googleapis.com", geminiAPI, "flow.google.com"} {
 				if !captured(app, host) {
 					t.Errorf("%s %s missed %s", platform, app, host)
 				}
 			}
-			for _, host := range []string{"localhost", "127.0.0.1", "github.com", "homelab.local", "registry.npmjs.org", "models.opencode.ai", "api.openai.com.example.org"} {
+			for _, host := range []string{"localhost", "127.0.0.1", "github.com", "homelab.local", "registry.npmjs.org", "models.opencode.ai", "api.openai.com.example.org", "sub.flow.google.com", "labs.google", "aisandbox-pa.googleapis.com"} {
 				if captured(app, host) {
 					t.Errorf("%s %s captured %s", platform, app, host)
 				}

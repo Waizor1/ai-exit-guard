@@ -3446,8 +3446,10 @@ sealed class GuardWindow : Form {
     }
     void AcquireDomains(){
         if(smokeMode)return;
-        if(DomainLock.Enabled()){
+        bool needsUpgrade;
+        if(DomainLock.Enabled(out needsUpgrade)){
             if(!File.Exists(ownedDomains) && ClientLock.LegacyNames().Count>0)SetDomains(true,true);
+            else if(needsUpgrade)SetDomains(true);
             dns.Visible=false;
             return;
         }
@@ -3735,7 +3737,11 @@ sealed class GuardWindow : Form {
         ConnectionPane.FindOutside();
         protection.Checked=true;
         string original="127.0.0.1 localhost\r\n";string on=DomainLock.Edit(original,true);
-        if(DomainLock.Edit(on,false)!=original || DomainLock.Edit(on,true)!=on || !on.Contains("127.0.0.2 daily-cloudcode-pa.googleapis.com"))return 18;
+        if(DomainLock.Edit(on,false)!=original || DomainLock.Edit(on,true)!=on || !on.Contains("127.0.0.2 daily-cloudcode-pa.googleapis.com")
+            || !on.Contains("127.0.0.2 flow.google.com\r\n") || !on.Contains("::ffff:127.0.0.2 flow.google.com\r\n"))return 18;
+        string preFlow=on.Replace("::ffff:127.0.0.2 flow.google.com\r\n","").Replace("127.0.0.2 flow.google.com\r\n","");
+        if(!DomainLock.NeedsFlowUpgrade(preFlow) || DomainLock.NeedsFlowUpgrade(on) || DomainLock.Edit(preFlow,true)!=on
+            || DomainLock.NeedsFlowUpgrade(preFlow.Replace("claude.ai","changed.test")))return 18;
         if(!Visible || !IsHandleCreated || !tray.Visible || urls.Length!=4 || schemes.Length!=4)return 11;
         foreach(TabPage page in pages.TabPages){
             var labels=page.Controls.Find("ProductVersion",true);

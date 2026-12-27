@@ -45,6 +45,7 @@ func writeSystemProfile(w io.Writer, platform string) error {
 		}
 	}
 	add("Gemini API", "*", "TCP", geminiAPI, "443", "PROXY")
+	add("Google Flow", "*", "TCP", googleFlow, "443", "PROXY")
 	for _, domain := range aiDomains {
 		// Use separate rules: adapters limit the size of each match field.
 		for _, name := range []string{domain, "*." + domain} {

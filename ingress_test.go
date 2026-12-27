@@ -10,8 +10,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"reflect"
 	"regexp"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -91,17 +91,37 @@ func TestSystemNameParity(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
-	_, s, ok := strings.Cut(string(b), "static let hosts = [")
+	_, s, ok := strings.Cut(string(b), "static let preFlowHosts = [")
 	if !ok {
 		t.Fatal("missing system names")
 	}
-	s, _, _ = strings.Cut(s, "]")
+	s, _, _ = strings.Cut(s, "static let begin =")
 	names := regexp.MustCompile(`"([^"]+)"`).FindAllStringSubmatch(s, -1)
 	var got []string
 	for _, m := range names {
 		got = append(got, m[1])
 	}
-	if !reflect.DeepEqual(got, mappedHosts) {
+	if !slices.Equal(got, mappedHosts) || !slices.Contains(mappedHosts, "flow.google.com") {
 		t.Fatal("macOS and Windows system routes disagree")
+	}
+}
+
+func TestRuntimePACDomainParity(t *testing.T) {
+	b, err := os.ReadFile("RuntimePAC.swift")
+	if err != nil {
+		t.Fatal(err)
+	}
+	domains := regexp.MustCompile(`domains="([^"]+)"`).FindSubmatch(b)
+	if len(domains) != 2 {
+		t.Fatal("missing supplemental proxy domains")
+	}
+	if !strings.Contains(string(b), "d.add ExceptionsList * *.flow.google.com") {
+		t.Fatal("supplemental proxy must exclude Flow subdomains")
+	}
+	got, want := strings.Fields(string(domains[1])), slices.Concat(aiDomains, exactAIHosts)
+	slices.Sort(got)
+	slices.Sort(want)
+	if !slices.Equal(got, want) {
+		t.Fatal("macOS supplemental domains disagree with system PAC")
 	}
 }

@@ -31,6 +31,10 @@ var claudeDomains = []string{"claude.ai", "claude.com", "anthropic.com", "claude
 var openAIDomains = []string{"openai.com", "chatgpt.com", "oaistatic.com", "oaiusercontent.com", "oaistatsig.com", "openaimerge.com"}
 
 const geminiAPI = "generativelanguage.googleapis.com"
+const googleFlow = "flow.google.com"
+
+// These destinations are system-wide, but their subdomains are not.
+var exactAIHosts = []string{geminiAPI, googleFlow}
 
 var aiDomains = slices.Concat(claudeDomains, openAIDomains, []string{
 	"antigravity.google",
@@ -152,7 +156,7 @@ func aiHost(host string) bool {
 		return false
 	}
 	host = strings.ToLower(strings.TrimSuffix(host, "."))
-	if host == geminiAPI || slices.Contains(explicitGoogleHosts, host) {
+	if slices.Contains(exactAIHosts, host) || slices.Contains(explicitGoogleHosts, host) {
 		return true
 	}
 	for _, domain := range aiDomains {
@@ -166,7 +170,7 @@ func pac() string { return applicationPAC(false) }
 
 func applicationPAC(googleClient bool) string {
 	domains, _ := json.Marshal(aiDomains)
-	exact := []string{geminiAPI}
+	exact := exactAIHosts
 	if googleClient {
 		exact = slices.Concat(exact, explicitGoogleHosts)
 	}
