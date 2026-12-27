@@ -1626,7 +1626,7 @@ final class ProxyClient:ObservableObject {
                         try self.relay(savedData)
                         try SystemRoute.change(enable:true)
                         self.expected=result
-                        let alreadyOn=DirectRouteLock.read() == .on
+                        let alreadyOn = [DirectRouteLock.State.on, .needsUpgrade].contains(DirectRouteLock.read())
                         self.domainRoutes.apply(true) { ok in
                             self.busy=false
                             guard ok else {

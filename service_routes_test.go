@@ -135,6 +135,12 @@ func TestServiceTunnelsAndLeases(t *testing.T) {
 	defer chat.Close()
 	g, gr := open("daily-cloudcode-pa.googleapis.com", 200, "individual")
 	defer g.Close()
+	for _, host := range expectedFlowHosts {
+		flow, _ := open(host, 200, "individual")
+		flow.Close()
+		open("sub."+host, 403, "")
+	}
+	open("mail.google.com", 403, "")
 	auth, _ := open("www.googleapis.com", 200, "individual")
 	defer auth.Close()
 	if relay.control("Antigravity 0") != "CLOSED" {
@@ -146,6 +152,9 @@ func TestServiceTunnelsAndLeases(t *testing.T) {
 		t.Fatal("red tunnel timed out instead of closing")
 	}
 	open("accounts.google.com", 503, "")
+	for _, host := range expectedFlowHosts {
+		open(host, 503, "")
+	}
 	fmt.Fprintln(claude, "still alive")
 	if s, e := cr.ReadString('\n'); e != nil || s != "still alive\n" {
 		t.Fatal("unrelated Claude connection interrupted")

@@ -27,7 +27,7 @@ final class KillSwitch:ObservableObject {
         guard !busy else {completion(false);return}
         let before=DirectRouteLock.read()
         if before == (enabled ? .on : .off) {refresh();completion(true);return}
-        guard before == .off || before == .on else {
+        guard before == .off || before == .on || before == .needsUpgrade else {
             message="В hosts уже есть изменённые записи Guard."
             completion(false);return
         }
@@ -69,6 +69,7 @@ struct KillSwitchCard:View {
         switch lock.state {
         case .on:return lock.verified ? (proxy.ready ? "Включён" : "Прямой выход закрыт") : (lock.checking ? "Проверяем адреса" : "Обход DNS")
         case .off:return "Выключен"
+        case .needsUpgrade:return "Требуется обновление правил"
         case .conflict,.unknown:return "Проверьте настройку"
         }
     }
@@ -79,6 +80,7 @@ struct KillSwitchCard:View {
             if !lock.verified && !lock.checking {return "Система вернула внешний адрес. Пока отложите вход."}
             return "Защищены основные адреса ИИ в системном DNS."
         case .off:return "Приложения могут подключаться к ИИ напрямую."
+        case .needsUpgrade:return "Включите защиту, чтобы обновить список адресов в hosts."
         case .conflict,.unknown:return "Guard не смог подтвердить системное правило."
         }
     }

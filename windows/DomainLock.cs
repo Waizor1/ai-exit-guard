@@ -14,10 +14,10 @@ static class DomainLock {
             return reader.ReadToEnd().Split(new[]{'\r','\n'},StringSplitOptions.RemoveEmptyEntries);
         }
     }
-    static string Block(string nl){
+    static string Block(string nl,string[] names){
         var rows=new List<string>();rows.Add(Begin);
-        foreach(var h in Names())rows.Add("127.0.0.2 "+h);
-        foreach(var h in Names())rows.Add("::ffff:127.0.0.2 "+h);
+        foreach(var h in names)rows.Add("127.0.0.2 "+h);
+        foreach(var h in names)rows.Add("::ffff:127.0.0.2 "+h);
         rows.Add(End);return String.Join(nl,rows)+nl;
     }
     static bool IsGuardEntryLine(string line){
@@ -27,7 +27,7 @@ static class DomainLock {
         return parts.Length==2 && (parts[0]=="127.0.0.2" || parts[0]=="::ffff:127.0.0.2" || parts[0]=="::1");
     }
     internal static string Edit(string old,bool enable){
-        string nl=old.Contains("\r\n")?"\r\n":"\n", block=Block(nl);
+        string nl=old.Contains("\r\n")?"\r\n":"\n", block=Block(nl,Names());
         int i=old.IndexOf(Begin,StringComparison.Ordinal);
         if(i>=0 || old.Contains(End)){
             if(i<0 || (i>0 && old[i-1]!='\n'))throw new InvalidDataException("Изменена секция Guard в hosts.");
@@ -59,7 +59,26 @@ static class DomainLock {
         return old+block;
     }
     internal static string PathName{get{return Path.Combine(Environment.SystemDirectory,@"drivers\etc\hosts");}}
-    internal static bool Enabled(){string s=Raw.GetString(File.ReadAllBytes(PathName));return Edit(s,false)!=s;}
+    internal static bool NeedsFlowUpgrade(string old){
+        string nl=old.Contains("\r\n")?"\r\n":"\n";
+        // Each earlier list ends just before the first host added in the next version.
+        string[] names=Names();
+        foreach(string firstNewHost in new[]{"flow.google.com","flow.google","labs.google"}){
+            int count=Array.IndexOf(names,firstNewHost);
+            if(count<=0)continue;
+            var previous=new string[count];
+            Array.Copy(names,previous,count);
+            if((nl+old).Contains(nl+Block(nl,previous)))return true;
+        }
+        return false;
+    }
+    internal static bool Enabled(out bool needsUpgrade){
+        string old=Raw.GetString(File.ReadAllBytes(PathName));
+        bool enabled=Edit(old,false)!=old;
+        needsUpgrade=enabled && NeedsFlowUpgrade(old);
+        return enabled;
+    }
+    internal static bool Enabled(){bool ignored;return Enabled(out ignored);}
     internal static void Apply(bool enabled){
         string path=PathName;
         using(var mutex=new Mutex(false,@"Global\AIExitGuardHosts")){

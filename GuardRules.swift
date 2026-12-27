@@ -12,7 +12,8 @@ enum DirectRouteLock {
         "chat.openai.com", "api.openai.com", "auth.openai.com",
         "auth0.openai.com", "platform.openai.com", "auth.chatgpt.com"
     ]
-    static let hosts = [
+    // Keep this released list in order for byte-exact upgrades of managed blocks.
+    static let preFlowHosts = [
         "claude.ai", "claude.com", "anthropic.com",
         "claudeusercontent.com", "claudemcpcontent.com", "openai.com",
         "chatgpt.com", "oaistatic.com", "oaiusercontent.com",
@@ -28,17 +29,31 @@ enum DirectRouteLock {
         "platform.openai.com", "auth.chatgpt.com", "cdn.oaistatic.com",
         "files.oaiusercontent.com", "generativelanguage.googleapis.com"
     ]
+    static let flowComHosts = preFlowHosts + ["flow.google.com"]
+    static let flowAPIHosts = flowComHosts + [
+        "flow.google", "aisandbox-pa.googleapis.com", "enterprise-aisandbox-pa.googleapis.com"
+    ]
+    static let hosts = flowAPIHosts + ["labs.google", "labs.google.com"]
     static let begin = "# BEGIN AI Exit Guard model hosts"
     static let end = "# END AI Exit Guard model hosts"
-    static let legacyBlock = ([begin] + legacyHosts.map { "127.0.0.2 " + $0 } + legacyHosts.map { "::1 " + $0 } + [end]).joined(separator:"\n") + "\n"
-    static let block = ([begin] + hosts.map { "127.0.0.2 " + $0 } + hosts.map { "::ffff:127.0.0.2 " + $0 } + [end]).joined(separator:"\n") + "\n"
-    enum State { case off, on, conflict, unknown }
+    static func managedBlock(_ names: [String], ipv6: String = "::ffff:127.0.0.2") -> String {
+        ([begin] + names.map { "127.0.0.2 " + $0 } + names.map { ipv6 + " " + $0 } + [end]).joined(separator:"\n") + "\n"
+    }
+    static let block = managedBlock(hosts)
+    static let previousBlocks = [
+        managedBlock(flowAPIHosts), managedBlock(flowComHosts),
+        managedBlock(preFlowHosts), managedBlock(legacyHosts, ipv6: "::1")
+    ]
+    enum State { case off, on, needsUpgrade, conflict, unknown }
     static func state(_ data:String) -> State {
         let lines=data.components(separatedBy:"\n")
         let marks=lines.filter { $0 == begin || $0 == end }
         if marks.isEmpty {return .off}
-        guard marks == [begin,end], ("\n" + data).contains("\n" + block) else {return .conflict}
-        return .on
+        guard marks == [begin,end] else {return .conflict}
+        let contents = "\n" + data
+        if contents.contains("\n" + block) {return .on}
+        if previousBlocks.contains(where: { contents.contains("\n" + $0) }) {return .needsUpgrade}
+        return .conflict
     }
     static func resolvesLocally(_ host:String) -> Bool {
         var info:UnsafeMutablePointer<addrinfo>?
@@ -63,11 +78,14 @@ enum DirectRouteLock {
     }
     // The helper edits only a
     // marked block, preserves other bytes and metadata, and serializes writers.
+    static func editorArguments(_ mode: String, directory: String) -> [String] {
+        ["-e", editor, "--", directory, mode, block] + previousBlocks
+    }
     static let editor = #"""
 use strict; use warnings;
 use Fcntl qw(:flock);
 use File::Temp qw(tempfile);
-my ($dir,$enable,$block,$legacy)=@ARGV;
+my ($dir,$enable,$block,@previous)=@ARGV;
 open(my $lock, "<", $dir) or die "open directory";
 flock($lock, LOCK_EX) or die "lock";
 my $path="$dir/hosts";
@@ -76,8 +94,9 @@ sub readfile { open(my $f,'<:raw',$path) or die "read hosts"; local $/; return <
 my $old=readfile(); my $new=$old;
 my ($begin,@lines)=split(/\n/,$block); my $end=pop @lines;
 my @marks=($old =~ /^(\Q$begin\E|\Q$end\E)$/mg);
+my ($legacy)=grep { index("\n".$old, "\n".$_) >= 0 } @previous;
 if ($enable eq 'upgrade') {
-    exit 0 unless defined $legacy && index("\n".$old, "\n".$legacy) >= 0;
+    exit 0 unless defined $legacy;
     $enable='on';
 }
 if (@marks) {

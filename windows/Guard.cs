@@ -3446,8 +3446,10 @@ sealed class GuardWindow : Form {
     }
     void AcquireDomains(){
         if(smokeMode)return;
-        if(DomainLock.Enabled()){
+        bool needsUpgrade;
+        if(DomainLock.Enabled(out needsUpgrade)){
             if(!File.Exists(ownedDomains) && ClientLock.LegacyNames().Count>0)SetDomains(true,true);
+            else if(needsUpgrade)SetDomains(true);
             dns.Visible=false;
             return;
         }
@@ -3735,7 +3737,22 @@ sealed class GuardWindow : Form {
         ConnectionPane.FindOutside();
         protection.Checked=true;
         string original="127.0.0.1 localhost\r\n";string on=DomainLock.Edit(original,true);
-        if(DomainLock.Edit(on,false)!=original || DomainLock.Edit(on,true)!=on || !on.Contains("127.0.0.2 daily-cloudcode-pa.googleapis.com"))return 18;
+        if(DomainLock.Edit(on,false)!=original || DomainLock.Edit(on,true)!=on || !on.Contains("127.0.0.2 daily-cloudcode-pa.googleapis.com")
+            || DomainLock.NeedsFlowUpgrade(on) || on.Contains(" mail.google.com\r\n"))return 18;
+        string previous=on;
+        foreach(string[] added in new[]{
+            new[]{"labs.google","labs.google.com"},
+            new[]{"flow.google","aisandbox-pa.googleapis.com","enterprise-aisandbox-pa.googleapis.com"},
+            new[]{"flow.google.com"}
+        }){
+            foreach(string host in added){
+                string v4="127.0.0.2 "+host+"\r\n",v6="::ffff:127.0.0.2 "+host+"\r\n";
+                if(!previous.Contains("\r\n"+v4) || !previous.Contains("\r\n"+v6))return 18;
+                previous=previous.Replace(v6,"").Replace(v4,"");
+            }
+            if(!DomainLock.NeedsFlowUpgrade(previous) || DomainLock.Edit(previous,true)!=on
+                || DomainLock.NeedsFlowUpgrade(previous.Replace("claude.ai","changed.test")))return 18;
+        }
         if(!Visible || !IsHandleCreated || !tray.Visible || urls.Length!=4 || schemes.Length!=4)return 11;
         foreach(TabPage page in pages.TabPages){
             var labels=page.Controls.Find("ProductVersion",true);

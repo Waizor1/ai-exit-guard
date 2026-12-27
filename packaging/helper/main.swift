@@ -285,8 +285,7 @@ final class RuleService: NSObject, NSXPCListenerDelegate {
     func setProtection(_ enabled: Bool, peer: NSXPCConnection?, withReply reply: @escaping (Bool) -> Void) {
         writes.async {
             guard self.isConsoleUser(peer) else { reply(false); return }
-            let args = ["-e", DirectRouteLock.editor, "--", "/private/etc",
-                        enabled ? "on" : "off", DirectRouteLock.block, DirectRouteLock.legacyBlock]
+            let args = DirectRouteLock.editorArguments(enabled ? "on" : "off", directory: "/private/etc")
             let output = Pipe()
             guard self.run("/usr/bin/perl", args, output: output.fileHandleForWriting) else { reply(false); return }
             output.fileHandleForWriting.closeFile()
@@ -410,7 +409,7 @@ final class RuleService: NSObject, NSXPCListenerDelegate {
 
 if CommandLine.arguments == [CommandLine.arguments[0],"--upgrade-hosts"], geteuid()==0 {
     let task=Process();task.executableURL=URL(fileURLWithPath:"/usr/bin/perl")
-    task.arguments=["-e",DirectRouteLock.editor,"--","/private/etc","upgrade",DirectRouteLock.block,DirectRouteLock.legacyBlock]
+    task.arguments = DirectRouteLock.editorArguments("upgrade", directory: "/private/etc")
     task.environment=["PATH":"/usr/bin:/bin"];try task.run();task.waitUntilExit();exit(task.terminationStatus)
 }
 guard geteuid() == 0, CommandLine.arguments.count == 2 else { exit(1) }
