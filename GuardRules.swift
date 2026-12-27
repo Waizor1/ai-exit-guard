@@ -30,9 +30,10 @@ enum DirectRouteLock {
         "files.oaiusercontent.com", "generativelanguage.googleapis.com"
     ]
     static let flowComHosts = preFlowHosts + ["flow.google.com"]
-    static let hosts = flowComHosts + [
+    static let flowAPIHosts = flowComHosts + [
         "flow.google", "aisandbox-pa.googleapis.com", "enterprise-aisandbox-pa.googleapis.com"
     ]
+    static let hosts = flowAPIHosts + ["labs.google", "labs.google.com"]
     static let begin = "# BEGIN AI Exit Guard model hosts"
     static let end = "# END AI Exit Guard model hosts"
     static func managedBlock(_ names: [String], ipv6: String = "::ffff:127.0.0.2") -> String {
@@ -40,7 +41,8 @@ enum DirectRouteLock {
     }
     static let block = managedBlock(hosts)
     static let previousBlocks = [
-        managedBlock(flowComHosts), managedBlock(preFlowHosts), managedBlock(legacyHosts, ipv6: "::1")
+        managedBlock(flowAPIHosts), managedBlock(flowComHosts),
+        managedBlock(preFlowHosts), managedBlock(legacyHosts, ipv6: "::1")
     ]
     enum State { case off, on, needsUpgrade, conflict, unknown }
     static func state(_ data:String) -> State {

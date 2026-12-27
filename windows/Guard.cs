@@ -3738,15 +3738,18 @@ sealed class GuardWindow : Form {
         protection.Checked=true;
         string original="127.0.0.1 localhost\r\n";string on=DomainLock.Edit(original,true);
         if(DomainLock.Edit(on,false)!=original || DomainLock.Edit(on,true)!=on || !on.Contains("127.0.0.2 daily-cloudcode-pa.googleapis.com")
-            || DomainLock.NeedsFlowUpgrade(on) || on.Contains(" labs.google\r\n"))return 18;
-        string flowComOnly=on;
-        foreach(string host in new[]{"flow.google.com","flow.google","aisandbox-pa.googleapis.com","enterprise-aisandbox-pa.googleapis.com"}){
-            string v4="127.0.0.2 "+host+"\r\n",v6="::ffff:127.0.0.2 "+host+"\r\n";
-            if(!on.Contains("\r\n"+v4) || !on.Contains("\r\n"+v6))return 18;
-            if(host!="flow.google.com")flowComOnly=flowComOnly.Replace(v6,"").Replace(v4,"");
-        }
-        string preFlow=flowComOnly.Replace("::ffff:127.0.0.2 flow.google.com\r\n","").Replace("127.0.0.2 flow.google.com\r\n","");
-        foreach(string previous in new[]{preFlow,flowComOnly}){
+            || DomainLock.NeedsFlowUpgrade(on) || on.Contains(" mail.google.com\r\n"))return 18;
+        string previous=on;
+        foreach(string[] added in new[]{
+            new[]{"labs.google","labs.google.com"},
+            new[]{"flow.google","aisandbox-pa.googleapis.com","enterprise-aisandbox-pa.googleapis.com"},
+            new[]{"flow.google.com"}
+        }){
+            foreach(string host in added){
+                string v4="127.0.0.2 "+host+"\r\n",v6="::ffff:127.0.0.2 "+host+"\r\n";
+                if(!previous.Contains("\r\n"+v4) || !previous.Contains("\r\n"+v6))return 18;
+                previous=previous.Replace(v6,"").Replace(v4,"");
+            }
             if(!DomainLock.NeedsFlowUpgrade(previous) || DomainLock.Edit(previous,true)!=on
                 || DomainLock.NeedsFlowUpgrade(previous.Replace("claude.ai","changed.test")))return 18;
         }

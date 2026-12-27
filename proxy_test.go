@@ -129,6 +129,7 @@ func TestAntigravityRouting(t *testing.T) {
 
 var expectedFlowHosts = []string{
 	"flow.google.com", "flow.google", "aisandbox-pa.googleapis.com", "enterprise-aisandbox-pa.googleapis.com",
+	"labs.google", "labs.google.com",
 }
 
 func TestGoogleFlowExactRoute(t *testing.T) {
@@ -143,9 +144,6 @@ func TestGoogleFlowExactRoute(t *testing.T) {
 				t.Errorf("unexpected Google Flow route for %q", host)
 			}
 		}
-	}
-	if aiHost("labs.google") || ingressAllowed("labs.google") || serviceForHost("labs.google") != "" {
-		t.Error("labs.google must stay outside the proxy")
 	}
 }
 
@@ -167,7 +165,7 @@ func TestPACScopesSharedGoogleToItsClient(t *testing.T) {
 		if strings.Contains(w.Body.String(), googleHost) != (path == "/antigravity.pac") {
 			t.Fatal("Google sign-in leaked outside its app", path)
 		}
-		for _, h := range []string{"labs.google", "github.com", "opencode.ai", "models.opencode.ai", "registry.npmjs.org"} {
+		for _, h := range []string{"mail.google.com", "github.com", "opencode.ai", "models.opencode.ai", "registry.npmjs.org"} {
 			if strings.Contains(w.Body.String(), h) {
 				t.Fatal("non-AI tool captured", h)
 			}

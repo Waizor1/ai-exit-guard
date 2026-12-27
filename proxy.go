@@ -35,6 +35,7 @@ const geminiAPI = "generativelanguage.googleapis.com"
 var googleFlowHosts = []string{
 	"flow.google.com", "flow.google",
 	"aisandbox-pa.googleapis.com", "enterprise-aisandbox-pa.googleapis.com",
+	"labs.google", "labs.google.com",
 }
 
 // These destinations are system-wide, but their subdomains are not.

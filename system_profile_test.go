@@ -106,7 +106,7 @@ func TestProfileOnlyMatchesServiceDomains(t *testing.T) {
 					t.Errorf("%s %s expected an exact rule for %s", platform, app, host)
 				}
 			}
-			for _, host := range []string{"localhost", "127.0.0.1", "github.com", "homelab.local", "registry.npmjs.org", "models.opencode.ai", "api.openai.com.example.org", "labs.google"} {
+			for _, host := range []string{"localhost", "127.0.0.1", "github.com", "homelab.local", "registry.npmjs.org", "models.opencode.ai", "api.openai.com.example.org", "mail.google.com"} {
 				if captured(app, host) {
 					t.Errorf("%s %s captured %s", platform, app, host)
 				}

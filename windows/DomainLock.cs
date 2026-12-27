@@ -61,14 +61,16 @@ static class DomainLock {
     internal static string PathName{get{return Path.Combine(Environment.SystemDirectory,@"drivers\etc\hosts");}}
     internal static bool NeedsFlowUpgrade(string old){
         string nl=old.Contains("\r\n")?"\r\n":"\n";
-        // The two earlier lists end just before and just after flow.google.com.
+        // Each earlier list ends just before the first host added in the next version.
         string[] names=Names();
-        int flow=Array.IndexOf(names,"flow.google.com");
-        if(flow<0 || flow==names.Length-1)return false;
-        Array.Resize(ref names,flow+1);
-        if((nl+old).Contains(nl+Block(nl,names)))return true;
-        Array.Resize(ref names,flow);
-        return (nl+old).Contains(nl+Block(nl,names));
+        foreach(string firstNewHost in new[]{"flow.google.com","flow.google","labs.google"}){
+            int count=Array.IndexOf(names,firstNewHost);
+            if(count<=0)continue;
+            var previous=new string[count];
+            Array.Copy(names,previous,count);
+            if((nl+old).Contains(nl+Block(nl,previous)))return true;
+        }
+        return false;
     }
     internal static bool Enabled(out bool needsUpgrade){
         string old=Raw.GetString(File.ReadAllBytes(PathName));

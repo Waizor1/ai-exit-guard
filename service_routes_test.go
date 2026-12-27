@@ -140,7 +140,7 @@ func TestServiceTunnelsAndLeases(t *testing.T) {
 		flow.Close()
 		open("sub."+host, 403, "")
 	}
-	open("labs.google", 403, "")
+	open("mail.google.com", 403, "")
 	auth, _ := open("www.googleapis.com", 200, "individual")
 	defer auth.Close()
 	if relay.control("Antigravity 0") != "CLOSED" {
