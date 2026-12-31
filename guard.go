@@ -1031,17 +1031,17 @@ func main() {
 	if len(os.Args) == 2 && strings.HasPrefix(os.Args[1], "diag-") {
 		os.Exit(diagCommand(ctx, strings.TrimPrefix(os.Args[1], "diag-")))
 	}
-	if len(os.Args) == 2 && (os.Args[1] == "t3-protect" || os.Args[1] == "t3-migrate") && runtime.GOOS == "darwin" {
+	if len(os.Args) == 2 && runtime.GOOS == "darwin" && (os.Args[1] == "t3-protect" || os.Args[1] == "t3-migrate" || os.Args[1] == "t3-antigravity-ready") {
 		home, homeErr := os.UserHomeDir()
 		exe, exeErr := os.Executable()
 		if homeErr != nil || exeErr != nil {
 			os.Exit(1)
 		}
-		if err := restoreT3Routes(filepath.Join(home, ".t3", "userdata", "settings.json"), filepath.Dir(exe)); err != nil {
+		if err := restoreT3Routes(filepath.Join(home, ".t3", "userdata", "settings.json"), filepath.Dir(exe), os.Args[1] == "t3-antigravity-ready"); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
 		}
-		fmt.Println("Настройки Guard для всего процесса удалены. Новые агенты T3 используют обычный запуск.")
+		fmt.Println("Проверка настроек провайдеров T3 завершена.")
 		return
 	}
 	if len(os.Args) == 2 && os.Args[1] == "system-profile" {
