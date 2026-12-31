@@ -1409,16 +1409,29 @@ final class GuardDelegate: NSObject, NSApplicationDelegate {
     var anchor = NSRect.zero
     var display: NSScreen?
 
+    private let t3Queue = DispatchQueue(label: "guard.t3.migration", qos: .utility)
+    private var t3Attempt: UUID?
+    private var t3Retries = 0
+
+    private func migrateT3(attempt: UUID? = nil) {
+        guard let helper = Bundle.main.url(forResource: "guard", withExtension: nil) else { return }
+        let command = attempt == nil ? "t3-migrate" : "t3-antigravity-ready"
+        t3Queue.async { [weak self] in
+            let result = runBoundedProcess(executableURL: helper, arguments: [command], timeout: 5)
+            if let attempt, result?.status != 0 {
+                // A concurrent T3 settings save can invalidate the guarded write.
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.t3Attempt == attempt, self.t3Retries < 2 else { return }
+                    self.t3Retries += 1
+                    self.t3Attempt = nil
+                }
+            }
+        }
+    }
+
     func applicationDidFinishLaunching(_ n:Notification) {
         VectraTheme.registerBundledFonts()
-        // Remove only obsolete settings written by Guard. T3 owns its providers.
-        if let helper=Bundle.main.url(forResource:"guard",withExtension:nil) {
-            let migration=Process()
-            migration.executableURL=helper
-            migration.arguments=["t3-migrate"]
-            migration.standardOutput=FileHandle.nullDevice
-            try? migration.run()
-        }
+        migrateT3()
         mcpDNS.changed = { [weak self] hosts in self?.model.repairedMCPHosts = hosts }
         model.suspendMCPDNS = { [weak self] in self?.mcpDNS.suspend() }
         systemDNS.changed = { [weak self] state in self?.model.systemDNSState = state }
@@ -1488,7 +1501,23 @@ final class GuardDelegate: NSObject, NSApplicationDelegate {
                 self.recheck(keepPinned:true)
             }
         }
-        let timer=Timer(timeInterval:5,repeats:true){[weak self] _ in self?.model.tick()}
+        let timer=Timer(timeInterval:5,repeats:true){[weak self] _ in
+            guard let self else { return }
+            self.model.tick()
+            // Wait for this relay's READY and service lease, not just a listening port.
+            let open = self.model.online && self.model.proxy.ready && self.model.proxy.isOpen("Antigravity")
+                && !UserDefaults.standard.bool(forKey: "disableT3AntigravityProxy")
+            if !open {
+                self.t3Retries = 0
+                self.t3Attempt = nil
+            } else if self.t3Attempt == nil {
+                let settings = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".t3/userdata/settings.json")
+                guard FileManager.default.fileExists(atPath: settings.path) else { return }
+                let attempt = UUID()
+                self.t3Attempt = attempt
+                self.migrateT3(attempt: attempt)
+            }
+        }
         RunLoop.main.add(timer,forMode:.common)
         periodic=timer
         path.start(queue:DispatchQueue(label:"guard.network"))

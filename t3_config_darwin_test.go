@@ -27,7 +27,7 @@ func TestAntigravityUpgradeOnlyRepairsGuardPath(t *testing.T) {
 			t.Fatal(err)
 		}
 		for i := 0; i < 2; i++ {
-			if err := restoreT3Routes(path, bin); err != nil {
+			if err := restoreT3Routes(path, bin, false); err != nil {
 				t.Fatal(err)
 			}
 		}
