@@ -1410,20 +1410,20 @@ final class GuardDelegate: NSObject, NSApplicationDelegate {
     var display: NSScreen?
 
     private let t3Queue = DispatchQueue(label: "guard.t3.migration", qos: .utility)
-    private var antigravityWasOpen = false
+    private var t3Attempt: UUID?
     private var t3Retries = 0
 
-    private func migrateT3(antigravityReady: Bool) {
+    private func migrateT3(attempt: UUID? = nil) {
         guard let helper = Bundle.main.url(forResource: "guard", withExtension: nil) else { return }
-        let command = antigravityReady ? "t3-antigravity-ready" : "t3-migrate"
+        let command = attempt == nil ? "t3-migrate" : "t3-antigravity-ready"
         t3Queue.async { [weak self] in
             let result = runBoundedProcess(executableURL: helper, arguments: [command], timeout: 5)
-            if antigravityReady && result?.status != 0 {
+            if let attempt, result?.status != 0 {
                 // A concurrent T3 settings save can invalidate the guarded write.
                 DispatchQueue.main.async { [weak self] in
-                    guard let self, self.t3Retries < 2 else { return }
+                    guard let self, self.t3Attempt == attempt, self.t3Retries < 2 else { return }
                     self.t3Retries += 1
-                    self.antigravityWasOpen = false
+                    self.t3Attempt = nil
                 }
             }
         }
@@ -1431,7 +1431,7 @@ final class GuardDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ n:Notification) {
         VectraTheme.registerBundledFonts()
-        migrateT3(antigravityReady: false)
+        migrateT3()
         mcpDNS.changed = { [weak self] hosts in self?.model.repairedMCPHosts = hosts }
         model.suspendMCPDNS = { [weak self] in self?.mcpDNS.suspend() }
         systemDNS.changed = { [weak self] state in self?.model.systemDNSState = state }
@@ -1509,12 +1509,13 @@ final class GuardDelegate: NSObject, NSApplicationDelegate {
                 && !UserDefaults.standard.bool(forKey: "disableT3AntigravityProxy")
             if !open {
                 self.t3Retries = 0
-                self.antigravityWasOpen = false
-            } else if !self.antigravityWasOpen {
+                self.t3Attempt = nil
+            } else if self.t3Attempt == nil {
                 let settings = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".t3/userdata/settings.json")
                 guard FileManager.default.fileExists(atPath: settings.path) else { return }
-                self.antigravityWasOpen = true
-                self.migrateT3(antigravityReady: true)
+                let attempt = UUID()
+                self.t3Attempt = attempt
+                self.migrateT3(attempt: attempt)
             }
         }
         RunLoop.main.add(timer,forMode:.common)

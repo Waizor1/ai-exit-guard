@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -38,6 +39,7 @@ func TestT3AntigravityReady(t *testing.T) {
 	}{
 		{"new", ``, true},
 		{"empty", `,"environment":[]`, true},
+		{"extra without bypass", `,"environment":[{"name":"EXTRA","value":"x"}]`, true},
 		{"previous cleanup", `,"environment":[{"name":"no_proxy","value":"localhost,.corp","sensitive":false},{"name":"EXTRA","value":"x"}]`, true},
 		{"custom binary", `,"config":{"binaryPath":"/custom/agy"}`, false},
 		{"custom proxy", `,"environment":[{"name":"http_proxy","value":"http://office:8080"}]`, false},
@@ -93,7 +95,13 @@ func TestT3AntigravityReady(t *testing.T) {
 			provider := want["providerInstances"].(map[string]any)["antigravity"].(map[string]any)
 			env, _ := provider["environment"].([]any)
 			env = append(env, map[string]any{"name": "HTTPS_PROXY", "value": guardURL, "sensitive": false})
-			if len(env) == 1 {
+			hasBypass := false
+			for _, entry := range env {
+				if strings.EqualFold(entry.(map[string]any)["name"].(string), "NO_PROXY") {
+					hasBypass = true
+				}
+			}
+			if !hasBypass {
 				env = append(env, map[string]any{"name": "NO_PROXY", "value": "localhost,127.0.0.1,::1,github.com,.github.com,.githubusercontent.com,ghcr.io", "sensitive": false})
 			}
 			provider["environment"] = env
@@ -111,5 +119,39 @@ func TestT3SkipsOtherProviders(t *testing.T) {
 		if ensureAntigravityHTTPS(record) {
 			t.Fatal("modified missing, disabled or unknown provider")
 		}
+	}
+}
+
+func TestT3ReconnectLeavesOtherProxiesAlone(t *testing.T) {
+	providers := map[string]any{"antigravity": map[string]any{"driver": "antigravity", "enabled": true}}
+	for _, id := range []string{"codex", "claudeAgent"} {
+		providers[id] = map[string]any{"environment": []any{map[string]any{"name": "HTTPS_PROXY", "value": guardURL}}}
+	}
+	before, err := json.Marshal(providers)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !updateT3Providers(providers, t.TempDir(), true) {
+		t.Fatal("missing Antigravity repair")
+	}
+	delete(providers["antigravity"].(map[string]any), "environment")
+	after, err := json.Marshal(providers)
+	if err != nil || !bytes.Equal(before, after) {
+		t.Fatalf("reconnect changed unrelated settings: %s (%v)", after, err)
+	}
+}
+
+func TestT3RejectsTrailingData(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "settings.json")
+	data := []byte(`{"providerInstances":{"antigravity":{"driver":"antigravity","enabled":true}}} {}`)
+	if err := os.WriteFile(path, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := restoreT3Routes(path, dir, true); err == nil {
+		t.Fatal("accepted a second JSON object")
+	}
+	if got, err := os.ReadFile(path); err != nil || !bytes.Equal(data, got) {
+		t.Fatalf("damaged settings rewritten: %v", err)
 	}
 }
